@@ -26,6 +26,13 @@ const CVARS: &[(&str, &str)] = &[
     ("spec_show_xray", "0"), // players outlined through walls look like a wallhack
     ("snd_mute_losefocus", "1"), // silent on the speakers; HLAE still records the game's sound
 ];
+/// Skies that come with CS2, for any map.
+const SKIES: [(&str, &str); 4] = [("sunset", "sky_cbble_sunset"), ("storm", "sky_overcast_01"), ("night", "sky_rain_night_01"), ("blue", "sky_de_vertigo")];
+/// Far things out of focus, in units of the game; the gun, which is near, stays sharp. The pictures of the thumbnails stay sharp, so it is on only while a clip records.
+const FOCUS: [&str; 5] = ["r_dof_override_near_blurry -100", "r_dof_override_near_crisp 0", "r_dof_override_far_crisp 400", "r_dof_override_far_blurry 1200", "r_dof_override 1"];
+/// Motion blur: CS2 gives this many frames for each one of the clip, and the last `SHUTTER` of them are mixed.
+const BLUR: u32 = 8;
+const SHUTTER: u32 = 3;
 const CLEAN_HUD: &[(&str, &str)] = &[("cl_draw_only_deathnotices", "1")];
 /// The whole HUD without what only a spectator sees: playback bar, key hints, full radar.
 const FULL_HUD: &[(&str, &str)] = &[
@@ -77,7 +84,8 @@ fn ensure_steam(say: Say, cancel: &AtomicBool) -> Res<()> {
     Ok(())
 }
 
-/// cs2_video.txt for recording: `w`x`h`, borderless, never minimized.
+/// cs2_video.txt for recording: `w`x`h`, borderless, never minimized, with the best graphics: nobody plays on it,
+/// and people play on low.
 fn borderless(video: &str, w: u32, h: u32) -> String {
     let keys = [
         ("fullscreen", 0),
@@ -86,6 +94,17 @@ fn borderless(video: &str, w: u32, h: u32) -> String {
         ("fullscreen_min_on_focus_loss", 0),
         ("defaultres", w),
         ("defaultresheight", h),
+        ("shaderquality", 1),
+        ("r_texturefilteringquality", 5), // anisotropic 16x
+        ("msaa_samples", 8),
+        ("r_csgo_cmaa_enable", 0),
+        ("videocfg_shadow_quality", 3),
+        ("videocfg_dynamic_shadows", 1),
+        ("videocfg_texture_detail", 2),
+        ("videocfg_particle_detail", 3),
+        ("videocfg_ao_detail", 3),
+        ("videocfg_hdr_detail", 3),
+        ("videocfg_fsr_detail", 0), // no upscaling
     ];
     keys.into_iter().fold(video.to_string(), |text, (k, v)| {
         let re = Regex::new(&format!(r#"("setting\.{k}"\s+)"[^"]*""#)).unwrap();
@@ -229,6 +248,8 @@ pub struct Session<'a> {
     _game: win::Contained, // after `con`: dropped last, ends CS2 if it is still running
     ffmpeg: PathBuf,
     fps: u32,
+    blur: bool,
+    focus: bool,
     volume: String, // zero between clips: snd_mute_losefocus lets a bang through when a recording ends
     restore: Vec<(String, String)>,
     pov_hud: bool,
@@ -303,7 +324,7 @@ impl<'a> Session<'a> {
             say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
         }
         let pov_hud = loaded && !s.clean_hud;
-        let mut me = Self { con, _game, ffmpeg, fps: s.fps, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
+        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blur, focus: s.focus, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
         sleep(5.0);
         me.con.send("demo_pause");
         me.con.send("demoui"); // toggle: hides the playback bar, which is shown on load
@@ -313,16 +334,22 @@ impl<'a> Session<'a> {
             }
             me.con.send(&format!("{k} {v}"));
         }
+        if let Some((_, sky)) = SKIES.iter().find(|k| k.0 == s.sky) {
+            me.con.send(&format!("mirv_sky material \"materials/skybox/{sky}.vmat_c\""));
+        }
         if let Some(old) = me.con.get("volume")? {
             me.volume = old.clone();
             me.restore.push(("volume".into(), old));
         }
         me.con.send("volume 0");
-        me.con.send("mirv_streams settings remove hl");
-        me.con.send(&format!(
-            "mirv_streams settings add ffmpeg hl \"{} {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
-            encoder_args(encoder, &s.bitrate, true).join(" ")
-        ));
+        // "hlblur" is for the clips; the pictures, taken with "hl", stay sharp.
+        for (name, filter) in [("hl", String::new()), ("hlblur", format!("-vf tmix=frames={SHUTTER},framestep={BLUR} "))] {
+            me.con.send(&format!("mirv_streams settings remove {name}"));
+            me.con.send(&format!(
+                "mirv_streams settings add ffmpeg {name} \"{filter}{} {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
+                encoder_args(encoder, &s.bitrate, true).join(" ")
+            ));
+        }
         me.con.send("mirv_streams record screen enabled 1");
         me.con.send("mirv_streams record screen settings hl");
         me.con.send("mirv_streams record startMovieWav 1");
@@ -501,7 +528,12 @@ impl<'a> Session<'a> {
             self.con.send("mirv_cmd clear");
         }
         self.con.send(&format!("mirv_streams record name \"{}\"", take.display()));
-        self.con.send(&format!("host_framerate {}", if job.slow { self.fps * 2 } else { self.fps })); // slow motion needs twice the frames
+        // slow motion needs twice the frames
+        self.con.send(&format!("host_framerate {}", self.fps * if job.slow { 2 } else { 1 } * if self.blur { BLUR } else { 1 }));
+        self.con.send(&format!("mirv_streams record screen settings {}", if self.blur { "hlblur" } else { "hl" }));
+        if self.focus {
+            FOCUS.iter().for_each(|c| self.con.send(c));
+        }
         for (t, slot) in &job.switches {
             self.con.send(&format!("mirv_cmd addAtTick {t} spec_player {}", slot + 1));
         }
@@ -515,7 +547,7 @@ impl<'a> Session<'a> {
         self.con.send("demo_resume");
         // Normally faster than real time; 10x + margin covers a slow PC.
         let done = self.con.wait_line(60.0 + 10.0 * (job.stop - job.lead) as f64 / 64.0, mark, |l| l.trim() == "HL_CLIP_DONE");
-        for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0"] {
+        for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
         if camera.is_some() {
