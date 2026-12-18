@@ -4,7 +4,7 @@ import { locale, tr } from "./i18n";
 export type Settings = {
   sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; include_victims: boolean;
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last";
-  intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; saturation: number; fps: number; bitrate: string;
+  intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
   clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; tray: boolean; netcon_port: number; load_timeout: number;
@@ -89,6 +89,7 @@ export const api = {
   refreshHistory: () => invoke<void>("refresh_history"),
   addStats: (path: string) => invoke<void>("add_stats", { path }),
   clips: () => invoke<ClipData>("clips"),
+  moveClips: (from: string) => invoke<number>("move_clips", { from }),
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
   videos: () => invoke<Entry[]>("videos"),
   saveVideo: (entry: Entry) => invoke<Entry>("save_video", { entry }),
