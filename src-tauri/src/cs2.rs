@@ -1,0 +1,592 @@
+//! CS2 control (launch + netcon console) and recording through HLAE, on a hidden desktop.
+//!
+//! Verified on CS2 1.42.0.1 (build 2000952) + HLAE 2.193.2:
+//! - seeking before "Host activate: Playing Demo" crashes CS2;
+//! - `spec_player <slot+1>` is confirmed by "TrueView active for slot N"; mirv_cmd addAtTick takes demo ticks;
+//! - cs2_video.txt wins over -windowed: with fullscreen 1 the game minimizes itself when it loses the focus. So it runs
+//!   on a copy of the user's configuration (USRLOCALCSGO), borderless; the real one is never written.
+use crate::config::{app_dir, err, skins_dll, Res, Settings};
+use crate::plan::Job;
+use crate::post::{args, command, encoder_args, cancelled};
+use crate::{steam, win};
+use regex::Regex;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Set for recording and put back on close: CS2 may sync some of them to the Steam Cloud.
+const CVARS: &[(&str, &str)] = &[
+    ("engine_no_focus_sleep", "0"),
+    ("r_show_build_info", "0"),
+    ("cl_trueview_show_status", "0"),
+    ("spec_show_xray", "0"), // players outlined through walls look like a wallhack
+    ("snd_mute_losefocus", "1"), // silent on the speakers; HLAE still records the game's sound
+];
+const CLEAN_HUD: &[(&str, &str)] = &[("cl_draw_only_deathnotices", "1")];
+/// The whole HUD without what only a spectator sees: playback bar, key hints, full radar.
+const FULL_HUD: &[(&str, &str)] = &[
+    ("cl_draw_only_deathnotices", "0"),
+    ("demo_ui_mode", "0"),
+    ("cl_spec_show_bindings", "0"),
+    ("cl_radar_show_all_players_when_spectating", "0"),
+    ("cl_radar_square_when_spectating", "0"), // round, as when playing
+    ("cl_radar_square_always", "0"),
+];
+
+fn steam_not_ready() -> &'static str {
+    tr!("Steam is not signed in. Sign in to your account in Steam and try again.", "A Steam não está conectada. Entre na sua conta na Steam e tente de novo.")
+}
+
+pub type Say<'a> = &'a (dyn Fn(&str) + Sync);
+
+fn sleep(s: f64) {
+    std::thread::sleep(Duration::from_secs_f64(s));
+}
+
+/// Opens Steam if needed and waits for the login: without it CS2 stops at "ConnectToGlobalUser failed".
+fn ensure_steam(say: Say, cancel: &AtomicBool) -> Res<()> {
+    // ActiveUser keeps its last value after Steam closes; the pid tells whether it belongs to the running one.
+    let ready = || win::pids("steam.exe").contains(&steam::active_pid()) && steam::active_user() != 0;
+    if ready() {
+        return Ok(());
+    }
+    if !win::is_running("steam.exe") {
+        say(tr!("Opening Steam…", "Abrindo a Steam…"));
+        command(&steam::find_steam()?.join("steam.exe")).arg("-silent").spawn().map_err(err)?;
+    }
+    let t = Instant::now();
+    let mut asked = false;
+    while !ready() {
+        if cancel.load(Relaxed) {
+            return Err(cancelled().into());
+        }
+        if !asked && t.elapsed().as_secs() > 25 {
+            asked = true;
+            say(tr!("Sign in to your account in the Steam window", "Entre na sua conta na janela da Steam"));
+        }
+        if t.elapsed().as_secs() > 300 {
+            return Err(steam_not_ready().into());
+        }
+        sleep(0.5);
+    }
+    sleep(5.0); // the login is announced a little before games can use it
+    Ok(())
+}
+
+/// cs2_video.txt for recording: `w`x`h`, borderless, never minimized.
+fn borderless(video: &str, w: u32, h: u32) -> String {
+    let keys = [
+        ("fullscreen", 0),
+        ("coop_fullscreen", 0),
+        ("nowindowborder", 1),
+        ("fullscreen_min_on_focus_loss", 0),
+        ("defaultres", w),
+        ("defaultresheight", h),
+    ];
+    keys.into_iter().fold(video.to_string(), |text, (k, v)| {
+        let re = Regex::new(&format!(r#"("setting\.{k}"\s+)"[^"]*""#)).unwrap();
+        re.replace_all(&text, format!("${{1}}\"{v}\"")).into_owned()
+    })
+}
+
+/// Fresh copy of the user's CS2 configuration (crosshair, viewmodel…) with a borderless window. Returns its folder.
+fn recording_config(w: u32, h: u32) -> Res<PathBuf> {
+    let root = app_dir().join("cs2_config");
+    let cfg = root.join("cfg");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&cfg).map_err(err)?;
+    let account = steam::active_user().to_string();
+    let user = [steam::find_steam()?, "userdata".into(), account.into(), "730".into(), "local".into(), "cfg".into()];
+    for f in fs::read_dir(user.iter().collect::<PathBuf>()).into_iter().flatten().flatten().map(|e| e.path()) {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name.ends_with(".vcfg") {
+            fs::copy(&f, cfg.join(&name)).map_err(err)?;
+        } else if name == "cs2_video.txt" {
+            fs::write(cfg.join(&name), borderless(&fs::read_to_string(&f).map_err(err)?, w, h)).map_err(err)?;
+        }
+    }
+    Ok(root)
+}
+
+/// HLAE finds FFmpeg through <hlae>/ffmpeg/ffmpeg.ini.
+fn ensure_hlae_ffmpeg(hlae: &Path, ffmpeg: &Path) -> Res<()> {
+    let ini = hlae.join("ffmpeg").join("ffmpeg.ini");
+    let want = format!("[Ffmpeg]\r\nPath={}\r\n", ffmpeg.display());
+    if fs::read_to_string(&ini).ok().as_deref() != Some(&want) {
+        fs::create_dir_all(ini.parent().unwrap()).map_err(err)?;
+        fs::write(&ini, want).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// TCP console opened by -netconport. All console output is also written to a log file.
+struct Netcon {
+    sock: TcpStream,
+    lines: Arc<Mutex<Vec<String>>>,
+    closed: Arc<AtomicBool>, // CS2 closed the console (game exited)
+    log: Arc<Mutex<fs::File>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Netcon {
+    fn connect(port: u16, log: &Path, timeout: u64, cancel: Arc<AtomicBool>) -> Res<Self> {
+        let t = Instant::now();
+        let sock = loop {
+            if let Ok(s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)) {
+                break s;
+            }
+            if cancel.load(Relaxed) {
+                return Err(cancelled().into());
+            }
+            if t.elapsed().as_secs() > timeout {
+                return Err(t!("CS2 did not answer in {timeout} seconds.", "O CS2 não respondeu em {timeout} segundos."));
+            }
+            sleep(0.5);
+        };
+        let log = fs::File::options().create(true).append(true).open(log).map_err(err)?;
+        let me = Self { sock, lines: Default::default(), closed: Default::default(), log: Arc::new(Mutex::new(log)), cancel };
+        let mut rd = me.sock.try_clone().map_err(err)?;
+        let (lines, closed, log) = (me.lines.clone(), me.closed.clone(), me.log.clone());
+        std::thread::spawn(move || {
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+            while let Ok(n @ 1..) = rd.read(&mut chunk) {
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=i).collect();
+                    let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                    let _ = writeln!(log.lock().unwrap(), "{line}");
+                    lines.lock().unwrap().push(line);
+                }
+            }
+            closed.store(true, Relaxed);
+        });
+        Ok(me)
+    }
+
+    /// A closed game is reported by wait_for, not here.
+    fn send(&self, cmd: &str) {
+        let _ = writeln!(self.log.lock().unwrap(), ">>> {cmd}");
+        let _ = (&self.sock).write_all(format!("{cmd}\n").as_bytes());
+    }
+
+    fn mark(&self) -> usize {
+        self.lines.lock().unwrap().len()
+    }
+
+    /// Last line from index `since` on that matches.
+    fn last(&self, since: usize, hit: impl Fn(&str) -> bool) -> Option<String> {
+        self.lines.lock().unwrap()[since..].iter().rev().find(|l| hit(l)).cloned()
+    }
+
+    fn wait_line(&self, timeout: f64, since: usize, hit: impl Fn(&str) -> bool) -> Res<bool> {
+        let t = Instant::now();
+        loop {
+            if self.cancel.load(Relaxed) {
+                return Err(cancelled().into());
+            }
+            if self.last(since, &hit).is_some() {
+                return Ok(true);
+            }
+            if self.last(0, |l| l.contains("ConnectToGlobalUser failed")).is_some() {
+                return Err(steam_not_ready().into());
+            }
+            if self.closed.load(Relaxed) {
+                return Err(tr!("CS2 closed by itself while recording. Make it again: the finished clips are used.", "O CS2 fechou sozinho durante a gravação. Gere de novo: os clipes prontos são aproveitados.").into());
+            }
+            if t.elapsed().as_secs_f64() > timeout {
+                return Ok(false);
+            }
+            sleep(0.1);
+        }
+    }
+
+    fn wait_for(&self, text: &str, timeout: f64, since: usize) -> Res<bool> {
+        self.wait_line(timeout, since, |l| l.contains(text))
+    }
+
+    /// Current value of a cvar (the console answers "name = value").
+    fn get(&self, cvar: &str) -> Res<Option<String>> {
+        let (mark, key) = (self.mark(), format!("{cvar} = "));
+        self.send(cvar);
+        self.wait_for(&key, 3.0, mark)?;
+        Ok(self.last(mark, |l| l.contains(&key)).and_then(|l| Some(l.split_once(" = ")?.1.trim().to_string())))
+    }
+}
+
+impl Drop for Netcon {
+    fn drop(&mut self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// One CS2 instance playing one demo; records many jobs in sequence.
+pub struct Session<'a> {
+    con: Netcon,
+    _game: win::Contained, // after `con`: dropped last, ends CS2 if it is still running
+    ffmpeg: PathBuf,
+    fps: u32,
+    volume: String, // zero between clips: snd_mute_losefocus lets a bang through when a recording ends
+    restore: Vec<(String, String)>,
+    pov_hud: bool,
+    pov_on: bool,
+    dirty: bool, // the last clip went past the end of its round: the result may still be on the screen
+    say: Say<'a>,
+}
+
+impl<'a> Session<'a> {
+    /// Opens CS2 on `demo`, on a hidden desktop.
+    pub fn open(
+        s: &Settings, encoder: &str, demo: &Path, log: &Path, cancel: &Arc<AtomicBool>, say: Say<'a>,
+    ) -> Res<Self> {
+        if win::is_running("cs2.exe") {
+            return Err(tr!("CS2 is already open. Close the game and try again.", "O CS2 já está aberto. Feche o jogo e tente de novo.").into());
+        }
+        ensure_steam(say, cancel)?;
+        match Self::start(s, encoder, demo, log, cancel, say) {
+            Err(e) if e == steam_not_ready() => {
+                say(tr!("Steam is still signing in. I will try again in 15 seconds…", "A Steam ainda está entrando. Vou tentar de novo em 15 segundos…"));
+                sleep(15.0);
+                Self::start(s, encoder, demo, log, cancel, say)
+            }
+            r => r,
+        }
+    }
+
+    fn start(
+        s: &Settings, encoder: &str, demo: &Path, log: &Path, cancel: &Arc<AtomicBool>, say: Say<'a>,
+    ) -> Res<Self> {
+        let cs2 = steam::find_cs2(&s.cs2_dir)?;
+        let (hlae, ffmpeg) = (s.hlae()?, s.ffmpeg_path()?);
+        ensure_hlae_ffmpeg(&hlae, &ffmpeg)?;
+        let (w, h) = s.record_size();
+        let config = recording_config(w, h)?;
+        // Relative to game/csgo when possible: avoids quoting a path with spaces.
+        let dem = demo.strip_prefix(cs2.join("game").join("csgo")).unwrap_or(demo).to_string_lossy().replace('\\', "/");
+        let game = args![
+            "-steam", "-insecure", "-windowed", "-noborder", "-w", w, "-h", h, "-novid", "-netconport", s.netcon_port,
+            "+playdemo", dem
+        ];
+        let game = game.iter().map(|a| win::quote(a)).collect::<Vec<_>>().join(" ");
+        // HLAE's custom loader injects AfxHookSource2; -insecure is always set, so VAC is never involved.
+        let cmd = args![
+            hlae.join("HLAE.exe").display(), "-customLoader", "-noGui", "-autoStart",
+            "-hookDllPath", hlae.join("x64").join("AfxHookSource2.dll").display(),
+            "-programPath", cs2.join(r"game\bin\win64\cs2.exe").display(), "-cmdLine", game
+        ];
+        say(tr!("Opening CS2, hidden…", "Abrindo o CS2 escondido…"));
+        let _game = win::Contained::launch(&cmd, &hlae, &[("USRLOCALCSGO", &config)])?;
+        let con = Netcon::connect(s.netcon_port, log, s.load_timeout, cancel.clone())?;
+
+        let dll = skins_dll();
+        if let Some(d) = &dll {
+            // before the demo, as DemoTools2 asks; the game answers once it finishes starting up
+            con.send(&format!("mirv_loadlibrary \"{}\"", d.display()));
+        }
+        say(tr!("Loading the match in CS2…", "Carregando a partida no CS2…"));
+        // +playdemo waits for the main menu; if it hasn't even started after 90 s, ask again through the console
+        // (never twice: a second load mid-way would break the seeks).
+        let playing = "Host activate: Playing Demo";
+        let mut mark = 0;
+        if !con.wait_for(playing, 90.0, 0)? && !con.wait_for("Executing deferred playdemo", 0.1, 0)? {
+            mark = con.mark(); // only a load started by this request counts
+            con.send(&format!("playdemo \"{dem}\""));
+        }
+        if !con.wait_for(playing, s.load_timeout as f64, mark)? {
+            return Err(t!("The match did not load in {} seconds.", "A partida não carregou em {} segundos.", s.load_timeout));
+        }
+        let loaded = dll.is_some() && con.wait_for("LoadLibraryA OK", 5.0, 0)?;
+        if dll.is_some() && !loaded {
+            say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
+        }
+        let pov_hud = loaded && !s.clean_hud;
+        let mut me = Self { con, _game, ffmpeg, fps: s.fps, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
+        sleep(5.0);
+        me.con.send("demo_pause");
+        me.con.send("demoui"); // toggle: hides the playback bar, which is shown on load
+        for (k, v) in CVARS.iter().chain(if s.clean_hud { CLEAN_HUD } else { FULL_HUD }) {
+            if let Some(old) = me.con.get(k)? {
+                me.restore.push((k.to_string(), old));
+            }
+            me.con.send(&format!("{k} {v}"));
+        }
+        if let Some(old) = me.con.get("volume")? {
+            me.volume = old.clone();
+            me.restore.push(("volume".into(), old));
+        }
+        me.con.send("volume 0");
+        me.con.send("mirv_streams settings remove hl");
+        me.con.send(&format!(
+            "mirv_streams settings add ffmpeg hl \"{} {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
+            encoder_args(encoder, &s.bitrate, true).join(" ")
+        ));
+        me.con.send("mirv_streams record screen enabled 1");
+        me.con.send("mirv_streams record screen settings hl");
+        me.con.send("mirv_streams record startMovieWav 1");
+        Ok(me)
+    }
+
+    fn seek(&mut self, tick: i32, slot: i32) -> Res<()> {
+        if self.pov_on {
+            // it stays locked on the last clip's player
+            self.con.send("dt2_pov 0");
+            self.pov_on = false;
+            sleep(3.0); // it reloads the view with a seek of its own, which must not land after ours
+        }
+        let mark = self.con.mark();
+        self.con.send("demo_pause");
+        self.con.send(&format!("demo_gototick {}", tick.max(0)));
+        sleep(3.0); // the seek resets TrueView (and may restore the previous camera), so choose it afterwards
+        self.con.send(&format!("spec_player {}", slot + 1));
+        let want = format!("TrueView active for slot {slot}");
+        let t = Instant::now();
+        // The *last* camera line counts; spec_player prints nothing if the camera is already right.
+        // A demo from before the last update of CS2 plays without TrueView, and then nothing confirms the camera.
+        let silent = self.con.last(0, |l| l.contains("TrueView is DISABLED") || l.starts_with("TrueView active")).is_some_and(|l| l.contains("DISABLED"));
+        if silent {
+            sleep(0.5);
+        }
+        while !silent && self.con.last(mark, |l| l.starts_with("TrueView active for slot ")).as_deref() != Some(&want) {
+            if t.elapsed().as_secs() >= 3 {
+                (self.say)(tr!("Warning: CS2 did not confirm the camera of this clip.", "Aviso: o CS2 não confirmou a câmera deste clipe."));
+                break;
+            }
+            sleep(0.1);
+        }
+        if self.pov_hud {
+            // the player's own HUD instead of the spectator one; locks on the current camera
+            let mark = self.con.mark();
+            self.con.send("dt2_pov 1");
+            self.pov_on = true;
+            if !self.con.wait_for("'s own HUD", 5.0, mark)? {
+                (self.say)(tr!("Warning: the player's HUD did not turn on. This clip will have the spectator HUD.", "Aviso: a HUD do jogador não ligou. Este clipe sai com a HUD de espectador."));
+            }
+            sleep(1.0);
+        }
+        Ok(())
+    }
+
+    /// What `slot` sees at `tick`, without the HUD, as two pictures: with the weapon and without it.
+    pub fn scene(&mut self, tick: i32, slot: i32, look: &str, with: &Path, without: &Path) -> Res<()> {
+        let hud = std::mem::replace(&mut self.pov_hud, false);
+        let sought = self.seek(tick, slot);
+        self.pov_hud = hud;
+        sought?;
+        let take = tempfile::tempdir().map_err(err)?;
+        for c in ["cl_drawhud 0".into(), format!("mirv_streams record name \"{}\"", take.path().display()), format!("host_framerate {}", self.fps)] {
+            self.con.send(&c);
+        }
+        sleep(0.5);
+        for c in ["mirv_streams record start", "r_drawviewmodel 0", "mirv_streams record end"] {
+            self.con.send(c);
+            sleep(0.7);
+        }
+        for c in ["r_drawviewmodel 1", "host_framerate 0", "cl_drawhud 1"] {
+            self.con.send(c);
+        }
+        sleep(1.5); // let HLAE's ffmpeg finalize the mp4
+        let video = walk(take.path()).into_iter().find(|f| f.ends_with("video.mp4")).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."))?;
+        let seconds = crate::post::probe(&self.ffmpeg, &video)?.0;
+        crate::post::grab(&self.ffmpeg, &video, seconds - 0.05, look, without)?;
+        crate::post::grab(&self.ffmpeg, &video, 0.0, look, with)?;
+        Ok(())
+    }
+
+    /// `slot` seen from in front, a little to his right, at `tick`: the picture (`out[0]`) and the players alone, white
+    /// on black (`out[1]`), for cutting him out. The camera stands still on a campath placed from his eyes.
+    /// No particles: the matte would cut out the smoke of the shot as if it were him.
+    pub fn portrait(&mut self, tick: i32, slot: i32, look: &str, out: &[PathBuf; 2]) -> Res<()> {
+        let hud = std::mem::replace(&mut self.pov_hud, false);
+        let sought = self.seek(tick, slot);
+        self.pov_hud = hud;
+        sought?;
+        let mark = self.con.mark();
+        for c in ["mirv_campath clear", "mirv_campath add", "mirv_campath print", "mirv_campath clear"] {
+            self.con.send(c);
+        }
+        self.con.wait_for("Current gameTime:", 5.0, mark)?;
+        let nums = |l: Option<String>| l.map(|l| Regex::new(r"-?\d+\.\d+").unwrap().find_iter(&l).filter_map(|m| m.as_str().parse::<f64>().ok()).collect::<Vec<_>>()).unwrap_or_default();
+        let time = nums(self.con.last(mark, |l| l.contains("Current gameTime:"))).last().copied().ok_or(tr!("HLAE did not tell the time of the demo.", "O HLAE não disse o tempo da demo."))?;
+        let view = nums(self.con.last(mark, |l| l.starts_with("Current ( x y z )")));
+        let [x, y, z, _fov, _pitch, yaw, _] = view[..] else { return Err(tr!("HLAE did not tell where the player is.", "O HLAE não disse onde está o jogador.").into()) };
+        let (s, c) = yaw.to_radians().sin_cos();
+        let cam = [x + 74.0 * c + 28.0 * s, y + 74.0 * s - 28.0 * c, z - 16.0];
+        let to = [x - cam[0], y - cam[1], z - 11.0 - cam[2]];
+        let (pitch, yaw) = (-to[2].atan2(to[0].hypot(to[1])).to_degrees(), to[1].atan2(to[0]).to_degrees());
+        let (hp, hy) = (pitch.to_radians() / 2.0, yaw.to_radians() / 2.0);
+        let q = [hp.cos() * hy.cos(), -hp.sin() * hy.sin(), hp.sin() * hy.cos(), hp.cos() * hy.sin()];
+        let take = tempfile::tempdir().map_err(err)?;
+        let points: String = [-1.0, -0.5, 0.5, 1.0].iter().map(|d| format!(
+            "<p t=\"{:.6}\" x=\"{:.3}\" y=\"{:.3}\" z=\"{:.3}\" fov=\"58\" rx=\"0\" ry=\"{pitch:.4}\" rz=\"{yaw:.4}\" qw=\"{:.7}\" qx=\"{:.7}\" qy=\"{:.7}\" qz=\"{:.7}\"/>\n",
+            time + d, cam[0], cam[1], cam[2], q[0], q[1], q[2], q[3])).collect();
+        let path = take.path().join("cam.xml");
+        fs::write(&path, format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<campath positionInterp=\"linear\" rotationInterp=\"sLinear\" fovInterp=\"linear\">\n<points>\n{points}</points>\n</campath>\n")).map_err(err)?;
+        let mark = self.con.mark();
+        for c in [
+            format!("mirv_campath load \"{}\"", path.display()), "demo_pause".into(), format!("demo_gototick {}", tick - 12), "spec_mode 4".into(),
+            "cl_drawhud 0".into(), "r_drawparticles 0".into(), "mirv_streams add playersMatte hlme".into(), "mirv_streams edit hlme settings hl".into(), "mirv_streams edit hlme record 1".into(),
+            "mirv_campath enabled 1".into(), format!("mirv_streams record name \"{}\"", take.path().display()), format!("host_framerate {}", self.fps), "mirv_cmd clear".into(),
+            format!("mirv_cmd addAtTick {tick} mirv_streams record start"), format!("mirv_cmd addAtTick {} mirv_streams record end", tick + 4),
+            format!("mirv_cmd addAtTick {} echo HL_PORTRAIT", tick + 4), format!("mirv_cmd addAtTick {} demo_pause", tick + 4),
+        ] {
+            self.con.send(&c);
+        }
+        sleep(3.0); // the seek must settle before playing
+        self.con.send("demo_resume");
+        let done = self.con.wait_line(40.0, mark, |l| l.trim() == "HL_PORTRAIT");
+        for c in ["demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_campath enabled 0", "mirv_campath clear", "mirv_streams remove hlme", "cl_drawhud 1", "r_drawparticles 1", "spec_mode 1"] {
+            self.con.send(c);
+        }
+        if !done? {
+            return Err(tr!("CS2 did not reach the moment of the picture.", "O CS2 não chegou ao momento da foto.").into());
+        }
+        sleep(1.5); // let HLAE's ffmpeg finalize the mp4s
+        let files = walk(take.path());
+        let video = |matte: bool| files.iter().find(|f| f.ends_with("video.mp4") && f.parent().is_some_and(|d| d.ends_with("hlme")) == matte).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."));
+        crate::post::grab(&self.ffmpeg, video(false)?, 0.0, look, &out[0])?;
+        crate::post::grab(&self.ffmpeg, video(true)?, 0.0, "scale=1280:720", &out[1])?;
+        Ok(())
+    }
+
+    /// The demo time of the current tick, as campaths count it: (tick, time).
+    fn demo_time(&self) -> Res<(i32, f64)> {
+        let mark = self.con.mark();
+        for c in ["mirv_campath clear", "mirv_campath add", "mirv_campath print", "mirv_campath clear"] {
+            self.con.send(c);
+        }
+        self.con.wait_for("Current gameTime:", 5.0, mark)?;
+        let line = self.con.last(mark, |l| l.contains("Current gameTime:")).unwrap_or_default();
+        let re = Regex::new(r"Current tick: (\d+).*Current gameTime: (-?[\d.]+)").unwrap();
+        let c = re.captures(&line).ok_or(tr!("HLAE did not tell the time of the demo.", "O HLAE não disse o tempo da demo."))?;
+        Ok((c[1].parse().map_err(err)?, c[2].parse().map_err(err)?))
+    }
+
+    /// Records `job` into `out`; false if CS2 or HLAE didn't deliver the clip. `camera`: the opening's campath, which
+    /// hands over to my first person where it ends.
+    pub fn record(&mut self, job: &Job, out: &Path, camera: Option<&[crate::cine::Point]>) -> Res<bool> {
+        if std::mem::replace(&mut self.dirty, job.stop >= job.round_end) {
+            // Seeking leaves it there; seeing a round start takes it away.
+            self.con.send("demo_pause");
+            self.con.send(&format!("demo_gototick {}", (job.reset - 32).max(0)));
+            sleep(3.0);
+            self.con.send("demo_resume");
+            sleep(2.0);
+        }
+        self.seek(job.lead, job.slot)?;
+        // The end-of-match screen opens on the very tick of the last kill.
+        self.con.send("mirv_panorama panelStyle panelId=EndOfMatch opacity=0");
+        // mirv_streams writes video.mp4 + a .wav under <take>/take0000/
+        let take = out.with_file_name(format!(".take_{}", out.file_stem().unwrap_or_default().to_string_lossy()));
+        let _ = fs::remove_dir_all(&take);
+        fs::create_dir_all(&take).map_err(err)?;
+        let mark = self.con.mark();
+        if let Some(points) = camera {
+            let (now, time) = self.demo_time()?;
+            let file = take.join("camera.xml");
+            fs::write(&file, crate::cine::xml(points, |t| time + (t - now) as f64 / crate::demo::TICKRATE as f64)).map_err(err)?;
+            let arrive = points.last().map_or(job.start, |p| p.0);
+            for c in [
+                format!("mirv_campath load \"{}\"", file.display()), "mirv_campath enabled 1".into(), "r_drawviewmodel 0".into(), "cl_drawhud 0".into(),
+            ] {
+                self.con.send(&c);
+            }
+            self.con.send("mirv_cmd clear");
+            for c in ["mirv_campath enabled 0", "r_drawviewmodel 1", "cl_drawhud 1"] {
+                self.con.send(&format!("mirv_cmd addAtTick {arrive} {c}"));
+            }
+        } else {
+            self.con.send("mirv_cmd clear");
+        }
+        self.con.send(&format!("mirv_streams record name \"{}\"", take.display()));
+        self.con.send(&format!("host_framerate {}", if job.slow { self.fps * 2 } else { self.fps })); // slow motion needs twice the frames
+        for (t, slot) in &job.switches {
+            self.con.send(&format!("mirv_cmd addAtTick {t} spec_player {}", slot + 1));
+        }
+        self.con.send(&format!("mirv_cmd addAtTick {} mirv_streams record end", job.stop));
+        self.con.send(&format!("mirv_cmd addAtTick {} volume 0", job.stop));
+        self.con.send(&format!("mirv_cmd addAtTick {} echo HL_CLIP_DONE", job.stop));
+        self.con.send(&format!("mirv_cmd addAtTick {} demo_pause", job.stop)); // not a moment later: the match may end there
+        for c in [format!("volume {}", self.volume), "mirv_streams record start".into()] {
+            self.con.send(&if job.lead < job.start { format!("mirv_cmd addAtTick {} {c}", job.start) } else { c });
+        }
+        self.con.send("demo_resume");
+        // Normally faster than real time; 10x + margin covers a slow PC.
+        let done = self.con.wait_line(60.0 + 10.0 * (job.stop - job.lead) as f64 / 64.0, mark, |l| l.trim() == "HL_CLIP_DONE");
+        for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0"] {
+            self.con.send(c);
+        }
+        if camera.is_some() {
+            for c in ["mirv_campath enabled 0", "mirv_campath clear", "r_drawviewmodel 1", "cl_drawhud 1"] {
+                self.con.send(c);
+            }
+        }
+        let done = done?;
+        sleep(2.0); // let HLAE's ffmpeg finalize the mp4
+        let files = walk(&take);
+        let find = |end: &str| {
+            files.iter().find(|f| f.to_string_lossy().ends_with(end) && f.metadata().is_ok_and(|m| m.len() > 0))
+        };
+        let Some(video) = find("video.mp4").filter(|_| done) else { return Ok(false) };
+        let mut a = args!["-loglevel", "error", "-y", "-i", video.display()];
+        if let Some(wav) = find(".wav") {
+            a.extend(args!["-i", wav.display(), "-c:a", "aac", "-b:a", "192k"]);
+            a.extend(if job.stop < job.end { args!["-af", "apad"] } else { args!["-shortest"] });
+        }
+        if job.stop < job.end {
+            a.extend(args!["-vf", "tpad=stop=-1:stop_mode=clone", "-t", job.seconds()]);
+            a.extend(encoder_args("libx264", "", true));
+        } else {
+            a.extend(args!["-c:v", "copy"]);
+        }
+        a.push(out.display().to_string());
+        let (ok, _) = crate::post::run(&self.ffmpeg, &a, &AtomicBool::new(false))?;
+        if ok {
+            let _ = fs::remove_dir_all(&take);
+        }
+        Ok(ok)
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        for (k, v) in &self.restore {
+            self.con.send(&format!("{k} {v}"));
+        }
+        self.con.send("host_writeconfig");
+        self.con.send("quit");
+        for _ in 0..30 {
+            if !win::is_running("cs2.exe") {
+                break;
+            }
+            sleep(0.5);
+        }
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_config_becomes_borderless() {
+        let file = |v: [u32; 6]| {
+            let k = ["fullscreen", "defaultres", "defaultresheight", "nowindowborder", "fullscreen_min_on_focus_loss", "monitor_index"];
+            k.iter().zip(v).map(|(k, v)| format!("\t\"setting.{k}\"\t\t\"{v}\"\n")).collect::<String>()
+        };
+        assert_eq!(borderless(&file([1, 1920, 1080, 0, 1, 2]), 1280, 960), file([0, 1280, 960, 1, 0, 2]));
+    }
+}
+
