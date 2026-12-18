@@ -89,7 +89,7 @@ fn half(v: &[f32], w: usize, h: usize) -> Vec<f32> {
 }
 
 /// A pseudo random number from -1 to 1, the same for the same `n`.
-fn noise(n: u32) -> f32 {
+pub fn noise(n: u32) -> f32 {
     let mut x = n.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
     x ^= x >> 15;
     x = x.wrapping_mul(0x2C1B_3C6D);
