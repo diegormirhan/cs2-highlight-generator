@@ -31,7 +31,12 @@ pub struct Settings {
     pub music: String, // empty = game sound only
     pub width: u32,
     pub height: u32,
-    pub stretched: bool, // record CS2 at 1280x960 and stretch it to the final 16:9
+    pub stretched: bool, // record CS2 in 4:3 and stretch it to the final 16:9
+    pub blur: bool, // motion blur: each frame of the clips mixes frames recorded in between
+    pub focus: bool, // what is far goes out of focus
+    pub sky: String, // a name of `cs2::SKIES`; empty = the map's
+    pub filter: String, // a name of `post::filter`; empty = the colors of the game
+    pub weather: String, // "" | "rain" | "snow"
     pub saturation: f64,
     pub fps: u32,
     pub bitrate: String,
@@ -77,6 +82,11 @@ impl Default for Settings {
             width: 1920,
             height: 1080,
             stretched: true,
+            blur: true,
+            focus: false,
+            sky: String::new(),
+            filter: String::new(),
+            weather: String::new(),
             saturation: 1.5,
             fps: 60,
             bitrate: "20M".into(),
@@ -140,9 +150,9 @@ impl Settings {
         write_atomic(&app_dir().join("settings.json"), &serde_json::to_string_pretty(self).map_err(err)?)
     }
 
-    /// CS2 window size: 1280x960 when stretched (scaled to the final 16:9 later), else the final size.
+    /// CS2 window size: 4:3 as tall as the video when stretched (only widened to 16:9 later), else the final size.
     pub fn record_size(&self) -> (u32, u32) {
-        if self.stretched { (1280, 960) } else { (self.width, self.height) }
+        if self.stretched { (self.height.max(960) * 4 / 3, self.height.max(960)) } else { (self.width, self.height) }
     }
 
     pub fn ffmpeg_path(&self) -> Res<PathBuf> {
@@ -200,6 +210,7 @@ mod tests {
         assert_eq!((s.pre, s.fps, s.post, s.recorder.as_str()), (3.0, 60, 1.5, "hlae"));
         assert_eq!(s.order, "auto");
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());
-        assert_eq!(s.record_size(), (1280, 960));
+        assert_eq!(s.record_size(), (1440, 1080));
+        assert_eq!(Settings { width: 2560, height: 1440, ..s.clone() }.record_size(), (1920, 1440));
     }
 }
