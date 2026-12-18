@@ -28,6 +28,7 @@ mod stats;
 mod steam;
 mod tools;
 mod update;
+mod weather;
 mod win;
 
 use chrono::{DateTime, Local};
@@ -337,7 +338,6 @@ fn clips(app: AppHandle, state: State<clips::Clips>) -> Value {
     json!({ "list": list, "status": status, "folder": clips::folder(&s) })
 }
 
-/// A small frame of a video, for the lists.
 /// The newer version there is; None: this is the last one.
 #[tauri::command]
 async fn check_update() -> Res<Option<String>> {
@@ -349,11 +349,20 @@ fn install_update(handle: AppHandle) {
     update::start(handle);
 }
 
+/// A small frame of a video, for the lists.
 #[tauri::command]
 async fn cover(video: PathBuf) -> Res<tauri::ipc::Response> {
     // off the threads of the commands: the first time the covers wait for each other, and the page could not load
     let read = move || std::fs::read(library::cover(&Settings::load().ffmpeg_path()?, &video)?).map_err(err);
     Ok(tauri::ipc::Response::new(tauri::async_runtime::spawn_blocking(read).await.map_err(err)??))
+}
+
+/// Brings the clips of the old folder to the one in the settings.
+#[tauri::command(async)]
+fn move_clips(handle: AppHandle, from: PathBuf) -> Res<usize> {
+    let out = clips::relocate(&from, &clips::folder(&Settings::load()));
+    let _ = handle.emit("clips", ());
+    out
 }
 
 #[tauri::command(async)]
@@ -600,7 +609,7 @@ pub fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, delete_clip, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
             open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
