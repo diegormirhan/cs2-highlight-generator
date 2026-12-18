@@ -297,6 +297,17 @@ fn swell(gain: f64, kills: &[f64]) -> String {
 /// Joins the clips into `out` in one FFmpeg pass: opening text, slow motion, crossfades, music, loudness.
 /// Every clip fills width x height: a 4:3 recording is stretched to 16:9, like playing "4:3 stretched". A vertical
 /// video shows the middle of that picture over a blurred copy of it.
+/// The FFmpeg filters of a color preset, to go after another one.
+pub fn filter(name: &str) -> &'static str {
+    match name {
+        "cinema" => ",colorbalance=rs=-0.08:bs=0.1:rh=0.08:bh=-0.08,curves=all='0/0 0.25/0.2 0.75/0.8 1/1'",
+        "warm" => ",colorbalance=rm=0.08:bm=-0.1:rh=0.05:bh=-0.06",
+        "cold" => ",colorbalance=rm=-0.08:bm=0.1:rh=-0.04:bh=0.05",
+        "noir" => ",hue=s=0,curves=all='0/0 0.25/0.16 0.75/0.84 1/1'",
+        _ => "",
+    }
+}
+
 pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out: &Path, cancel: &AtomicBool) -> Res<()> {
     let Edit { mut clips, lines, vertical, music } = edit;
     let tmp = tempfile::tempdir().map_err(err)?;
@@ -373,8 +384,8 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             ));
         }
         let saturation = s.saturation * if c.enemy { 0.5 } else { 1.0 };
-        if saturation != 1.0 {
-            f.push(format!("eq=saturation={saturation}")); // game footage only, not the graphics
+        if saturation != 1.0 || !s.filter.is_empty() {
+            f.push(format!("eq=saturation={saturation}{},format=yuv420p", filter(&s.filter))); // game footage only, not the graphics
         }
         if vertical {
             f.push(format!(
@@ -441,6 +452,15 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             (v, a) = (nv, na);
         }
     }
+    let mut joined = "vc";
+    if ["rain", "snow"].contains(&s.weather.as_str()) {
+        let (cw, ch) = if vertical { (1080, 1920) } else { (w, h) };
+        let file = tmp.path().join("weather.mkv");
+        crate::weather::make(ffmpeg, s.weather == "snow", cw as usize / 4 * 2, ch as usize / 4 * 2, fps, &file)?;
+        let wi = input(args!["-stream_loop", -1, "-i", file.display()]);
+        graph.push(format!("[{wi}:v]scale={cw}:{ch},setsar=1,format=yuv420p,settb=AVTB[wt];[vc]settb=AVTB[vw];[vw][wt]blend=all_mode=addition:shortest=1[wx]"));
+        joined = "wx";
+    }
     let total = durs.iter().sum::<f64>() - fades.iter().sum::<f64>();
     let fo = (total - FADE_OUT).max(0.0);
     if vertical {
@@ -448,9 +468,9 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         if let Some([_, who]) = &lines {
             f.push(text.draw(who, Face::Bold, [&(1500 / who.chars().count().max(1)).min(50).to_string(), "(w-tw)/2", "362", "white"], (0.0, 1e6), 1.0)?);
         }
-        graph.push(format!("[vc]{}[vt]", if f.is_empty() { "null".into() } else { f.join(",") }));
+        graph.push(format!("[{joined}]{}[vt]", if f.is_empty() { "null".into() } else { f.join(",") }));
     } else {
-        graph.push("[vc]null[vt]".into());
+        graph.push(format!("[{joined}]null[vt]"));
     }
     graph.push(format!(
         "[vt]fade=t=in:d=0.2,fade=t=out:st={fo:.3}:d={FADE_OUT},\
@@ -594,6 +614,9 @@ pub mod tests {
         let dur = probe(&ff, &out).unwrap().0;
         assert!(dur > 2.5 && dur < 5.9, "{dur}");
         assert!(Music::load(&ff, &out.with_extension("txt")).is_err());
+        for (filter, weather, vertical) in [("cinema", "rain", false), ("noir", "snow", true), ("warm", "", false), ("cold", "", false)] {
+            go(&Settings { filter: filter.into(), weather: weather.into(), ..s.clone() }, Edit { vertical, ..Default::default() }).unwrap();
+        }
         let stop = compile_video(&s, &ff, &enc, Edit { clips: clips.to_vec(), ..Default::default() }, &out, &AtomicBool::new(true));
         assert_eq!(stop.unwrap_err(), cancelled());
         assert!(std::fs::read_dir(d.path()).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().contains(".part")));
