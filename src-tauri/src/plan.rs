@@ -5,9 +5,13 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Part of the name of every clip. Another number when clips are recorded differently, so that old ones are not reused:
-/// 2 = round radar, no end-of-match screen over the last ones.
-pub const TAKE: [&str; 2] = ["_hud2", "_limpo2"];
+/// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics.
+pub const TAKES: &str = r"_(?:hud|limpo)(?:2|3_\d+x\d+[a-z]*)";
+/// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
+pub fn take(s: &Settings) -> String {
+    let (w, h) = s.record_size();
+    format!("_{}3_{w}x{h}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blur { "b" } else { "" }, if s.focus { "f" } else { "" }, s.sky, crate::skins::tag(s))
+}
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
 const LONE: (f64, f64) = (2.5, 1.5);
@@ -215,7 +219,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
     let (pre, post, gap) = ((s.pre * tr) as i32, (s.post * tr) as i32, (s.join_gap * tr) as i32);
     let gap = if song { gap.min((APART * tr) as i32 - pre - post) } else { gap };
     // Clips recorded without the HUD are never reused with it. ("" = older clips, with players visible through walls.)
-    let hud = format!("{}{}", TAKE[s.clean_hud as usize], crate::skins::tag(s));
+    let hud = take(s);
     let around = |max: (f64, f64)| ((s.pre.min(max.0) * tr) as i32, (s.post.min(max.1) * tr) as i32);
     let mut out = Plan::default();
     if s.mode == "match" {
@@ -423,7 +427,7 @@ pub mod tests {
         let me = build(&info, &s, &none).me;
         assert_eq!(me.iter().map(|j| j.kills.len()).collect::<Vec<_>>(), [2, 1, 1]); // third kill > pre+post+gap away
         assert_eq!((me[0].title.as_str(), me[1].title.as_str()), ("ROUND 1", "ROUND 1  ·  3K · CLUTCH 1v2"));
-        assert_eq!(names(&me), ["R01_ak47_a+b_limpo2", "R01_ak47_c_limpo2", "R02_m4a1_silencer_d_limpo2"]);
+        assert_eq!(names(&me), ["R01_ak47_a+b_limpo3_1440x1080b", "R01_ak47_c_limpo3_1440x1080b", "R02_m4a1_silencer_d_limpo3_1440x1080b"]);
         assert_eq!(me.iter().map(Job::seconds).collect::<Vec<_>>(), [7.0, 6.0, 4.0]); // the lone kill is shorter
         assert_eq!(me.iter().map(|j| j.slow).collect::<Vec<_>>(), [false, true, false]); // only the clutch's last kill
         assert!(me[1].score > me[0].score && me[0].score > me[2].score);
@@ -434,7 +438,7 @@ pub mod tests {
         // Turning the HUD on must re-record, never reuse a clip recorded without it.
         for mode in ["kills", "match"] {
             let p = |clean_hud| build(&info, &Settings { mode: mode.into(), clean_hud, ..s.clone() }, &none).all().map(|j| j.name.clone()).collect::<Vec<_>>();
-            assert!(p(false).iter().all(|n| n.ends_with("_hud2")) && p(true).iter().all(|n| n.ends_with("_limpo2")));
+            assert!(p(false).iter().all(|n| n.ends_with("_hud3_1440x1080b")) && p(true).iter().all(|n| n.ends_with("_limpo3_1440x1080b")));
         }
     }
 
@@ -442,7 +446,7 @@ pub mod tests {
     fn skip_and_filters() {
         let info = synthetic();
         let p = build(&info, &Settings::default(), &HashSet::from([640, 704]));
-        assert_eq!(names(&p.victim), ["R01_ak47_c_limpo2"]); // not the unchecked moment, nor the round with a lone kill
+        assert_eq!(names(&p.victim), ["R01_ak47_c_limpo3_1440x1080b"]); // not the unchecked moment, nor the round with a lone kill
         assert!((p.victim[0].seconds() - 1.4).abs() < 0.02);
         assert_eq!(p.me.len(), 2);
         let only = Settings { only_highlights: true, include_victims: false, ..Default::default() };
