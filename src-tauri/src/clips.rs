@@ -1,0 +1,743 @@
+//! Clips made while the user plays. FFmpeg films the CS2 window with the video card's encoder and this module keeps the
+//! last moments, already compressed, one second per piece. A clip is just a list of those pieces, so making one costs
+//! nothing during the match. Who decides: the kills CS2 reports (live.rs) and a keyboard shortcut.
+use crate::audio::{self, clock};
+use crate::config::{app_dir, err, Res, Settings};
+use crate::discord::{self, Discord};
+use crate::live::{self, Live};
+use crate::post::{args, command};
+use crate::{plan, post, steam, win};
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub on: bool,
+    pub auto: Vec<String>, // 2K, 3K, 4K, ACE, FACA
+    pub before: f64,       // seconds around each kill
+    pub after: f64,
+    pub key: String,
+    pub chime: String, // sound of a saved clip: marimba | cristal | kalimba | piano
+    pub length: f64, // of a clip made with the shortcut
+    pub height: u32,
+    pub fps: u32,
+    pub mbps: u32,
+    pub sound: String, // game | all | none
+    pub dir: String,   // empty = Clips inside the videos folder
+    pub at_end: bool,  // files are written when the match ends or CS2 closes
+    pub disk: bool,    // the last moments wait on the disk and not in memory
+    pub discord: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            on: false,
+            auto: ["3K", "4K", "ACE"].map(String::from).into(),
+            before: 6.0,
+            after: 3.0,
+            key: "F8".into(),
+            chime: "marimba".into(),
+            length: 30.0,
+            height: 1080,
+            fps: 60,
+            mbps: 20,
+            sound: "game".into(),
+            dir: String::new(),
+            at_end: true,
+            disk: false,
+            discord: false,
+        }
+    }
+}
+
+impl Options {
+    /// What changes the recording itself.
+    fn recording(&self) -> impl PartialEq {
+        (self.before.to_bits(), self.after.to_bits(), self.length.to_bits(), self.height, self.fps, self.mbps, self.sound.clone(), self.disk)
+    }
+}
+
+pub fn folder(s: &Settings) -> PathBuf {
+    if s.clips.dir.is_empty() { Path::new(&s.output_dir).join("Clips") } else { PathBuf::from(&s.clips.dir) }
+}
+
+// ---------- the last moments ----------
+
+enum Data {
+    Ram(Vec<u8>),
+    Disk(PathBuf),
+}
+
+/// One second of video and sound (MPEG-TS), starting with a full picture.
+struct Piece {
+    n: u64,
+    at: f64, // on `clock`
+    data: Data,
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if let Data::Disk(p) = &self.data {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+type Pieces = BTreeMap<u64, Arc<Piece>>;
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Cuts FFmpeg's stream where each full picture starts.
+#[derive(Default)]
+struct Cutter {
+    tables: [Vec<u8>; 2], // the stream's own index: every piece starts with it
+    current: Option<(f64, Vec<u8>)>,
+}
+
+impl Cutter {
+    /// The piece that ended, if this packet starts another: (its first moment, in seconds; its bytes).
+    fn feed(&mut self, p: &[u8]) -> Option<(f64, Vec<u8>)> {
+        let id = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
+        if id == 0 || id == 0x1000 {
+            self.tables[(id != 0) as usize] = p.to_vec();
+            return None;
+        }
+        let (video, starts, extra) = (id == 0x100, p[1] & 0x40 != 0, p[3] & 0x20 != 0);
+        let mut done = None;
+        if video && starts && extra && p[4] > 0 && p[5] & 0x40 != 0 {
+            if let Some(t) = p.get(5 + p[4] as usize + 9..).filter(|t| t.len() >= 5) {
+                let ticks = ((t[0] as u64 >> 1 & 7) << 30) | ((t[1] as u64) << 22) | ((t[2] as u64 >> 1) << 15) | ((t[3] as u64) << 7) | (t[4] as u64 >> 1);
+                done = self.current.replace((ticks as f64 / 90000.0, self.tables.concat()));
+            }
+        }
+        if let Some((_, bytes)) = &mut self.current {
+            bytes.extend_from_slice(p);
+        }
+        done
+    }
+}
+
+struct Recorder {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    ring: Arc<Mutex<VecDeque<Arc<Piece>>>>,
+    problem: Arc<Mutex<String>>,
+    started: f64,
+    window: isize,
+    screen: bool, // films the monitor: the window gave no picture
+}
+
+impl Recorder {
+    fn start(s: &Settings, encoder: &str, pid: u32, window: isize, screen: bool) -> Res<Self> {
+        let o = &s.clips;
+        let (w, h) = (o.height * 16 / 9 / 2 * 2, o.height);
+        let source = if screen { format!("hmonitor={}", win::monitor_of(window)) } else { format!("hwnd={window}") };
+        let fit = if s.stretched { "scale" } else { "scale_aspect" };
+        let zero = clock();
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_micros();
+        // Frames count from `zero`, like the sound: the first one is stamped with the time that really passed.
+        let filter = format!(
+            "gfxcapture={source}:capture_cursor=0:max_framerate={}:width={w}:height={h}:resize_mode={fit},hwdownload,format=bgra,\
+             setpts='PTS-STARTPTS+if(eq(N,0),st(0,(RTCTIME-{unix})/1000000/TB),ld(0))'[v]",
+            o.fps
+        );
+        let mute = o.sound == "none";
+        let mut a = args!["-hide_banner", "-loglevel", "error"];
+        if !mute {
+            a.extend(args!["-f", "s16le", "-ar", audio::RATE, "-ac", 2, "-thread_queue_size", 1024, "-i", "pipe:0"]);
+        }
+        a.extend(args!["-filter_complex", filter, "-map", "[v]"]);
+        if !mute {
+            a.extend(args!["-map", "0:a", "-c:a", "aac", "-b:a", "192k"]);
+        }
+        let peak = format!("{}M", o.mbps * 3 / 2);
+        // vfr: after a while minimized, the game must not come with thousands of repeated pictures to compress.
+        a.extend(args!["-fps_mode", "vfr", "-g", o.fps, "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))", "-bf", 0, "-c:v", encoder, "-b:v", format!("{}M", o.mbps), "-maxrate", peak, "-bufsize", peak]);
+        a.extend(live_encoder(encoder));
+        a.extend(args!["-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", "-flush_packets", 1, "pipe:1"]);
+        const BELOW_NORMAL: u32 = 0x4000; // the game first
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = command(&s.ffmpeg_path()?)
+            .args(&a)
+            .creation_flags(BELOW_NORMAL | NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(err)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let problem = Arc::new(Mutex::new(String::new()));
+        if !mute {
+            let (stdin, stop, problem, all) = (child.stdin.take().unwrap(), stop.clone(), problem.clone(), o.sound == "all");
+            std::thread::spawn(move || {
+                if let Err(e) = audio::pump(if all { std::process::id() } else { pid }, all, zero, stdin, &stop) {
+                    *problem.lock().unwrap() = t!("The clips have no sound: {e}", "Os clipes estão sem som: {e}");
+                }
+            });
+        }
+        let (mut stderr, to) = (child.stderr.take().unwrap(), problem.clone());
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            if !text.is_empty() {
+                *to.lock().unwrap() = text;
+            }
+        });
+        let ring = Arc::new(Mutex::new(VecDeque::new()));
+        let (mut stdout, to, keep, disk) = (child.stdout.take().unwrap(), ring.clone(), o.length.max(o.before + o.after) + 10.0, o.disk);
+        std::thread::spawn(move || {
+            let (mut cutter, mut packet) = (Cutter::default(), [0; 188]);
+            NEXT.fetch_add(1, Relaxed); // not a continuation of an earlier recording
+            while stdout.read_exact(&mut packet).is_ok() {
+                let Some((at, bytes)) = cutter.feed(&packet) else { continue };
+                let n = NEXT.fetch_add(1, Relaxed);
+                let file = waiting().join(format!("{n}.ts"));
+                let data = if disk && fs::write(&file, &bytes).is_ok() { Data::Disk(file) } else { Data::Ram(bytes) };
+                let mut ring: std::sync::MutexGuard<VecDeque<Arc<Piece>>> = to.lock().unwrap();
+                ring.push_back(Arc::new(Piece { n, at: zero + at, data }));
+                while ring.front().is_some_and(|p| p.at < zero + at - keep) {
+                    ring.pop_front();
+                }
+            }
+        });
+        Ok(Self { child, stop, ring, problem, started: zero, window, screen })
+    }
+
+    fn filming(&self) -> bool {
+        !self.ring.lock().unwrap().is_empty()
+    }
+
+    /// The pieces that show the moments from `from` to `to`.
+    fn take(&self, from: f64, to: f64) -> Pieces {
+        self.ring.lock().unwrap().iter().filter(|p| p.at + 1.0 > from && p.at < to).map(|p| (p.n, p.clone())).collect()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn live_encoder(encoder: &str) -> Vec<String> {
+    match encoder {
+        "libx264" => args!["-preset", "ultrafast", "-pix_fmt", "yuv420p"],
+        e if e.ends_with("_amf") => args!["-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak"],
+        e if e.ends_with("_nvenc") => args!["-preset", "p4", "-rc", "vbr"],
+        _ => vec![],
+    }
+}
+
+/// The first video card encoder that works here; the processor is the last choice.
+fn pick_encoder(ffmpeg: &Path) -> String {
+    let works = |e: &&str| {
+        let mut a = args!["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra", "-frames:v", 5, "-c:v", e];
+        a.extend(live_encoder(e));
+        a.extend(args!["-f", "null", "-"]);
+        post::run(ffmpeg, &a, &AtomicBool::new(false)).is_ok_and(|r| r.0)
+    };
+    ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(works).unwrap_or("libx264").into()
+}
+
+/// Where the last moments wait when they are kept on the disk.
+fn waiting() -> PathBuf {
+    app_dir().join("clips")
+}
+
+// ---------- what deserves a clip ----------
+
+struct Clip {
+    label: String,
+    map: String,
+    when: DateTime<Local>,
+    pieces: Pieces,
+}
+
+/// The kills of the current round, with what was filmed around each.
+#[derive(Default)]
+struct Round {
+    kills: Vec<(f64, bool)>, // when; with the knife
+    taken: usize,
+    pieces: Pieces,
+}
+
+impl Round {
+    /// Holds what was filmed around the kills, once it has all been filmed (`force`: what there is by now).
+    fn hold(&mut self, now: f64, o: &Options, force: bool, film: &dyn Fn(f64, f64) -> Pieces) {
+        while let Some((at, _)) = self.kills.get(self.taken).copied().filter(|k| force || now > k.0 + o.after + 2.0) {
+            let mut from = at - o.before;
+            if self.taken > 0 {
+                let last = self.kills[self.taken - 1].0 + o.after;
+                if from - last < 6.0 {
+                    from = from.min(last); // too close to cut between them
+                }
+            }
+            self.pieces.extend(film(from, at + o.after));
+            self.taken += 1;
+        }
+    }
+
+    fn end(self, auto: &[String], map: &str) -> Option<Clip> {
+        let streak = match self.kills.len() { 0 | 1 => "", 2 => "2K", 3 => "3K", 4 => "4K", _ => "ACE" };
+        let knife = if self.kills.iter().any(|k| k.1) { "FACA" } else { "" };
+        let label = [streak, knife].into_iter().find(|l| auto.iter().any(|a| a == l))?;
+        (!self.pieces.is_empty()).then(|| Clip { label: label.into(), map: plan::map_name(map), when: Local::now(), pieces: self.pieces })
+    }
+}
+
+/// Follows what CS2 reports and turns it into clips.
+#[derive(Default)]
+struct Match {
+    live: Live,
+    counted: Option<i64>, // my kills so far
+    round: Round,
+    ready: Vec<Clip>, // to be written
+    over: bool,       // the match ended: time to write
+}
+
+impl Match {
+    fn close(&mut self, o: &Options, film: &dyn Fn(f64, f64) -> Pieces) {
+        self.round.hold(clock(), o, true, film);
+        self.ready.extend(std::mem::take(&mut self.round).end(&o.auto, &self.live.map));
+    }
+
+    /// True if another match started.
+    fn hear(&mut self, at: f64, new: Live, o: &Options, film: &dyn Fn(f64, f64) -> Pieces) -> bool {
+        let fresh = new.map != self.live.map;
+        let ended = new.phase == "gameover" && self.live.phase != "gameover";
+        if fresh || ended || (new.round == "freezetime" && self.live.round != "freezetime") {
+            self.close(o, film);
+        }
+        self.over |= fresh || ended;
+        if fresh {
+            self.counted = None; // the app may have opened in the middle of it
+        }
+        if new.phase == "warmup" || new.side.is_empty() {
+            self.counted = None;
+        } else {
+            let more = new.kills - self.counted.unwrap_or(new.kills);
+            self.round.kills.extend((0..more).map(|_| (at, new.knife)));
+            self.counted = Some(new.kills);
+        }
+        self.live = new;
+        fresh
+    }
+}
+
+/// Joins the pieces into an .mp4 without compressing again. Where pieces are missing, the clip cuts.
+fn write(clip: &Clip, ffmpeg: &Path, dir: &Path) -> Res<PathBuf> {
+    fs::create_dir_all(dir).map_err(err)?;
+    let tmp = tempfile::tempdir().map_err(err)?;
+    let mut runs: Vec<Vec<&Piece>> = vec![];
+    for p in clip.pieces.values() {
+        match runs.last_mut().filter(|r| r.last().unwrap().n + 1 == p.n) {
+            Some(run) => run.push(p),
+            None => runs.push(vec![p]),
+        }
+    }
+    let mut list = String::new();
+    for (i, run) in runs.iter().enumerate() {
+        let mut file = fs::File::create(tmp.path().join(format!("{i}.ts"))).map_err(err)?;
+        for p in run {
+            match &p.data {
+                Data::Ram(b) => std::io::Write::write_all(&mut file, b).map_err(err)?,
+                Data::Disk(from) => { std::io::copy(&mut fs::File::open(from).map_err(err)?, &mut file).map_err(err)?; }
+            }
+        }
+        list += &format!("file '{i}.ts'\n");
+    }
+    let names = tmp.path().join("list.txt");
+    fs::write(&names, list).map_err(err)?;
+    let place = if clip.map.is_empty() { "CS2".into() } else { plan::safe(&clip.map) };
+    let name = format!("{}_{place}_{}", clip.when.format("%Y-%m-%d_%H-%M-%S"), clip.label);
+    let mut out = dir.join(format!("{name}.mp4"));
+    for n in 2.. {
+        if !out.exists() {
+            break;
+        }
+        out = dir.join(format!("{name} ({n}).mp4"));
+    }
+    let a = args!["-loglevel", "error", "-y", "-f", "concat", "-i", names.display(), "-c", "copy", "-movflags", "+faststart", out.display()];
+    let (ok, log) = post::run(ffmpeg, &a, &AtomicBool::new(false))?;
+    if ok { Ok(out) } else { Err(t!("Could not save a clip: {log}", "Não consegui salvar um clipe: {log}")) }
+}
+
+#[derive(Serialize)]
+pub struct Saved {
+    path: PathBuf,
+    map: String,
+    label: String,
+    date: i64, // ms
+}
+
+/// The clips of the folder, newest first.
+pub fn list(s: &Settings) -> Vec<Saved> {
+    let name = regex::Regex::new(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+)_([^_ ]+)( \(\d+\))?\.mp4$").unwrap();
+    let read = |e: fs::DirEntry| {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let c = name.captures(&file)?;
+        let date = DateTime::<Local>::from(e.metadata().ok()?.modified().ok()?).timestamp_millis();
+        Some(Saved { path: e.path(), map: c[1].into(), label: c[2].into(), date })
+    };
+    let mut out: Vec<Saved> = fs::read_dir(folder(s)).into_iter().flatten().flatten().filter_map(read).collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.date));
+    out
+}
+
+// ---------- the thread that runs it all ----------
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub struct Status {
+    state: &'static str, // off | waiting (for CS2) | idle (not a competitive match) | starting | recording
+    problem: String,
+    heard: bool,    // CS2 is reporting the match
+    pending: usize, // clips to be written when the match ends
+    live: Live,
+}
+
+#[derive(Default)]
+pub struct Clips {
+    pub status: Mutex<Status>,
+    pressed: Mutex<Vec<f64>>,
+    quit: AtomicBool,
+    gone: AtomicBool,
+}
+
+impl Clips {
+    /// Writes what is pending and stops.
+    pub fn finish(&self) {
+        self.quit.store(true, Relaxed);
+        for _ in 0..600 {
+            if self.gone.load(Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+pub fn run(handle: AppHandle, busy: impl Fn() -> bool + Send + 'static, log: fn(&str)) {
+    std::thread::spawn(move || {
+        let _ = fs::remove_dir_all(waiting());
+        let _ = fs::create_dir_all(waiting());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&handle, &busy, log)));
+        let clips = handle.state::<Clips>();
+        if result.is_err() {
+            *clips.status.lock().unwrap_or_else(|e| e.into_inner()) = Status { state: "off", problem: tr!("Clip recording stopped because of an error. Reopen the app.", "A gravação de clipes parou por um erro. Reabra o app.").into(), ..Default::default() };
+            let _ = handle.emit("clips", ());
+        }
+        clips.gone.store(true, Relaxed);
+    });
+}
+
+/// The Discord status, on a thread of its own: its pipe may make us wait. Gets (application id, status).
+fn discord_thread(log: fn(&str)) -> std::sync::mpsc::Sender<Option<(String, serde_json::Value)>> {
+    let (send, wanted) = channel::<Option<(String, serde_json::Value)>>();
+    std::thread::spawn(move || {
+        let (mut link, mut want, mut shown, mut said) = (None::<Discord>, None, None, String::new());
+        loop {
+            match wanted.recv_timeout(Duration::from_secs(4)) { // it refuses more than 5 changes in 20 s
+                Ok(w) => want = wanted.try_iter().last().unwrap_or(w),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if want == shown {
+                continue;
+            }
+            let result = match &want {
+                None => link.take().map_or(Ok(()), |mut d| d.show(None)),
+                Some((id, what)) => {
+                    if link.as_ref().is_none_or(|d| d.id != *id) {
+                        link = None;
+                        match Discord::connect(id) {
+                            Ok(d) => link = Some(d),
+                            Err(e) => {
+                                if e != said {
+                                    log(&e);
+                                    said = e;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    link.as_mut().unwrap().show(Some(what.clone()))
+                }
+            };
+            match result {
+                Ok(()) => shown = want.clone(),
+                Err(e) => {
+                    log(&e);
+                    (link, shown) = (None, None);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    });
+    send
+}
+
+fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
+    let shared = handle.state::<Clips>();
+    // Tests film another program.
+    let game = std::env::var("CS2HL_GAME").unwrap_or("cs2.exe".into());
+    let (send, posts) = channel();
+    let mut send = Some(send);
+    let presence = discord_thread(log);
+    let card = crate::presence::Card::default();
+    card.follow();
+    let mut game_now = Match::default();
+    let (mut s, mut checked, mut pid, mut tried, mut since) = (Settings::load(), -100.0, None::<u32>, -100.0, 0);
+    let (mut recorder, mut made_with, mut encoder, mut blind) = (None::<Recorder>, None, None::<String>, false);
+    let (mut key, mut key_problem, mut manual, mut installed) = (String::new(), String::new(), Vec::<f64>::new(), None::<bool>);
+    let mut moved = false; // the game changed windows: films the new one
+    let (mut status, mut setup_problem, mut presented) = (Status::default(), String::new(), None);
+    loop {
+        let (quit, now) = (shared.quit.load(Relaxed), clock());
+        // Slow checks: the settings, and whether CS2 is open.
+        if now - checked > 2.0 {
+            checked = now;
+            s = Settings::load();
+            let wanted = s.clips.on || s.clips.discord;
+            // an app under test leaves the file of the real one alone
+            let mine = std::env::var_os("CS2HL_DATA").is_none() || !s.cs2_dir.is_empty();
+            if mine && installed != Some(wanted) {
+                let done = steam::find_cs2(&s.cs2_dir).and_then(|cs2| live::install(&cs2, wanted));
+                installed = Some(wanted);
+                setup_problem = done.err().unwrap_or_default();
+                if !setup_problem.is_empty() {
+                    log(&setup_problem);
+                }
+            }
+            if let Some(to) = if wanted { send.take() } else { None } {
+                if let Err(e) = live::listen(move |v| { let _ = to.send((clock(), v)); }) {
+                    log(&e);
+                    setup_problem = e;
+                }
+            }
+            let found = if busy() { None } else { win::pids(&game).first().copied() }; // busy: this app's own CS2
+            if found != pid {
+                pid = found;
+                status.heard = false;
+                since = Local::now().timestamp();
+            }
+            moved = recorder.as_ref().zip(pid.and_then(win::window_of)).is_some_and(|(r, w)| r.window != w);
+        }
+        let o = &s.clips;
+        let film = |from: f64, to: f64| recorder.as_ref().map(|r: &Recorder| r.take(from, to)).unwrap_or_default();
+
+        // The match.
+        let held = game_now.ready.len();
+        let mut heard = vec![];
+        match posts.recv_timeout(Duration::from_millis(100)) {
+            Ok(first) => heard = [first].into_iter().chain(posts.try_iter()).collect(),
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        for (at, v) in heard.into_iter().filter(|_| pid.is_some()) {
+            status.heard = true;
+            let new = game_now.live.next(&v);
+            if game_now.hear(at, new, o, &film) {
+                since = Local::now().timestamp();
+            }
+        }
+        game_now.round.hold(now, o, false, &film);
+        if pid.is_none() && !game_now.live.map.is_empty() {
+            game_now.hear(now, Live::default(), o, &film);
+        }
+
+        if game_now.ready.len() > held {
+            win::chime(&o.chime);
+        }
+
+        // Only competitive matches: the game reports Premier with this same name.
+        let wanted = pid.filter(|_| o.on && !quit && game_now.live.mode == "competitive");
+
+        // The shortcut. Waits for the last second to be filmed.
+        manual.extend(shared.pressed.lock().unwrap().drain(..));
+        let due: Vec<f64> = manual.iter().copied().filter(|at| now > at + 2.0 || wanted.is_none()).collect();
+        manual.retain(|at| !due.contains(at));
+        for at in due {
+            let pieces = film(at - o.length, at + 0.5);
+            if !pieces.is_empty() {
+                game_now.ready.push(Clip { label: "Clipe".into(), map: plan::map_name(&game_now.live.map), when: Local::now(), pieces });
+            }
+        }
+
+        // Recording.
+        if wanted.is_none() && recorder.is_some() {
+            game_now.close(o, &film);
+            game_now.over = true;
+        }
+        let died = recorder.as_mut().is_some_and(|r| r.child.try_wait().is_ok_and(|e| e.is_some()));
+        if died {
+            log(&format!("Clip recording stopped: {}", recorder.as_ref().unwrap().problem.lock().unwrap().trim()));
+        }
+        // No picture although the game is in front: films the whole monitor instead.
+        let black = recorder.as_ref().is_some_and(|r| !r.screen && now - r.started > 10.0 && !r.filming() && win::in_front(r.window));
+        if black {
+            log("The CS2 window gave no picture: recording the monitor.");
+        }
+        blind = (blind || black) && wanted.is_some();
+        let recipe = (o.recording(), s.stretched);
+        if wanted.is_none() || died || black || std::mem::take(&mut moved) || made_with.as_ref().is_some_and(|m| *m != recipe) {
+            (recorder, made_with) = (None, None);
+        }
+        if let Some(p) = wanted.filter(|_| recorder.is_none() && now - tried > 3.0) {
+            tried = now;
+            if let Some(window) = win::window_of(p) {
+                let made = s.ffmpeg_path().and_then(|f| {
+                    let e = encoder.get_or_insert_with(|| pick_encoder(&f)).clone();
+                    Recorder::start(&s, &e, p, window, blind)
+                });
+                match made {
+                    Ok(r) => (recorder, made_with) = (Some(r), Some(recipe)),
+                    Err(e) => log(&e),
+                }
+            }
+        }
+
+        // The shortcut belongs to this app only while CS2 is open.
+        let key_now = if wanted.is_some() { o.key.as_str() } else { "" };
+        if key != key_now {
+            let _ = handle.global_shortcut().unregister_all();
+            key = key_now.into();
+            key_problem = String::new();
+            if !key.is_empty() {
+                let done = handle.global_shortcut().on_shortcut(key.as_str(), |h, _, e| {
+                    if e.state == ShortcutState::Pressed {
+                        h.state::<Clips>().pressed.lock().unwrap().push(clock());
+                        win::chime(&Settings::load().clips.chime);
+                    }
+                });
+                if let Err(e) = done {
+                    log(&format!("Shortcut {key}: {e}"));
+                    key_problem = tr!("Another program already uses that shortcut. Choose another key in Settings.", "Outro programa já usa esse atalho. Escolha outra tecla em Ajustes.").into();
+                }
+            }
+        }
+
+        // Writing, on another thread: nothing filmed meanwhile is missed.
+        let size = |c: &Clip| c.pieces.values().map(|p| if let Data::Ram(b) = &p.data { b.len() } else { 0 }).sum::<usize>();
+        let full = game_now.ready.iter().map(size).sum::<usize>() > 1 << 30;
+        let over = std::mem::take(&mut game_now.over);
+        if !game_now.ready.is_empty() && (!o.at_end || over || full || quit || game_now.live.map.is_empty()) {
+            let (clips, s, handle) = (std::mem::take(&mut game_now.ready), s.clone(), handle.clone());
+            let job = std::thread::spawn(move || {
+                for c in &clips {
+                    if let Err(e) = s.ffmpeg_path().and_then(|f| write(c, &f, &folder(&s))) {
+                        log(&e);
+                    }
+                }
+                let _ = handle.emit("clips", ());
+            });
+            if quit {
+                let _ = job.join();
+            }
+        }
+
+        let telling = o.discord && pid.is_some() && !quit;
+        let on_steam = card.text(telling);
+        let show = telling.then(|| (discord::ID.to_string(), discord::activity(&game_now.live, &on_steam, since)));
+        if presented != show {
+            presented = show.clone();
+            let _ = presence.send(show);
+        }
+
+        let filming = recorder.as_ref().is_some_and(Recorder::filming);
+        let sound = recorder.as_ref().map(|r| r.problem.lock().unwrap().lines().next().unwrap_or_default().to_string()).unwrap_or_default();
+        status.problem = [&setup_problem, &key_problem, &sound].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default();
+        status.state = if !o.on { "off" } else if pid.is_none() { "waiting" } else if wanted.is_none() { "idle" } else if filming { "recording" } else { "starting" };
+        status.pending = game_now.ready.len();
+        status.live = game_now.live.clone();
+        let changed = std::mem::replace(&mut *shared.status.lock().unwrap(), status.clone()) != status;
+        if changed {
+            let _ = handle.emit("clips", ());
+        }
+        if quit {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn film(a: f64, b: f64) -> Pieces {
+        let piece = |n: u64| Arc::new(Piece { n, at: n as f64, data: Data::Ram(vec![]) });
+        (0..200).map(piece).filter(|p| p.at + 1.0 > a && p.at < b).map(|p| (p.n, p)).collect()
+    }
+
+    #[test]
+    fn a_round_keeps_what_surrounds_its_kills() {
+        let o = Options { before: 4.0, after: 2.0, ..Default::default() };
+        let mut r = Round { kills: vec![(20.0, false), (27.0, false), (60.0, true)], ..Default::default() };
+        r.hold(23.0, &o, false, &film);
+        assert_eq!(r.taken, 0); // still being filmed
+        r.hold(70.0, &o, false, &film);
+        let kept: Vec<u64> = r.pieces.keys().copied().collect();
+        assert_eq!(kept, (16..29).chain(56..62).collect::<Vec<_>>()); // the first two in one go, then a cut
+        assert_eq!(r.end(&o.auto, "").unwrap().label, "3K");
+        let one = |auto: &str| Round { kills: vec![(5.0, true)], pieces: film(1.0, 7.0), taken: 1 }.end(&[auto.to_string()], "").map(|c| c.label);
+        assert_eq!((one("3K"), one("FACA")), (None, Some("FACA".into())));
+    }
+
+    #[test]
+    fn a_match_turns_kills_into_clips() {
+        let o = Options { auto: vec!["2K".into()], ..Default::default() };
+        let mut m = Match::default();
+        let say = |round: &str, phase: &str, kills: i64| Live { map: "de_dust2".into(), mode: "competitive".into(), round: round.into(), phase: phase.into(), side: "CT".into(), kills, ..Default::default() };
+        assert!(m.hear(1.0, say("live", "live", 7), &o, &film)); // the app opened with the match going: no 7 kills at once
+        m.over = false;
+        for (at, round, phase, kills) in [(20.0, "live", "live", 8), (30.0, "over", "live", 9), (40.0, "freezetime", "live", 9), (60.0, "live", "live", 10), (70.0, "freezetime", "live", 10)] {
+            assert!(!m.hear(at, say(round, phase, kills), &o, &film));
+        }
+        assert_eq!(m.ready.iter().map(|c| (c.label.as_str(), c.map.as_str())).collect::<Vec<_>>(), [("2K", "Dust2")]);
+        assert!(!m.over);
+        m.hear(90.0, say("over", "live", 12), &o, &film); // the last round: no freezetime after it
+        m.hear(91.0, say("over", "gameover", 12), &o, &film);
+        assert!(m.over && m.ready.len() == 2);
+    }
+
+    /// FFmpeg's own stream, cut and joined again, loses nothing.
+    #[test]
+    fn cuts_and_joins() {
+        let Ok(ffmpeg) = Settings::default().ffmpeg_path() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let ts = dir.path().join("a.ts");
+        let a = args!["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x240:r=30:d=8", "-f", "lavfi", "-i", "sine=d=8", "-c:v", "libx264", "-g", 30, "-keyint_min", 30, "-sc_threshold", 0, "-bf", 0,
+            "-c:a", "aac", "-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", ts.display()];
+        assert!(post::run(&ffmpeg, &a, &AtomicBool::new(false)).unwrap().0);
+        let (mut cutter, mut pieces) = (Cutter::default(), Pieces::new());
+        for p in fs::read(&ts).unwrap().chunks(188) {
+            if let Some((at, bytes)) = cutter.feed(p) {
+                let n = pieces.len() as u64;
+                assert!((at - n as f64).abs() < 0.05, "{at}");
+                pieces.insert(n, Arc::new(Piece { n, at, data: Data::Ram(bytes) }));
+            }
+        }
+        assert_eq!(pieces.len(), 7); // the last second never ended
+        pieces.retain(|n, _| ![3, 4].contains(n));
+        let clip = Clip { label: "3K".into(), map: "Dust2".into(), when: Local::now(), pieces };
+        let out = write(&clip, &ffmpeg, dir.path()).unwrap();
+        let seconds = post::probe(&ffmpeg, &out).unwrap().0;
+        assert!((seconds - 5.0).abs() < 0.15, "{seconds}");
+        let s = Settings { clips: Options { dir: dir.path().to_string_lossy().into(), ..Default::default() }, ..Default::default() };
+        assert_eq!(list(&s).iter().map(|c| (c.map.as_str(), c.label.as_str())).collect::<Vec<_>>(), [("Dust2", "3K")]);
+    }
+}
