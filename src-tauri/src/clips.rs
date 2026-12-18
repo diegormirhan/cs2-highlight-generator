@@ -339,6 +339,15 @@ impl Match {
     }
 }
 
+/// A path for this clip that no file has yet.
+fn free(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(format!("{name}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    (2..).map(|n| dir.join(format!("{name} ({n}).mp4"))).find(|p| !p.exists()).unwrap()
+}
+
 /// Joins the pieces into an .mp4 without compressing again. Where pieces are missing, the clip cuts.
 fn write(clip: &Clip, ffmpeg: &Path, dir: &Path) -> Res<PathBuf> {
     fs::create_dir_all(dir).map_err(err)?;
@@ -365,13 +374,7 @@ fn write(clip: &Clip, ffmpeg: &Path, dir: &Path) -> Res<PathBuf> {
     fs::write(&names, list).map_err(err)?;
     let place = if clip.map.is_empty() { "CS2".into() } else { plan::safe(&clip.map) };
     let name = format!("{}_{place}_{}", clip.when.format("%Y-%m-%d_%H-%M-%S"), clip.label);
-    let mut out = dir.join(format!("{name}.mp4"));
-    for n in 2.. {
-        if !out.exists() {
-            break;
-        }
-        out = dir.join(format!("{name} ({n}).mp4"));
-    }
+    let out = free(dir, &name);
     let a = args!["-loglevel", "error", "-y", "-f", "concat", "-i", names.display(), "-c", "copy", "-movflags", "+faststart", out.display()];
     let (ok, log) = post::run(ffmpeg, &a, &AtomicBool::new(false))?;
     if ok { Ok(out) } else { Err(t!("Could not save a clip: {log}", "Não consegui salvar um clipe: {log}")) }
@@ -387,6 +390,10 @@ pub struct Saved {
 
 /// The clips of the folder, newest first.
 pub fn list(s: &Settings) -> Vec<Saved> {
+    saved(&folder(s))
+}
+
+fn saved(dir: &Path) -> Vec<Saved> {
     let name = regex::Regex::new(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+)_([^_ ]+)( \(\d+\))?\.mp4$").unwrap();
     let read = |e: fs::DirEntry| {
         let file = e.file_name().to_string_lossy().into_owned();
@@ -394,9 +401,51 @@ pub fn list(s: &Settings) -> Vec<Saved> {
         let date = DateTime::<Local>::from(e.metadata().ok()?.modified().ok()?).timestamp_millis();
         Some(Saved { path: e.path(), map: c[1].into(), label: c[2].into(), date })
     };
-    let mut out: Vec<Saved> = fs::read_dir(folder(s)).into_iter().flatten().flatten().filter_map(read).collect();
+    let mut out: Vec<Saved> = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(read).collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.date));
     out
+}
+
+/// Takes the clips of one folder to another, also on another disk, and returns how many. Other files stay.
+pub fn relocate(from: &Path, to: &Path) -> Res<usize> {
+    static ONE: Mutex<()> = Mutex::new(()); // the folder may change again while the clips are still on their way
+    let _turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(to).map_err(err)?;
+    if from.canonicalize().ok() == to.canonicalize().ok() {
+        return Ok(0);
+    }
+    let (mut moved, mut problems) = (0, vec![]);
+    for c in saved(from) {
+        let stem = c.path.file_stem().unwrap().to_string_lossy().into_owned();
+        let name = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).map_or(&*stem, |s| s.0);
+        match carry(&c.path, &free(to, name)) {
+            Ok(()) => moved += 1,
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    match problems.first() {
+        None => Ok(moved),
+        Some(e) => Err(t!("{moved} moved, and {} stayed in the old folder: {e}", "{moved} movidos, e {} ficaram na pasta antiga: {e}", problems.len())),
+    }
+}
+
+/// Moves a file. To another disk it is a copy, and the original leaves only after the copy is whole.
+fn carry(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let half = to.with_extension("part");
+    let copied = fs::copy(from, &half)
+        .and_then(|_| fs::OpenOptions::new().write(true).open(&half)?.sync_all())
+        .and_then(|_| fs::rename(&half, to))
+        .and_then(|_| fs::remove_file(from));
+    if copied.is_err() {
+        let _ = fs::remove_file(&half);
+        if from.exists() {
+            let _ = fs::remove_file(to);
+        }
+    }
+    copied
 }
 
 // ---------- the thread that runs it all ----------
@@ -712,6 +761,26 @@ mod tests {
         m.hear(90.0, say("over", "live", 12), &o, &film); // the last round: no freezetime after it
         m.hear(91.0, say("over", "gameover", 12), &o, &film);
         assert!(m.over && m.ready.len() == 2);
+    }
+
+    #[test]
+    fn clips_follow_the_folder() {
+        // next to the code: where the project is on another disk than TEMP, the copy is tested too
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+        let name = "2026-12-16_19-24-40_Dust2_3K";
+        for (f, text) in [(format!("{name}.mp4"), "one"), (format!("{name} (2).mp4"), "two"), ("notes.txt".into(), "mine")] {
+            fs::write(a.path().join(f), text).unwrap();
+        }
+        fs::write(b.path().join(format!("{name}.mp4")), "already here").unwrap();
+        assert_eq!(relocate(a.path(), a.path()).unwrap(), 0); // the same folder: nothing is renamed
+        let to = b.path().join("new"); // does not exist yet
+        assert_eq!(relocate(a.path(), &to).unwrap(), 2);
+        assert_eq!(relocate(&to, b.path()).unwrap(), 2);
+        let mut texts: Vec<String> = saved(b.path()).iter().map(|c| fs::read_to_string(&c.path).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["already here", "one", "two"]); // none replaced, and all still clips
+        assert!(a.path().join("notes.txt").exists() && saved(a.path()).is_empty());
+        assert!(carry(&a.path().join("none.mp4"), &to.join("x.mp4")).is_err());
     }
 
     /// FFmpeg's own stream, cut and joined again, loses nothing.
