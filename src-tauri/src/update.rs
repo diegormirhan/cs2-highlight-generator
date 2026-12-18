@@ -1,0 +1,104 @@
+//! Updates the app: the page asks for a newer version in the Releases of the project on GitHub when it opens, and only if
+//! the person accepts this downloads its installer, checks it and installs it, once nothing is being made and CS2 is closed.
+use crate::config::{app_dir, base, err, Res};
+use crate::{clips, downloads, log, tools, win, App};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+const REPO: Option<&str> = option_env!("CS2HL_REPO"); // see build.rs
+const MINE: &str = env!("CARGO_PKG_VERSION");
+const SETUP: &str = "CS2Highlights-Setup.exe";
+
+/// "v2.10.0" is newer than "2.9.1".
+fn newer(tag: &str, mine: &str) -> bool {
+    let parts = |v: &str| v.trim_start_matches('v').split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok().filter(|p| p.len() == 3);
+    parts(tag).zip(parts(mine)).is_some_and(|(a, b)| a > b)
+}
+
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// The newer version there is and its release. Only looks: who decides is the person (`start`).
+fn find() -> Res<Option<(String, Value)>> {
+    let repo = REPO.ok_or(tr!("This copy of the app does not know where to look for updates.", "Esta cópia do app não sabe onde procurar atualizações."))?;
+    let packaged = !cfg!(debug_assertions) && std::env::var_os("CS2HL_DATA").is_none() && std::env::current_exe().ok() == Some(base().join("CS2 Highlights.exe"));
+    if !packaged {
+        return Err(tr!("Only the installed app can update itself.", "Só o app instalado se atualiza.").into());
+    }
+    let release = tools::latest(repo)?;
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    Ok(newer(tag, MINE).then(|| (tag.trim_start_matches('v').into(), release.clone())))
+}
+
+pub fn check() -> Res<Option<String>> {
+    let found = find()?;
+    if found.is_none() && !WORKING.load(Relaxed) {
+        let _ = std::fs::remove_dir_all(app_dir().join("updates")); // the installer of this version did its job
+    }
+    Ok(found.map(|f| f.0))
+}
+
+/// The person said yes: downloads and installs, telling the page how it goes.
+pub fn start(handle: AppHandle) {
+    if WORKING.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let say = |state: &str, percent: u64| { let _ = handle.emit("update", json!({ "state": state, "percent": percent })); };
+        if let Err(e) = update(&handle, &say) {
+            log(&format!("Update: {e}"));
+            say("failed", 0);
+        }
+        WORKING.store(false, Relaxed);
+    });
+}
+
+fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
+    let (version, release) = find()?.ok_or("there is no newer version.")?;
+    let dir = app_dir().join("updates");
+    let (url, size, hash) = tools::pick(&release, SETUP, "").ok_or_else(|| format!("version {version} does not have the file {SETUP}."))?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let setup = dir.join(SETUP);
+    if !setup.is_file() || tools::sha256(&setup)? != hash {
+        tools::fetch(&url, size, &hash, &setup, &|done| say("downloading", 100 * done / size.max(1)))?;
+    }
+    let app = handle.state::<App>();
+    let mut told = false;
+    while win::is_running("cs2.exe") || handle.state::<downloads::Downloads>().working() || app.busy.swap(true, Relaxed) {
+        if !std::mem::replace(&mut told, true) {
+            say("waiting", 0);
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    say("installing", 0); // `busy` stays on: nothing new starts
+    std::thread::sleep(Duration::from_secs(4)); // to be read, and for what was just typed to be saved
+    handle.state::<clips::Clips>().finish();
+    if let Err(e) = install(&setup, &base(), &dir.join("install.log")) {
+        app.busy.store(false, Relaxed);
+        return Err(e);
+    }
+    handle.exit(0);
+    Ok(())
+}
+
+/// Over the folder this app runs from, wherever it is; the installer opens the app again.
+fn install(setup: &Path, to: &Path, log: &Path) -> Res<()> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(setup)
+        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/MERGETASKS=!desktopicon"])
+        .raw_arg(format!("\"/DIR={}\" \"/LOG={}\"", to.display(), log.display()))
+        .spawn().map(drop).map_err(|e| format!("could not open the installer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_higher_version_is_newer() {
+        assert!(newer("v2.10.0", "2.9.1") && newer("3.0.0", "2.9.9") && newer("v2.1.1", "2.1.0"));
+        assert!(!newer("v2.1.0", "2.1.0") && !newer("v2.0.9", "2.1.0") && !newer("beta", "2.1.0") && !newer("v3", "2.1.0") && !newer("v3.0.0-rc1", "2.1.0"));
+    }
+}
