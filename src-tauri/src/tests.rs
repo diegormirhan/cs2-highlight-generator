@@ -1,0 +1,116 @@
+//! Checks on the real demos of this PC (skipped where they don't exist) and, with --ignored, on the real CS2.
+use super::*;
+
+/// A value of this PC: the environment, or the .env file in the project's folder.
+pub fn local(key: &str) -> Option<String> {
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env")).unwrap_or_default();
+    let line = || file.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()));
+    std::env::var(key).ok().or_else(line).filter(|v| !v.is_empty())
+}
+
+pub fn me() -> Option<String> {
+    local("STEAMID").or_else(steam::my_steamid64)
+}
+
+fn local_demo(code: &str) -> Option<PathBuf> {
+    let demos = steam::list_demos(&steam::replays_dir(&steam::find_cs2("").ok()?));
+    demos.into_iter().find(|d| d.to_string_lossy().contains(code))
+}
+
+/// Dumps the analysis of every local demo, to compare with the Python version.
+/// cargo test --release dump -- --ignored --nocapture
+#[test]
+#[ignore]
+fn dump() {
+    let out: Vec<Value> = steam::list_demos(&steam::replays_dir(&steam::find_cs2("").unwrap())).iter().map(|d| {
+        let t = std::time::Instant::now();
+        let s = demo::summary(d).unwrap();
+        let i = demo::parse(d, &me().unwrap());
+        eprintln!("{} {:.1}s", d.file_name().unwrap().to_string_lossy(), t.elapsed().as_secs_f64());
+        json!({ "demo": d.file_name().unwrap().to_string_lossy(), "summary": s, "info": i.ok() })
+    }).collect();
+    std::fs::write(std::env::var("DUMP").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
+
+/// How every round of every local demo is rated: cargo test --release impact -- --ignored --nocapture
+#[test]
+#[ignore]
+fn impact() {
+    for d in steam::list_demos(&steam::replays_dir(&steam::find_cs2("").unwrap())) {
+        let Ok(i) = demo::parse(&d, &me().unwrap()) else { continue };
+        eprintln!("== {} {} over {:?} last end {:?}", i.maps[0], d.file_name().unwrap().to_string_lossy(), i.over, i.rounds.values().last().map(|r| r.end));
+        let cut = plan::cut(&i);
+        for r in i.rounds.values().filter(|r| !r.kills.is_empty()) {
+            let n = plan::impact(r);
+            let ks: Vec<String> = r.kills.iter().map(|k| format!("{:.0}s {} sw{:.2} hp{} {}/{}{}{}", (k.tick - r.start) as f64 / 64.0, k.weapon, k.swing, k.hp, k.gear.0, k.gear.1, if k.opening { " OPEN" } else { "" }, plan::tags(k).iter().map(|t| format!(" {t}")).collect::<String>())).collect();
+            eprintln!("{} R{:02} {n:5.1} {:14} {}{} | {}", if n >= cut { "*" } else { " " }, r.num, r.label(), if r.won { "W" } else { "L" }, if r.tight { "!" } else { " " }, ks.join(" ; "));
+        }
+    }
+}
+
+/// Records clips with the real CS2, hidden: nothing may take the focus, show a window or play on the speakers.
+/// Several matches: DEMO=a,b ROUNDS=3,1005 (round 5 of the second one).
+/// OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_cs2() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let paths: Vec<PathBuf> = local("DEMO").expect("fill in DEMO in .env").split(',').map(|d| local_demo(d).unwrap()).collect();
+    let out = PathBuf::from(std::env::var("OUT").unwrap());
+    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), ..Default::default() };
+    let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
+    let play = info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
+    let rounds: Vec<i32> = std::env::var("ROUNDS").map_or(vec![info.kills[0].round, play], |r| r.split(',').map(|n| n.parse().unwrap()).collect());
+    let skip = info.kills.iter().filter(|k| !rounds.contains(&k.round)).map(|k| k.tick).collect();
+    let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new((0, 0f32, 0))));
+    let (stop2, seen2) = (stop.clone(), seen.clone());
+    let t = std::time::Instant::now();
+    let watch = std::thread::spawn(move || {
+        while !stop2.load(Relaxed) {
+            let ours = win::pids("cs2.exe");
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+            let visible = unsafe { FindWindowW(None, windows::core::w!("Counter-Strike 2")) }.is_ok();
+            let mut s = seen2.lock().unwrap();
+            s.0 += ours.contains(&pid) as i32;
+            s.2 += visible as i32;
+            if let Some(v) = ours.first().and_then(|p| win::peak(*p)) {
+                s.1 = s.1.max(v);
+                if v > 0.001 {
+                    eprintln!("[{:6.1}] som nas caixas: {v:.4}", t.elapsed().as_secs_f64());
+                }
+            }
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    });
+    let say = |m: &str| eprintln!("[{:6.1}] {m}", t.elapsed().as_secs_f64());
+    let r = pipeline::run(&s, &paths, &info, &skip, &say, &|d, n| eprintln!("         {d}/{n}"), &Default::default());
+    stop.store(true, Relaxed);
+    watch.join().unwrap();
+    let (focus, peak, visible) = *seen.lock().unwrap();
+    eprintln!("stole the focus: {focus}x | window visible: {visible}x | loudest at the speakers: {peak:.4}");
+    let o = r.unwrap();
+    eprintln!("{:?} falhas: {:?} quadro: {:?}", o.videos, o.failed, pipeline::thumb_frames(&o, 0).unwrap().frame);
+    assert!(o.failed.is_empty() && focus == 0 && visible == 0 && !win::is_running("cs2.exe"));
+}
+
+/// What the songs of this PC are understood as, and how a real match fits them:
+/// [DEMO=<part of the name>] [SONGS=<folder>] cargo test --release real_songs -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_songs() {
+    let ff = Settings::default().ffmpeg_path().unwrap();
+    let info = demo::parse(&local_demo(&local("DEMO").unwrap()).unwrap(), &me().unwrap()).unwrap();
+    let folder = std::env::var("SONGS").map_or(app_dir().join("musicas"), PathBuf::from);
+    for song in std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mp3")) {
+        let s = Settings { music: song.to_string_lossy().into(), ..Default::default() };
+        let t = std::time::Instant::now();
+        let m = music::Music::load(&ff, &song).unwrap();
+        let heard = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let p = pipeline::plan(&info, &s, &HashSet::new(), Some(&m));
+        eprintln!("== {}\n   {} | ouvir {heard:.1}s, planejar {:.2}s, video {:.0}s", song.file_stem().unwrap().to_string_lossy(), m.describe(), t.elapsed().as_secs_f64(), pipeline::duration(&p, &s));
+        pipeline::report(&p, &s, &m);
+    }
+}
