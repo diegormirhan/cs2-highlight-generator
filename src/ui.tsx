@@ -176,7 +176,7 @@ export function Picture({ path, version = 0, alt = "", load = api.image, keep = 
   return url && path ? <img src={url} alt={alt} draggable={false} decoding="async" /> : <div className="no-picture" />;
 }
 
-export function Confirm({ open, close, title, text, action, cancel, run }: { open: boolean; close: () => void; title: string; text: string; action: string; cancel: string; run: () => void }) {
+export function Confirm({ open, close, title, text, action, cancel, run, look = "danger" }: { open: boolean; close: () => void; title: string; text: string; action: string; cancel: string; run: () => void; look?: "primary" | "danger" }) {
   return (
     <AlertDialog.Root open={open} onOpenChange={(v) => !v && close()}>
       <AlertDialog.Portal>
@@ -186,7 +186,7 @@ export function Confirm({ open, close, title, text, action, cancel, run }: { ope
           <AlertDialog.Title>{title}</AlertDialog.Title>
           <AlertDialog.Description>{text}</AlertDialog.Description>
           <div className="alert-actions">
-            <AlertDialog.Action asChild><Button look="danger" onClick={run}>{action}</Button></AlertDialog.Action>
+            <AlertDialog.Action asChild><Button look={look} onClick={run}>{action}</Button></AlertDialog.Action>
             <AlertDialog.Cancel asChild><Button>{cancel}</Button></AlertDialog.Cancel>
           </div>
         </AlertDialog.Content>
