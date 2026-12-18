@@ -1,0 +1,271 @@
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ChartNoAxesColumn, Clapperboard, Download as Get, Film, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { AnimatePresence, motion, MotionConfig } from "motion/react";
+import { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { api, isShort, type Demo, type Entry, type Outcome, type Settings, type Summary } from "./api";
+import { Clips } from "./Clips";
+import { Downloads } from "./Downloads";
+import icon from "./icon.svg";
+import { Match } from "./Match";
+import { Matches } from "./Matches";
+import { Player, type PlayFn, type Playing } from "./Player";
+import { Ring, Run, type RunState } from "./Run";
+import { SettingsPage } from "./SettingsPage";
+import { Skins } from "./Skins";
+import { Stats } from "./Stats";
+import "./styles.css";
+import { makeThumbs } from "./thumbs";
+import { Button, Confirm, type Note, Notify, spring } from "./ui";
+import { showShorts, VideoPage, Videos } from "./Videos";
+import { locale, tr } from "./i18n";
+
+/** A newer version of the app. Without a state, it waits for the person's answer. */
+type Offer = { version: string; state?: "downloading" | "waiting" | "installing" | "failed"; percent?: number };
+const OFFER = {
+  downloading: tr("Downloading. You can go on using the app.", "Baixando. Você pode continuar usando o app."),
+  waiting: tr("Downloaded. It installs once there is no recording, no download and CS2 is closed.", "Baixada. Ela instala quando não houver gravação, download nem CS2 aberto."),
+  installing: tr("Installing. The app closes and opens again by itself.", "Instalando. O app fecha e abre de novo sozinho."),
+  failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
+};
+
+type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "stats" | "skins" | "download" | "settings";
+const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, stats: 0, skins: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+const win = getCurrentWindow();
+
+/** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
+const paint = (theme: Settings["theme"]) => {
+  document.documentElement.style.colorScheme = theme === "auto" ? "light dark" : theme;
+  win.setTheme(theme === "auto" ? null : theme).catch(() => {});
+};
+
+function App({ first }: { first: Settings }) {
+  const [view, setView] = useState<View>("matches");
+  const [settings, setSettings] = useState(first);
+  const [match, setMatch] = useState<{ demos: Demo[]; summary?: Summary } | null>(null);
+  const [entries, setEntries] = useState<Entry[] | null>(null);
+  const [video, setVideo] = useState<Entry | null>(null);
+  const [run, setRun] = useState<RunState | null>(null);
+  const [note, setNote] = useState<Note | null>(null);
+  const [playing, setPlaying] = useState<Playing | null>(null);
+  const [offer, setOffer] = useState<Offer | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const depth = useRef(0);
+  const now = useRef({ view, run, settings });
+  now.current = { view, run, settings };
+
+  const go = (v: View) => setView(v);
+  const play: PlayFn = (entry, cover) => setPlaying({ entry, from: cover.getBoundingClientRect() });
+  const direction = Math.sign(DEPTH[view] - depth.current);
+  useEffect(() => { depth.current = DEPTH[view]; }, [view]);
+
+  const notify = (n: Note | string) => setNote(typeof n === "string" ? { text: n } : n);
+  const fail = (e: unknown) => notify({ text: String(e), kind: "error" });
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(null), note.kind === "error" ? 9000 : 6000);
+    return () => clearTimeout(t);
+  }, [note]);
+
+  const refresh = () => api.videos().then((v) => { setEntries(v); return v; });
+  useEffect(() => { refresh().catch(fail); }, [settings.output_dir]);
+
+  const change = (p: Partial<Settings>) => setSettings((s) => ({ ...s, ...p }));
+  useEffect(() => {
+    if (settings === first) return;
+    const t = setTimeout(() => api.saveSettings(settings).catch(fail), 250);
+    return () => clearTimeout(t);
+  }, [settings]);
+
+  useEffect(() => paint(settings.theme), [settings.theme]);
+
+  const finished = async (p: { ok?: Outcome | null; error?: string; cancelled?: boolean }) => {
+    if (p.error || p.ok?.script) {
+      setRun((r) => r && { ...r, active: false, error: p.error ?? "", cancelled: !!p.cancelled, result: p.ok ?? null });
+      return;
+    }
+    const out = p.ok!, main = out.videos[0];
+    if (isShort(main)) { // more Shorts of a video
+      await refresh().catch(fail);
+      const watching = now.current.view === "run", many = out.videos.length > 1;
+      setRun(null);
+      if (watching) { showShorts(); go("videos"); }
+      return notify(many ? tr(`${out.videos.length} Shorts ready.`, `${out.videos.length} Shorts prontos.`) : tr("Short ready.", "Short pronto."));
+    }
+    setRun((r) => r && { ...r, text: tr("Making the thumbnails…", "Criando as thumbnails…") });
+    try {
+      const source = await api.thumbSource(main, 0);
+      await makeThumbs(main, source, now.current.settings.thumb_palette);
+    } catch (e) {
+      notify({ text: tr(`The video is ready, but without thumbnails: ${e}`, `O vídeo ficou pronto, mas sem thumbnails: ${e}`), kind: "error" });
+    }
+    const list = await refresh().catch(() => []);
+    const made = list.find((x) => x.video === main) ?? null;
+    if (out.failed.length) notify({ text: tr(`The video is ready without ${out.failed.length} ${out.failed.length === 1 ? "clip that failed" : "clips that failed"}.`, `O vídeo ficou pronto sem ${out.failed.length} ${out.failed.length === 1 ? "clipe que falhou" : "clipes que falharam"}.`), kind: "error" });
+    const watching = now.current.view === "run";
+    setRun(null);
+    if (watching) {
+      setVideo(made);
+      go(made ? "video" : "videos");
+    } else notify(tr("Your video is ready in Videos.", "Seu vídeo está pronto em Vídeos."));
+  };
+
+  useEffect(() => {
+    const on = [
+      listen<string>("say", ({ payload }) => setRun((r) => r && {
+        ...r, text: /^(Warning|Aviso):/.test(payload) ? r.text : payload,
+        log: [...r.log, `${new Date().toLocaleTimeString(locale)}  ${payload}`],
+      })),
+      listen<[number, number]>("progress", ({ payload: [done, total] }) => setRun((r) => r && { ...r, done, total, first: r.first ?? { at: Date.now(), done } })),
+      listen<Parameters<typeof finished>[0]>("finished", ({ payload }) => void finished(payload)),
+      listen<Omit<Offer, "version">>("update", ({ payload }) => setOffer((o) => o && { ...o, ...payload })),
+      win.onCloseRequested((e) => {
+        e.preventDefault();
+        const { tray } = now.current.settings;
+        if (!tray && now.current.run?.active) return setLeaving(true);
+        void win.hide();
+        if (!tray) void api.quit(); // writes the clips still waiting
+      }),
+    ];
+    return () => on.forEach((p) => void p.then((off) => off()));
+  }, []);
+
+  const lookForUpdate = async () => {
+    const version = await api.checkUpdate();
+    if (version) setOffer((o) => o?.state && o.state !== "failed" ? o : { version });
+    return !!version;
+  };
+  useEffect(() => { lookForUpdate().catch(() => {}); }, []); // no internet: next time
+  const update = () => {
+    setOffer((o) => o && { ...o, state: "downloading", percent: 0 });
+    api.installUpdate().catch(fail);
+  };
+
+  const start = (skip: number[], options: Settings) => begin(false, () => api.start(options, skip));
+  const begin = async (shorts: boolean, job: () => Promise<void>) => {
+    if (now.current.run?.active) return notify(tr("Wait for the current recording to finish.", "Espere a gravação atual terminar."));
+    const before = now.current.view;
+    // Before the job, which may end at once.
+    setRun({ active: true, cancelling: false, text: "", log: [], done: 0, total: 0, first: null, error: "", cancelled: false, result: null, shorts, again: () => void begin(shorts, job) });
+    go("run");
+    try {
+      await job();
+    } catch (e) {
+      setRun(null);
+      go(before === "run" ? "videos" : before);
+      fail(e);
+    }
+  };
+  const cancel = () => {
+    setRun((r) => r && { ...r, cancelling: true });
+    void api.cancel();
+  };
+
+  const tab = (target: View, views: View[], text: string, Icon: typeof Film, count?: number) => (
+    <button type="button" aria-current={views.includes(view) ? "page" : undefined} onClick={() => go(target)}>
+      {views.includes(view) && <motion.span layoutId="nav" className="pill" transition={spring} />}
+      <Icon size={17} strokeWidth={2} aria-hidden /><span>{text}</span>{!!count && <small>{count}</small>}
+    </button>
+  );
+
+  return (
+    <Notify.Provider value={notify}>
+      <div className="window">
+        <nav className="sidebar" data-tauri-drag-region aria-label={tr("Sections", "Seções")}>
+          <div className="brand" data-tauri-drag-region><img src={icon} alt="" width={26} height={26} draggable={false} /><strong>CS2 Highlights</strong></div>
+          {tab("matches", ["matches", "match"], tr("Matches", "Partidas"), Clapperboard)}
+          {tab("videos", ["videos", "video"], tr("Videos", "Vídeos"), Film, entries?.length)}
+          {tab("clips", ["clips"], "Clips", Scissors)}
+          {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
+          {tab("skins", ["skins"], "Skins", Palette)}
+          {tab("download", ["download"], tr("Download music", "Baixar música"), Get)}
+          {tab("settings", ["settings"], tr("Settings", "Ajustes"), Gear)}
+          <div className="spacer" data-tauri-drag-region />
+          <AnimatePresence>
+            {run && view !== "run" && (
+              <motion.button type="button" className="run-card" onClick={() => go("run")} transition={spring}
+                initial={{ opacity: 0, y: 12, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.96 }}>
+                <Ring value={run.total ? run.done / run.total : 0} size={30} width={4} />
+                <span><strong>{run.active ? tr("Recording", "Gravando") : run.error ? tr("Not finished", "Não terminou") : tr("Ready", "Pronto")}</strong><small>{run.error || run.text || tr("Getting ready…", "Preparando…")}</small></span>
+              </motion.button>
+            )}
+          </AnimatePresence>
+        </nav>
+
+        <main>
+          <div className="titlebar" data-tauri-drag-region>
+            <button type="button" aria-label={tr("Minimize", "Minimizar")} onClick={() => win.minimize()}><Minus size={15} /></button>
+            <button type="button" aria-label={tr("Maximize", "Maximizar")} onClick={() => win.toggleMaximize()}><Square size={12} /></button>
+            <button type="button" aria-label={tr("Close", "Fechar")} className="close" onClick={() => win.close()}><X size={16} /></button>
+          </div>
+          <motion.div key={view} className="view" initial={{ opacity: 0, x: direction * 24 }} animate={{ opacity: 1, x: 0 }} transition={spring}>
+            {view === "matches" && <Matches choose={(demos, summary) => { setMatch({ demos, summary }); go("match"); }} settings={settings} change={change} />}
+            {view === "match" && match && (
+              <Match demos={match.demos} summary={match.summary} settings={settings} change={change} busy={!!run?.active} start={start} back={() => go("matches")} />
+            )}
+            {view === "run" && run && (
+              <Run run={run} cancel={cancel} back={() => { if (!run.active) setRun(null); go(run.shorts ? "video" : "match"); }} />
+            )}
+            {view === "videos" && <Videos entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
+            {view === "video" && video && (
+              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, n) => void begin(true, () => api.makeShorts(v, n))} refresh={() => void refresh().catch(fail)} back={() => go("videos")} />
+            )}
+            {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
+            {view === "clips" && <Clips settings={settings} change={change} play={play} options={() => go("settings")} />}
+            {view === "stats" && <Stats matches={() => go("matches")} />}
+            {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
+            {view === "skins" && <Skins settings={settings} change={change} />}
+          </motion.div>
+        </main>
+
+        <div className="offer-area" role="status" aria-live="polite">
+          <AnimatePresence>
+            {offer && (
+              <motion.section key="offer" className="offer" transition={spring} initial={{ opacity: 0, y: "-130%" }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: "-130%" }}>
+                <img src={icon} alt="" width={38} height={38} />
+                <div>
+                  <strong>{offer.state ? tr(`Version ${offer.version}`, `Versão ${offer.version}`) : tr(`Version ${offer.version} is available`, `Versão ${offer.version} disponível`)}</strong>
+                  <small>{offer.state ? OFFER[offer.state] : tr("Do you want to update now? The app closes and opens again.", "Quer atualizar agora? O app fecha e abre de novo no fim.")}</small>
+                  {offer.state === "downloading" && <progress max={100} value={offer.percent} aria-label={tr("Download of the update", "Download da atualização")} />}
+                </div>
+                {(!offer.state || offer.state === "failed") && <>
+                  <Button onClick={() => setOffer(null)}>{tr("Not now", "Agora não")}</Button>
+                  <Button look="primary" onClick={update}>{offer.state ? tr("Try again", "Tentar de novo") : tr("Update", "Atualizar")}</Button>
+                </>}
+              </motion.section>
+            )}
+          </AnimatePresence>
+        </div>
+        <div className="toast-area" role="status" aria-live="polite">
+          <AnimatePresence>
+            {note && (
+              <motion.div key={note.text} className={`toast ${note.kind ?? ""}`} transition={spring} initial={{ opacity: 0, y: 24, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 24, scale: 0.96 }}>
+                <span>{note.text}</span>
+                {note.undo && <button type="button" onClick={() => { note.undo!(); setNote(null); }}>{tr("Undo", "Desfazer")}</button>}
+                <button type="button" aria-label={tr("Close notice", "Fechar aviso")} onClick={() => setNote(null)}><X size={14} /></button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+        <AnimatePresence>{playing && <Player key={playing.entry.video} playing={playing} close={() => setPlaying(null)} />}</AnimatePresence>
+        <Confirm open={leaving} close={() => setLeaving(false)} title={tr("Quit and cancel the recording?", "Sair e cancelar a gravação?")} text={tr("The finished clips are kept and will be used next time.", "Os clipes prontos ficam guardados e serão aproveitados na próxima vez.")}
+          action={tr("Cancel and quit", "Cancelar e sair")} cancel={tr("Continue recording", "Continuar gravando")} run={() => { cancel(); void api.quit(); }} />
+      </div>
+    </Notify.Provider>
+  );
+}
+
+// shortcut: Mica needs Windows 11 (platform version 13+); older systems get a solid window.
+type UAData = { getHighEntropyValues(h: string[]): Promise<{ platformVersion: string }> };
+const ua = (navigator as Navigator & { userAgentData?: UAData }).userAgentData;
+ua?.getHighEntropyValues(["platformVersion"]).then((v) => {
+  if (parseInt(v.platformVersion) < 13) document.documentElement.classList.add("solid");
+});
+addEventListener("contextmenu", (e) => { if (!(e.target as HTMLElement).closest("input, textarea, pre")) e.preventDefault(); });
+
+api.settings().then((s) => {
+  paint(s.theme); // before the window shows
+  createRoot(document.getElementById("root")!).render(<MotionConfig reducedMotion="user"><App first={s} /></MotionConfig>);
+  void win.show();
+});
