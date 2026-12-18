@@ -1,0 +1,205 @@
+//! User settings (JSON in %APPDATA%, same file as the Python version) and bundled-tool lookup.
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub type Res<T> = Result<T, String>;
+
+pub fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var_os("CS2HL_DATA").or_else(|| std::env::var_os("APPDATA")).unwrap_or_default();
+    PathBuf::from(base).join("CS2HighlightGenerator")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub sharecode: String,
+    pub steamid: String, // empty = logged-in Steam account
+    pub mode: String,    // "kills" | "match"
+    pub only_highlights: bool,
+    pub include_victims: bool,
+    pub match_spectate_when_dead: bool,
+    pub pre: f64,
+    pub post: f64,
+    pub join_gap: f64,
+    pub order: String, // "auto" | "match" | "best_last"
+    pub intro: bool,  // title and numbers over the best round, which opens the video
+    pub slowmo: bool, // last kill of a 4K, ACE or clutch
+    pub shorts: usize, // also makes up to 5 vertical videos with the best rounds
+    pub music: String, // empty = game sound only
+    pub width: u32,
+    pub height: u32,
+    pub stretched: bool, // record CS2 at 1280x960 and stretch it to the final 16:9
+    pub saturation: f64,
+    pub fps: u32,
+    pub bitrate: String,
+    pub encoder: String,  // h264_amf | hevc_amf | av1_amf | libx264
+    pub recorder: String, // "hlae" | "script"
+    pub skins: Option<crate::skins::Picks>, // none = the ones that came with the app
+    pub clean_hud: bool,  // crosshair + killfeed only; false = the player's whole HUD (DemoTools2)
+    pub crossfade: f64,
+    pub normalize_audio: bool,
+    pub thumb_palette: String,
+    pub output_dir: String,
+    pub download_dir: String, // what "Download music" gets
+    pub favorites: Vec<String>, // file names of the demos with a star
+    pub hlae_dir: String, // empty = bundled
+    pub ffmpeg: String,   // empty = bundled / PATH
+    pub cs2_dir: String,  // empty = auto-detect
+    pub clips: crate::clips::Options,
+    pub language: String, // "auto" (as Windows) | "en" | "pt"
+    pub theme: String, // "auto" (as Windows) | "light" | "dark"
+    pub tray: bool, // closing the window leaves the app by the clock; false = the app ends
+    pub netcon_port: u16,
+    pub load_timeout: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+        Self {
+            sharecode: String::new(),
+            steamid: String::new(),
+            mode: "kills".into(),
+            only_highlights: false,
+            include_victims: true,
+            match_spectate_when_dead: true,
+            pre: 4.0,
+            post: 2.0,
+            join_gap: 3.0,
+            order: "auto".into(),
+            intro: true,
+            slowmo: true,
+            shorts: 1,
+            music: String::new(),
+            width: 1920,
+            height: 1080,
+            stretched: true,
+            saturation: 1.5,
+            fps: 60,
+            bitrate: "20M".into(),
+            encoder: "h264_amf".into(),
+            recorder: "hlae".into(),
+            skins: None,
+            clean_hud: true,
+            crossfade: 0.3,
+            normalize_audio: true,
+            thumb_palette: "amarelo".into(),
+            output_dir: home.join("Videos").join("CS2 Highlights").to_string_lossy().into(),
+            download_dir: home.join("Music").join("CS2 Highlights").to_string_lossy().into(),
+            favorites: vec![],
+            hlae_dir: String::new(),
+            ffmpeg: String::new(),
+            cs2_dir: String::new(),
+            clips: Default::default(),
+            language: "auto".into(),
+            theme: "auto".into(),
+            tray: true,
+            netcon_port: 2121,
+            load_timeout: 240,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(app_dir().join("settings.json")).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    /// Keeps the good values of a hand-edited or older file: each bad or unknown key falls back to its default.
+    pub fn parse(text: &str) -> Self {
+        let mut all = serde_json::to_value(Self::default()).unwrap();
+        if let Ok(serde_json::Value::Object(data)) = serde_json::from_str(text) {
+            for (k, v) in data {
+                let Some(old) = all.get(&k).cloned() else { continue };
+                all[&k] = if k == "shorts" && v.is_boolean() { v.as_bool().map(usize::from).into() } else { v }; // it was a switch
+                if serde_json::from_value::<Self>(all.clone()).is_err() {
+                    all[&k] = old;
+                }
+            }
+        }
+        let mut s: Self = serde_json::from_value(all).unwrap_or_default();
+        if s.recorder != "script" {
+            s.recorder = "hlae".into(); // the old screen recorder is gone
+        }
+        if !["match", "best_last"].contains(&s.order.as_str()) {
+            s.order = "auto".into(); // "chrono" was the only other one, and the default
+        }
+        if !["en", "pt"].contains(&s.language.as_str()) {
+            s.language = "auto".into();
+        }
+        if !["light", "dark"].contains(&s.theme.as_str()) {
+            s.theme = "auto".into();
+        }
+        s
+    }
+
+    pub fn save(&self) -> Res<()> {
+        write_atomic(&app_dir().join("settings.json"), &serde_json::to_string_pretty(self).map_err(err)?)
+    }
+
+    /// CS2 window size: 1280x960 when stretched (scaled to the final 16:9 later), else the final size.
+    pub fn record_size(&self) -> (u32, u32) {
+        if self.stretched { (1280, 960) } else { (self.width, self.height) }
+    }
+
+    pub fn ffmpeg_path(&self) -> Res<PathBuf> {
+        let own = [PathBuf::from(&self.ffmpeg), base().join("ffmpeg").join("ffmpeg.exe"), installed("ffmpeg").join("ffmpeg.exe")];
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        own.into_iter()
+            .chain(std::env::split_paths(&path).map(|d| d.join("ffmpeg.exe")))
+            .find(|p| p.is_file())
+            .ok_or(tr!("FFmpeg was not found. Set its path in Settings or reinstall the app.", "FFmpeg não encontrado. Configure o caminho em Ajustes ou reinstale o app.").into())
+    }
+
+    pub fn hlae(&self) -> Res<PathBuf> {
+        [PathBuf::from(&self.hlae_dir), base().join("tools").join("hlae"), installed("hlae")]
+            .into_iter()
+            .find(|p| p.join("HLAE.exe").is_file())
+            .ok_or(tr!("HLAE was not found. Set the HLAE folder in Settings.", "HLAE não encontrado. Configure a pasta do HLAE em Ajustes.").into())
+    }
+}
+
+/// Where Settings > Dependencies puts a program that was missing.
+pub fn installed(tool: &str) -> PathBuf {
+    app_dir().join("tools").join(tool)
+}
+
+/// Never leaves a half-written file behind.
+pub fn write_atomic(path: &Path, text: &str) -> Res<()> {
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+/// Folder holding tools/ and ffmpeg/: next to the exe, or the repo root in dev.
+pub fn base() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.ancestors()
+        .skip(1)
+        .find(|d| d.join("tools").join("demotools2").is_dir())
+        .unwrap_or(exe.parent().unwrap_or(Path::new(".")))
+        .to_path_buf()
+}
+
+/// DemoTools2 (MIT): skin changer + POV HUD for demo playback. Absent = the demo's own skins.
+pub fn skins_dll() -> Option<PathBuf> {
+    Some(base().join("tools").join("demotools2").join("DemoTools2.dll")).filter(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_values_fall_back() {
+        let s = Settings::parse(r#"{"pre": 3, "fps": "60", "overlay": 1, "zzz": 1, "order": "chrono", "post": 1.5, "recorder": "screen"}"#);
+        assert_eq!((s.pre, s.fps, s.post, s.recorder.as_str()), (3.0, 60, 1.5, "hlae"));
+        assert_eq!(s.order, "auto");
+        assert_eq!(Settings::parse("[1, 2]"), Settings::default());
+        assert_eq!(s.record_size(), (1280, 960));
+    }
+}
