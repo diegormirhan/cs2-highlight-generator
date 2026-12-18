@@ -1,0 +1,16 @@
+# Your data
+.env
+out/
+tools/demotools2/DemoTools2.cfg
+tools/demotools2/DemoTools2-loadouts.cfg
+*.log
+
+# Made by the build
+dist/
+releases/
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Downloaded separately (README > Build)
+tools/hlae/
