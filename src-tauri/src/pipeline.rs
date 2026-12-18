@@ -316,10 +316,10 @@ pub fn run(
     progress(done, total);
 
     let (mut failed, mut tried) = (vec![], 0);
-    let look = crate::skins::tag(s);
+    let look = format!("{}{}{}", crate::skins::tag(s), s.sky, s.filter);
     for old in roots.iter().map(|r| r.join(SCENES)) {
         if std::fs::read_to_string(old.join("skins.txt")).ok().as_ref() != Some(&look) {
-            let _ = std::fs::remove_dir_all(old); // taken with other skins
+            let _ = std::fs::remove_dir_all(old); // taken with other skins, sky or colors
         }
     }
     let scenes = scenes(&roots, &plan, info);
@@ -492,7 +492,7 @@ fn source(s: &Settings, folder: &Path, meta: &library::Meta, replays: &[PathBuf]
 
 /// Points each job to the newest clip recorded of it, with any skins, and drops the others. `probe`: seconds of a clip.
 fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, probe: &dyn Fn(&Path) -> Option<f64>) -> Vec<Job> {
-    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(_(\d+)-(\d+))?\.mp4$", plan::TAKE.join("|"));
+    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(_(\d+)-(\d+))?\.mp4$", plan::TAKES);
     let kind = regex::Regex::new(&kind).unwrap();
     jobs.into_iter().filter_map(|mut j| {
         let l = j.local();
@@ -531,7 +531,7 @@ pub fn more_shorts(s: &Settings, video: &Path, replays: &[PathBuf], say: Say, pr
         demos.iter().zip(&info.maps).map(|(d, m)| output_folder(s, d, m)).collect::<Res<Vec<_>>>()?
     };
     let ffmpeg = s.ffmpeg_path()?;
-    let look = format!("{}{}", plan::TAKE[s.clean_hud as usize], crate::skins::tag(s));
+    let look = plan::take(s);
     // A song changes which kills share a clip, and the run may have had none: whichever finds more.
     let silent = Settings { music: String::new(), ..s.clone() };
     let seconds = |p: &Path| post::probe(&ffmpeg, p).ok().map(|d| d.0);
@@ -564,7 +564,7 @@ pub fn thumb_rounds(o: &Outcome) -> Vec<(i32, String)> {
 const SCENES: &str = "thumbnails/scenes";
 
 fn thumb_look(s: &Settings) -> String {
-    format!("scale=1280:720,eq=saturation={}", s.saturation)
+    format!("scale=1280:720,eq=saturation={}{}", s.saturation, post::filter(&s.filter))
 }
 
 /// A picture to take in CS2. `files`: with my weapon, and without it.
@@ -810,10 +810,10 @@ mod tests {
         let roots = [d.path().to_path_buf()];
         let mut p = plan(&synthetic(), &s, &HashSet::new(), None);
         settle(&mut p, &roots);
-        assert!(p.me[0].name.ends_with("_a+b_limpo2_384-832"), "{}", p.me[0].name);
+        assert!(p.me[0].name.ends_with("_a+b_limpo3_1440x1080b_384-832"), "{}", p.me[0].name);
         // One that has more than what is asked is used; one that misses a part is not.
         std::fs::create_dir_all(d.path().join("meu_pov")).unwrap();
-        for (name, used) in [("R01_ak47_a+b_limpo2_400-900.mp4", false), ("R01_ak47_a+b_limpo2_300-900.mp4", true)] {
+        for (name, used) in [("R01_ak47_a+b_limpo3_1440x1080b_400-900.mp4", false), ("R01_ak47_a+b_limpo3_1440x1080b_300-900.mp4", true)] {
             std::fs::write(d.path().join("meu_pov").join(name), "x").unwrap();
             let mut p = plan(&synthetic(), &s, &HashSet::new(), None);
             settle(&mut p, &roots);
@@ -829,7 +829,7 @@ mod tests {
         let (d, s) = (tempfile::tempdir().unwrap(), Settings::default());
         let roots = [d.path().to_path_buf()];
         std::fs::create_dir_all(d.path().join("meu_pov")).unwrap();
-        let found = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &roots, "_limpo2", &|_| Some(seconds));
+        let found = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &roots, &plan::take(&s), &|_| Some(seconds));
         let add = |name: &str| std::fs::write(d.path().join("meu_pov").join(name), "x").unwrap();
         add("R01_ak47_a+b_extra_hud2_300-900.mp4"); // another clip
         add("R01_ak47_a+b_hud2_s00ff_300-600.mp4"); // misses a kill
@@ -841,7 +841,7 @@ mod tests {
         std::fs::create_dir_all(older.path().join("meu_pov")).unwrap();
         std::fs::write(older.path().join("meu_pov").join("R01_ak47_a+b_hud.mp4"), "x").unwrap();
         std::fs::write(older.path().join("meu_pov").join("R01_ak47_a+b_hud2.mp4"), "x").unwrap();
-        let old = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &[older.path().into()], "_limpo2", &|_| Some(seconds)).len();
+        let old = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &[older.path().into()], &plan::take(&s), &|_| Some(seconds)).len();
         assert_eq!((old(7.0), old(3.0)), (1, 0)); // without ticks in the name, only with the planned length
     }
 
