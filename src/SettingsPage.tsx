@@ -4,11 +4,13 @@ import { useEffect, useState } from "react";
 import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
 import { type Accounts, api, type ClipOptions, type Settings, type Tool } from "./api";
 import { keyName } from "./Clips";
-import { Button, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry } from "./ui";
+import { Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const SIZES: [string, string][] = [["1280x720", "720p"], ["1920x1080", "1080p"], ["2560x1440", "1440p"]];
 const ENCODERS: [string, string][] = [["h264_amf", tr("H.264 (AMD card)", "H.264 (placa AMD)")], ["hevc_amf", tr("HEVC (AMD card)", "HEVC (placa AMD)")], ["av1_amf", tr("AV1 (AMD card)", "AV1 (placa AMD)")], ["libx264", tr("H.264 (processor)", "H.264 (processador)")]];
+const FILTERS: [string, string][] = [["none", tr("None", "Nenhum")], ["cinema", tr("Cinema", "Cinema")], ["warm", tr("Warm", "Quente")], ["cold", tr("Cold", "Frio")], ["noir", tr("Black and white", "Preto e branco")]];
+const SKIES: [string, string][] = [["none", tr("The map's", "O do mapa")], ["sunset", tr("Sunset", "Fim de tarde")], ["storm", tr("Storm", "Tempestade")], ["night", tr("Night", "Noite")], ["blue", tr("Clear blue", "Azul limpo")]];
 const AUTO: [string, string][] = [["2K", "2 kills"], ["3K", "3 kills"], ["4K", "4 kills"], ["ACE", "Ace"], ["FACA", tr("Knife", "Faca")]];
 const CHIMES: [string, string][] = [["marimba", "Marimba"], ["cristal", tr("Crystal", "Cristal")], ["kalimba", "Kalimba"], ["piano", "Piano"]];
 const keep = (options: [string, string][], value: string) => (options.some((o) => o[0] === value) ? options : [...options, [value, value] as [string, string]]);
@@ -91,7 +93,7 @@ function ToolsGroup() {
   );
 }
 
-function ClipGroups({ clips: c, stretched, tray, change }: { clips: ClipOptions; stretched: boolean; tray: boolean; change: (s: Partial<Settings>) => void }) {
+function ClipGroups({ clips: c, stretched, tray, change, setFolder }: { clips: ClipOptions; stretched: boolean; tray: boolean; change: (s: Partial<Settings>) => void; setFolder: (s: Partial<Settings>) => void }) {
   const set = (p: Partial<ClipOptions>) => change({ clips: { ...c, ...p } });
   const attempt = useTry();
   const minute = Math.round((c.mbps * 60) / 8 / 10) * 10;
@@ -127,7 +129,7 @@ function ClipGroups({ clips: c, stretched, tray, change }: { clips: ClipOptions;
       <Row label={tr("Keep until saved", "Guardar até salvar")} hint={tr("Memory is faster and does not wear the SSD", "A memória é mais rápida e não gasta o SSD")}>
         <Segmented label={tr("Where to keep until saved", "Onde guardar até salvar")} value={c.disk ? "disk" : "ram"} set={(v) => set({ disk: v === "disk" })} options={[["ram", tr("Memory", "Memória")], ["disk", "SSD"]]} />
       </Row>
-      <PathRow label={tr("Clips folder", "Pasta dos clipes")} value={c.dir} set={(dir) => set({ dir })} empty={tr("Clips, inside the videos folder", "Clips, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
+      <PathRow label={tr("Clips folder", "Pasta dos clipes")} value={c.dir} set={(dir) => setFolder({ clips: { ...c, dir } })} empty={tr("Clips, inside the videos folder", "Clips, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
     </Group>
     <Group title="Discord">
       <SwitchRow label={tr("Show the match in my status", "Mostrar a partida no meu status")} hint={tr("Menu, lobby, mode, map, score and kills, live. To show the lobby and tell Premier from Competitive, make your game details public in Steam's privacy settings", "Menu, lobby, modo, mapa, placar e kills, ao vivo. Para mostrar o lobby e separar Premier de Competitivo, deixe os detalhes de jogo públicos na privacidade da Steam")} on={c.discord} set={(discord) => set({ discord })} />
@@ -141,6 +143,22 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
   const notify = useNotify();
   const [version, setVersion] = useState("");
   const [looking, setLooking] = useState(false);
+  const [old, setOld] = useState({ folder: "", count: 0 });
+  const [asking, setAsking] = useState(false);
+  /** Changes where the clips go and, if the old folder has some, asks whether they come along. */
+  const setFolder = (p: Partial<Settings>) => attempt(async () => {
+    const { folder, list } = await api.clips();
+    change(p);
+    await api.saveSettings({ ...s, ...p });
+    if (!list.length || (await api.clips()).folder === folder) return;
+    setOld({ folder, count: list.length });
+    setAsking(true);
+  });
+  const bring = () => attempt(async () => {
+    notify(tr("Moving the clips…", "Movendo os clipes…"));
+    const n = await api.moveClips(old.folder);
+    notify(n === 1 ? tr("1 clip moved.", "1 clipe movido.") : tr(`${n} clips moved.`, `${n} clipes movidos.`));
+  });
   useEffect(() => { void getVersion().then(setVersion); }, []);
   return (
     <div className="page settings-page">
@@ -171,7 +189,7 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
       <AccountsGroup />
       <ToolsGroup />
       <Group title={tr("Picture", "Imagem")}>
-        <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records at 1280x960 and stretches it to the whole screen, as you play", "Grava em 1280x960 e estica para a tela toda, como você joga")} on={s.stretched} set={(stretched) => change({ stretched })} />
+        <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
         <Row label={tr("Video size", "Tamanho do vídeo")}>
           <Select label={tr("Video size", "Tamanho do vídeo")} value={size} options={keep(SIZES, size)} set={(v) => { const [width, height] = v.split("x").map(Number); change({ width, height }); }} />
         </Row>
@@ -180,6 +198,15 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
         </Row>
         <Row label={tr("Saturation", "Saturação")} hint={tr("100% keeps the colors of the game", "100% mantém as cores do jogo")}>
           <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
+        </Row>
+      </Group>
+      <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background and sky are recorded in CS2: changing them records the clips again. Color and weather are not.", "Desfoques e céu são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e clima, não.")}>
+        <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer", "Giros mais suaves, mas a gravação demora mais")} on={s.blur} set={(blur) => change({ blur })} />
+        <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
+        <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
+        <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
+        <Row label={tr("Weather", "Clima")} hint={tr("Falls in front of the camera, indoors too", "Cai na frente da câmera, também em lugares fechados")}>
+          <Segmented label={tr("Weather", "Clima")} value={s.weather} set={(weather) => change({ weather })} options={[["", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
         </Row>
       </Group>
       <Group title={tr("Editing", "Edição")}>
@@ -200,14 +227,16 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
           <Stepper label={tr("Bitrate", "Taxa de bits")} value={parseFloat(s.bitrate) || 20} set={(v) => change({ bitrate: `${v}M` })} min={5} max={100} step={5} unit=" Mbps" />
         </Row>
       </Group>
-      <ClipGroups clips={s.clips} stretched={s.stretched} tray={s.tray} change={change} />
+      <ClipGroups clips={s.clips} stretched={s.stretched} tray={s.tray} change={change} setFolder={setFolder} />
       <Group title={tr("Folders", "Pastas")} note={tr("On automatic, the app finds each program by itself.", "No automático, o app encontra cada programa sozinho.")}>
-        <PathRow label={tr("Videos", "Vídeos")} value={s.output_dir} set={(output_dir) => change({ output_dir })} empty="" />
+        <PathRow label={tr("Videos", "Vídeos")} value={s.output_dir} set={(output_dir) => setFolder({ output_dir })} empty="" />
         <PathRow label={tr("Downloaded music and videos", "Músicas e vídeos baixados")} value={s.download_dir} set={(download_dir) => change({ download_dir })} empty="" />
         <PathRow label="CS2" value={s.cs2_dir} set={(cs2_dir) => change({ cs2_dir })} empty={tr("Automatic", "Automático")} />
         <PathRow label="HLAE" value={s.hlae_dir} set={(hlae_dir) => change({ hlae_dir })} empty={tr("Automatic", "Automático")} />
         <PathRow label="FFmpeg" value={s.ffmpeg} set={(ffmpeg) => change({ ffmpeg })} empty={tr("Automatic", "Automático")} file={{ name: tr("Program", "Programa"), extensions: ["exe"] }} />
       </Group>
+      <Confirm open={asking} close={() => setAsking(false)} look="primary" title={old.count === 1 ? tr("Move 1 clip to the new folder?", "Mover 1 clipe para a nova pasta?") : tr(`Move ${old.count} clips to the new folder?`, `Mover ${old.count} clipes para a nova pasta?`)}
+        text={tr("The Clips tab only shows what is in the chosen folder. The ones that stay are not deleted.", "A aba Clips só mostra o que está na pasta escolhida. Os que ficarem na antiga não são apagados.")} action={tr("Move", "Mover")} cancel={tr("Leave there", "Deixar lá")} run={bring} />
     </div>
   );
 }
