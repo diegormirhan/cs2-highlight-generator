@@ -1,0 +1,347 @@
+//! Saved videos: what to paste into YouTube Studio when publishing by hand (title, description, tags, thumbnail).
+//!
+//! Every generated final video shows up on its own (`sync` scans the output folder); each one has a small
+//! summary next to it (same name, .json; older runs: highlights.json) so the texts can be suggested later. The list lives in
+//! %APPDATA%\CS2HighlightGenerator\videos_salvos.json, one entry per video file (same format as the Python version).
+use crate::config::{app_dir, err, write_atomic, Res};
+use crate::demo::Info;
+use crate::plan::{self, Kind};
+use chrono::{DateTime, Local};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+pub const META: &str = "highlights.json";
+const STAMP: &str = "%Y-%m-%d %H:%M";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Entry {
+    pub video: String,
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub thumbnail: String, // once saved by the user: a copy next to the video (redrawing thumbnails won't change it)
+    pub saved: String,     // "YYYY-MM-DD HH:MM"
+    pub published: bool,
+    pub hidden: bool, // removed from the list: kept so the folder scan doesn't bring it back
+    pub auto: bool,   // listed by the folder scan and never saved by the user: its texts follow the suggestions
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    pub player: String,
+    pub map: String,
+    pub kills: usize,
+    pub hs: usize,
+    pub multi: serde_json::Map<String, serde_json::Value>, // {"ACE": 1, "3K": 2}
+    pub clutches: usize,
+    pub credit: String, // of the music
+    pub demos: Vec<PathBuf>, // of the matches; none = older runs
+    pub music: String,
+}
+
+#[derive(Serialize)]
+pub struct Texts {
+    pub titles: Vec<String>, // best first
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+/// Me for meus_highlights.mp4 or meus_highlights_2.mp4 (a later run of the same demo); None if not a final video.
+pub fn kind_of(video: &Path) -> Option<Kind> {
+    let name = video.file_name()?.to_string_lossy();
+    let c = Regex::new(r"^(meus_highlights|pov_vitimas|partida_inteira|short)(_\d+)?\.mp4$").unwrap().captures(&name)?;
+    Some(match &c[1] {
+        "meus_highlights" => Kind::Me,
+        "pov_vitimas" => Kind::Victim,
+        "short" => Kind::Short,
+        _ => Kind::Match,
+    })
+}
+
+fn key(video: &str) -> String {
+    video.replace('/', "\\").to_lowercase()
+}
+
+fn file() -> PathBuf {
+    app_dir().join("videos_salvos.json")
+}
+
+/// Newest first, hidden ones included; a damaged file or entry is skipped, never an error in the UI.
+fn load() -> Vec<Entry> {
+    let items: Vec<serde_json::Value> =
+        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut out: Vec<Entry> = items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).filter(|e: &Entry| !e.video.is_empty()).collect();
+    out.sort_by(|a, b| b.saved.cmp(&a.saved));
+    out
+}
+
+fn store(entries: &[Entry]) -> Res<()> {
+    write_atomic(&file(), &serde_json::to_string_pretty(entries).map_err(err)?)
+}
+
+/// Adds or replaces the entry of `entry.video`. Its thumbnail is copied next to the video.
+pub fn save(mut entry: Entry) -> Res<Entry> {
+    if entry.title.trim().is_empty() {
+        return Err(tr!("Write a title.", "Escreva um título.").into());
+    }
+    if !entry.thumbnail.is_empty() {
+        let (video, src) = (Path::new(&entry.video), Path::new(&entry.thumbnail));
+        let ext = src.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let dst = video.with_file_name(format!("{}_thumbnail.{ext}", video.file_stem().unwrap_or_default().to_string_lossy()));
+        if key(&entry.thumbnail) != key(&dst.to_string_lossy()) {
+            std::fs::copy(src, &dst).map_err(|e| t!("Could not copy the thumbnail: {e}", "Não consegui copiar a thumbnail: {e}"))?;
+        }
+        entry.thumbnail = dst.to_string_lossy().into();
+    }
+    if entry.saved.is_empty() {
+        entry.saved = Local::now().format(STAMP).to_string();
+    }
+    (entry.hidden, entry.auto) = (false, false);
+    let mut all = load();
+    all.retain(|e| key(&e.video) != key(&entry.video));
+    all.insert(0, entry.clone());
+    store(&all)?;
+    Ok(entry)
+}
+
+fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
+    let mut all = load();
+    all.iter_mut().filter(|e| key(&e.video) == key(video)).for_each(change);
+    store(&all)
+}
+
+pub fn set_published(video: &str, on: bool) -> Res<()> {
+    update(video, |e| e.published = on)
+}
+
+/// Hides (or brings back) the entry; the files stay and the folder scan won't add it again.
+pub fn set_hidden(video: &str, on: bool) -> Res<()> {
+    update(video, |e| e.hidden = on)
+}
+
+/// To the recycle bin, with its summary and thumbnail, and off the list. The separate clips stay, for the next video.
+pub fn delete(video: &str) -> Res<()> {
+    let mut all = load();
+    let at = all.iter().position(|e| key(&e.video) == key(video)).ok_or(tr!("That video is not on the list.", "Esse vídeo não está na lista."))?;
+    let file = Path::new(&all[at].video);
+    if file.exists() {
+        crate::win::recycle(file)?;
+    }
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    for extra in [file.with_extension("json"), file.with_file_name(format!("{stem}_thumbnail.jpg"))] {
+        if extra.exists() {
+            let _ = crate::win::recycle(&extra); // the video is gone: one of these left behind does no harm
+        }
+    }
+    all.remove(at);
+    store(&all)
+}
+
+/// What the texts need from an analysis; saved next to the video.
+pub fn meta(info: &Info) -> Meta {
+    let (multi, clutches) = plan::multis(info);
+    Meta {
+        player: info.me_name.clone(),
+        map: plan::place(info),
+        kills: info.kills.len(),
+        hs: plan::hs_percent(info),
+        multi: multi.into_iter().map(|(t, n)| (t.into(), n.into())).collect(),
+        clutches,
+        ..Default::default()
+    }
+}
+
+/// The video's summary, the one of its run, or what the folder name tells (<date>_<time>_<map>).
+pub fn read_meta(video: &Path) -> Meta {
+    let folder = video.parent().unwrap_or(Path::new(""));
+    let read = |p: PathBuf| serde_json::from_str::<Meta>(&std::fs::read_to_string(p).ok()?).ok().filter(|m| !m.map.is_empty());
+    if let Some(m) = read(video.with_extension("json")).or_else(|| read(folder.join(META))) {
+        return m;
+    }
+    let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Meta { map: plan::map_name(name.splitn(3, '_').nth(2).unwrap_or(&name)), ..Default::default() }
+}
+
+/// Title variations (best first), the song and the hashtags as the description, and the tags.
+pub fn suggest(m: &Meta, kind: Kind) -> Texts {
+    let (p, mp, k) = (&m.player, if m.map.is_empty() { "?" } else { &m.map }, m.kills);
+    let count = |t: &str| m.multi.get(t).and_then(|n| n.as_u64()).filter(|n| *n > 0);
+    let top = ["ACE", "4K", "3K"].into_iter().find(|t| count(t).is_some()).unwrap_or("");
+    let who = if p.is_empty() { String::new() } else { format!("{p} ") };
+    let mut titles = match (kind, k) {
+        (Kind::Match, 0) => vec![format!("{who}CS2 Full Match - {mp}"), format!("{who}CS2 Full Match POV - {mp}")],
+        (Kind::Match, _) => vec![format!("{who}CS2 Full Match - {k} Kills - {mp}"), format!("{who}CS2 Full Match POV - {mp}")],
+        (_, 0) => vec![format!("{who}CS2 Highlights - {mp}")],
+        (Kind::Short, _) => {
+            let one_round = k <= [("ACE", 5), ("4K", 4), ("3K", 3)].into_iter().find(|t| t.0 == top).map_or(0, |t| t.1);
+            let what = if one_round { top.into() } else if k == 1 { "1 Kill".into() } else { format!("{k} Kills") };
+            let clutch = if m.clutches > 0 { " Clutch" } else { "" };
+            vec![format!("{who}CS2 {what}{clutch} - {mp} #Shorts"), format!("{what}{clutch} {} {mp} - {who}CS2 #Shorts", if mp.ends_with(" Matches") { "from" } else { "on" })]
+        }
+        _ => {
+            let mut t = vec![format!("{who}CS2 Highlights - {k} Kills - {mp}")];
+            if !top.is_empty() {
+                t.push(format!("{who}CS2 Highlights - {top} - {mp}"));
+                t.push(format!("{who}CS2 Highlights - {k} Kills, {top} - {mp}"));
+            }
+            t.push(format!("{who}CS2 Highlights | {k} Kills | {mp}"));
+            t.push(format!("{who}CS2 Highlights - {mp} - {k} Kills"));
+            if !p.is_empty() {
+                t.push(format!("CS2 Highlights - {p} - {k} Kills - {mp}"));
+            }
+            t
+        }
+    };
+    for t in &mut titles {
+        *t = t.chars().take(100).collect(); // YouTube's limit
+    }
+    let place = if mp == "?" || mp.ends_with(" Matches") { "" } else { mp }; // a compilation: see `plan::place`
+    let tags: Vec<String> = ["CS2", "Counter-Strike 2", "CS2 highlights", place, p, top].iter().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
+    let hashtags = tags.iter().map(|t: &String| format!("#{}", t.replace(|c: char| !c.is_alphanumeric(), ""))).filter(|t| t.len() > 1).collect::<Vec<_>>().join(" ");
+    Texts { titles, description: [m.credit.as_str(), &hashtags].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"), tags }
+}
+
+pub fn texts_for(video: &Path) -> Texts {
+    suggest(&read_meta(video), kind_of(video).unwrap_or(Kind::Me))
+}
+
+/// The run's generated thumbnails (thumb_1_impacto.jpg…), in order.
+pub fn thumbnails(folder: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(folder.join("thumbnails")).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy();
+            n.starts_with("thumb_") && n.ends_with(".jpg")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn fresh(video: &Path) -> Entry {
+    let t = texts_for(video);
+    let time = video.metadata().and_then(|m| m.modified()).map(DateTime::<Local>::from).unwrap_or_else(|_| Local::now());
+    Entry {
+        video: video.to_string_lossy().into(),
+        title: t.titles[0].clone(),
+        description: t.description,
+        tags: t.tags,
+        thumbnail: thumbnails(video.parent().unwrap()).first().filter(|_| kind_of(video) != Some(Kind::Short)).map(|p| p.to_string_lossy().into()).unwrap_or_default(),
+        saved: time.format(STAMP).to_string(),
+        auto: true,
+        ..Default::default()
+    }
+}
+
+/// Lists every final video under `output_dir` and refreshes the ones the user never saved; returns the visible entries.
+pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
+    let mut all = load();
+    let before = all.clone();
+    let dirs = std::fs::read_dir(output_dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    let files = dirs.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()));
+    for video in files.filter(|f| kind_of(f).is_some() && f.is_file()) {
+        let name = key(&video.to_string_lossy());
+        match all.iter_mut().find(|e| key(&e.video) == name) {
+            Some(e) if e.auto => *e = Entry { hidden: e.hidden, published: e.published, ..fresh(&video) },
+            Some(_) => {}
+            None => all.push(fresh(&video)),
+        }
+    }
+    all.sort_by(|a, b| b.saved.cmp(&a.saved));
+    if all != before {
+        store(&all)?;
+    }
+    all.retain(|e| !e.hidden);
+    Ok(all)
+}
+
+/// The picture of a video without a thumbnail, made once.
+/// shortcut: the ones of deleted videos stay (some 80 KB each), clean the folder if it ever matters.
+pub fn cover(ffmpeg: &Path, video: &Path) -> Res<PathBuf> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // a full list would start dozens of FFmpegs
+    let m = video.metadata().map_err(err)?;
+    let mut h = DefaultHasher::new();
+    (key(&video.to_string_lossy()), m.len(), m.modified().ok()).hash(&mut h);
+    let dir = app_dir().join("capas");
+    let file = dir.join(format!("{:016x}.jpg", h.finish()));
+    let _one = if file.is_file() { return Ok(file) } else { ONE.lock().unwrap_or_else(|e| e.into_inner()) };
+    if file.is_file() {
+        return Ok(file); // made while this one waited
+    }
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let half = dir.join("nova.jpg");
+    crate::post::grab(ffmpeg, video, 4.0, "scale=960:-2", &half).or_else(|_| crate::post::grab(ffmpeg, video, 0.0, "scale=960:-2", &half))?;
+    std::fs::rename(&half, &file).map_err(err)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::tests::synthetic;
+
+    #[test]
+    fn suggested_texts() {
+        let m = meta(&synthetic());
+        let t = suggest(&m, Kind::Me);
+        assert_eq!(t.titles[0], "Eu CS2 Highlights - 4 Kills - Mirage");
+        assert!(t.titles.contains(&"Eu CS2 Highlights - 3K - Mirage".to_string()) && t.titles.len() > 3);
+        assert_eq!(t.description, "#CS2 #CounterStrike2 #CS2highlights #Mirage #Eu #3K");
+        assert_eq!(suggest(&Meta { credit: "Song: A - B".into(), ..m.clone() }, Kind::Me).description, format!("Song: A - B\n\n{}", t.description));
+        assert_eq!(suggest(&m, Kind::Match).titles[0], "Eu CS2 Full Match - 4 Kills - Mirage");
+        assert_eq!(suggest(&m, Kind::Short).titles[0], "Eu CS2 4 Kills Clutch - Mirage #Shorts"); // of two rounds
+        assert_eq!(suggest(&Meta { kills: 3, ..m.clone() }, Kind::Short).titles[0], "Eu CS2 3K Clutch - Mirage #Shorts");
+        let many = suggest(&Meta { map: "3 Matches".into(), ..m.clone() }, Kind::Me);
+        assert!(many.titles[0].ends_with("4 Kills - 3 Matches") && !many.description.contains("Matches"));
+        let bare = Meta { map: "Inferno".into(), ..Default::default() };
+        assert_eq!(suggest(&bare, Kind::Me).titles, ["CS2 Highlights - Inferno"]);
+    }
+
+    /// The only test that touches the library file: CS2HL_DATA points it to a temporary folder.
+    #[test]
+    fn scan_save_and_hide() {
+        let d = tempfile::tempdir().unwrap();
+        std::env::set_var("CS2HL_DATA", d.path());
+        let (out, new) = (d.path().join("out"), d.path().join("out").join("2026-12-06_2151_de_mirage"));
+        let touch = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let me = touch(new.join("meus_highlights.mp4"));
+        let second = touch(new.join("meus_highlights_2.mp4"));
+        touch(new.join("meus_highlights.part.mp4")); // unfinished / not ours: left out
+        touch(new.join("outro.mp4"));
+        std::fs::write(new.join("meus_highlights_2.json"), serde_json::to_string(&Meta { kills: 2, ..meta(&synthetic()) }).unwrap()).unwrap();
+        let thumb = touch(new.join("thumbnails").join("thumb_1_impacto.jpg"));
+        let nuke = touch(out.join("2025-01-01_1000_de_nuke").join("meus_highlights.mp4"));
+        std::fs::write(new.join(META), serde_json::to_string(&meta(&synthetic())).unwrap()).unwrap();
+        let of = |v: &str, all: &[Entry]| all.iter().find(|e| e.video == v).cloned();
+
+        let all = sync(&out).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!((of(&me, &all).unwrap().title.as_str(), of(&me, &all).unwrap().thumbnail), ("Eu CS2 Highlights - 4 Kills - Mirage", thumb.clone()));
+        assert_eq!(of(&second, &all).unwrap().title, "Eu CS2 Highlights - 2 Kills - Mirage"); // each video counts its own kills
+        assert_eq!(of(&nuke, &all).unwrap().title, "CS2 Highlights - Nuke"); // no summary: the folder name tells the map
+
+        let saved = save(Entry { video: me.clone(), title: "My title".into(), thumbnail: thumb.clone(), ..Default::default() }).unwrap();
+        assert!(saved.thumbnail.ends_with("meus_highlights_thumbnail.jpg") && Path::new(&saved.thumbnail).is_file());
+        set_published(&second, true).unwrap();
+        set_hidden(&nuke, true).unwrap();
+        let all = sync(&out).unwrap();
+        assert_eq!((all.len(), of(&me, &all).unwrap().title.as_str()), (2, "My title")); // the scan keeps edits
+        assert!(of(&second, &all).unwrap().published && of(&nuke, &all).is_none());
+        set_hidden(&nuke, false).unwrap();
+        assert_eq!(sync(&out).unwrap().len(), 3);
+        assert!(save(Entry { video: me, ..Default::default() }).is_err());
+        std::fs::remove_file(&second).unwrap(); // gone already, so the test leaves nothing in the recycle bin
+        delete(&second).unwrap();
+        assert!(delete(&second).is_err() && delete("C:\\outro.mp4").is_err()); // only what is on the list
+        assert_eq!(sync(&out).unwrap().len(), 2);
+        std::fs::write(file(), "{broken").unwrap();
+        assert!(load().is_empty()); // a damaged file never breaks the app
+    }
+}
