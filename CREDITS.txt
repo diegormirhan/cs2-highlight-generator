@@ -1,0 +1,15 @@
+CS2 Highlights uses these programs and works by other people:
+
+FFmpeg (ffmpeg\ffmpeg.exe) - GPL v3
+  https://ffmpeg.org - built by https://www.gyan.dev/ffmpeg/builds (the source code is at both addresses)
+HLAE, Half-Life Advanced Effects (tools\hlae) - licenses in tools\hlae\LICENSES
+  https://github.com/advancedfx/advancedfx
+DemoTools2 (tools\demotools2) - MIT, in tools\demotools2\LICENSE.txt
+yt-dlp (public domain) and Deno (MIT) - not included: downloaded in Settings > Dependencies
+  https://github.com/yt-dlp/yt-dlp and https://github.com/denoland/deno
+demoparser - MIT
+  https://github.com/LaihoE/demoparser
+Rating 3.0 weights - measured by the cs2-stats project, GPL v3
+  https://github.com/SamGu-NRX/cs2-stats
+
+CS2 and Steam are trademarks of Valve. This app is not affiliated with Valve, HLTV, NCS or YouTube.
