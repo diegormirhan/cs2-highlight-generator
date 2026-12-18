@@ -1,0 +1,68 @@
+/* ncs.io inside the app: only its list of songs and its player. The button of each song is the site's own download link. */
+.gp-strip, header.top .wrap > :not(.account-slot), .tabbar, footer, .skip, .navp, section.ah, .fm-hero, .fm-pls, .fm-who-strip, nav.shelf, .fm-lic,
+.ck, [class*="_launcher"], .preview-signin-invite, .hp-full-invite, .music-player-picker, .hp-open, .hp-acts, .hp-aura,
+.lrow-header, .lrow-vers, .lrow-acts .like-split, .lrow-streams, .lrow-count, .lrow-n, .tw-marks { display: none !important }
+.wrap.pl-body, main .wrap { padding-top: 10px !important }
+.lrow-m a { pointer-events: none }
+.lrow-dl {
+  display: inline-flex !important; align-items: center; width: auto !important; height: 32px !important; padding: 0 15px !important;
+  border-radius: 99px !important; background: #111 !important; color: #fff !important; font-size: 13px; font-weight: 600; opacity: 1 !important
+}
+.lrow-dl:active { transform: scale(.96) }
+.lrow-dl svg { display: none }
+.lrow-dl::after { content: "USE" }
+.play-sm { opacity: 1 !important; background: none !important; color: #fff !important }
+.play-sm svg { filter: drop-shadow(0 0 3px #000a) }
+
+/* Of the site's top bar, only the account: signed in, NCS gives 20 songs a day instead of 3. */
+header.top, header.top .wrap { position: static !important; height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: visible !important; background: none !important; backdrop-filter: none !important }
+.account-slot { display: block !important; position: absolute !important; top: 14px; right: 43px; z-index: 5 }
+.account-trigger[aria-label="Sign in"] {
+  display: inline-flex !important; align-items: center; gap: 7px; width: auto !important; height: 34px !important; padding: 0 15px !important;
+  border: 0 !important; border-radius: 99px !important; background: #ececef !important; color: #111 !important; font-size: 0 !important
+}
+.account-trigger[aria-label="Sign in"] > :not(svg) { display: none !important }
+.account-trigger[aria-label="Sign in"]::after { content: "SIGN IN"; font-size: 13px; font-weight: 600 }
+
+/* The player: a bar with the song, the controls, the time and the volume. */
+.hp {
+  inset: auto 0 0 0 !important; max-width: none !important; margin: 0 !important; border: 0 !important; border-top: 1px solid #e4e4e7 !important;
+  border-radius: 0 !important; background: #fff !important; box-shadow: none !important
+}
+.hp-in {
+  display: grid !important; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.3fr) auto !important; align-items: center; gap: 18px !important;
+  height: 66px !important; margin: 0 !important; padding: 0 24px !important; border: 0 !important; border-radius: 0 !important;
+  background: none !important; box-shadow: none !important; overflow: visible !important
+}
+.hp-now { order: 0 !important; pointer-events: none }
+.hp-controls { order: 1 !important; display: flex !important; align-items: center; gap: 4px }
+.hp-prev { display: grid !important }
+.hp-pp { width: 38px !important; height: 38px !important; transition: transform .1s ease-out }
+.hp-pp:active { transform: scale(.94) }
+.hp-seek { display: contents !important }
+.hp-time { display: none !important }
+.hp-bar { order: 2 !important }
+.hp-vol { order: 3 !important; display: flex !important; align-items: center; gap: 6px }
+.hp-vol-btn { color: #71717a !important }
+.hp input.seek-bar {
+  appearance: none !important; position: static !important; display: block !important; width: 100% !important; height: 6px !important; margin: 0 !important;
+  border-radius: 99px !important; cursor: pointer; overflow: hidden; transition: height .2s cubic-bezier(.2, .8, .2, 1);
+  background: linear-gradient(to right, #27272a var(--seek, 0%), #dcdce0 var(--seek, 0%)) !important
+}
+.hp input.hp-vol-range { width: 104px !important }
+.hp input.seek-bar:hover, .hp input.seek-bar:active { height: 12px !important }
+.hp input.seek-bar::-webkit-slider-runnable-track { background: none !important; height: 100% }
+.hp input.seek-bar::-webkit-slider-thumb { appearance: none !important; width: 1px !important; height: 12px !important; opacity: 0 !important }
+::-webkit-scrollbar { width: 10px }
+::-webkit-scrollbar-track { background: #fff }
+::-webkit-scrollbar-thumb { border: 2px solid #fff; border-radius: 99px; background: #c4c4c8 }
+
+/* The site only has a light theme. */
+@media (prefers-color-scheme: dark) {
+  html { background: #fff; filter: invert(.865) hue-rotate(180deg) }
+  img, video { filter: invert(1) hue-rotate(180deg) }
+  .play-sm { color: #000 !important }
+  .play-sm svg { filter: drop-shadow(0 0 3px #fffa) }
+  ::-webkit-scrollbar-track { background: #222 }
+  ::-webkit-scrollbar-thumb { border-color: #222; background: #5a5a5e }
+}
