@@ -95,6 +95,37 @@ fn real_cs2() {
     assert!(o.failed.is_empty() && focus == 0 && visible == 0 && !win::is_running("cs2.exe"));
 }
 
+/// A clip already recorded, again with the settings of now, to compare: OUT=<folder> CLIP=<file name> SIZE=2560x1440 [SHARP=1]
+/// cargo test --release same_clip -- --ignored --nocapture
+#[test]
+#[ignore]
+fn same_clip() {
+    let (out, clip) = (PathBuf::from(std::env::var("OUT").unwrap()), std::env::var("CLIP").unwrap());
+    let c = regex::Regex::new(r"^R(\d+)_.*_(\d+)-(\d+)\.mp4$").unwrap().captures(&clip).unwrap();
+    let (round, start, end): (i32, i32, i32) = (c[1].parse().unwrap(), c[2].parse().unwrap(), c[3].parse().unwrap());
+    let (w, h) = std::env::var("SIZE").unwrap().split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
+    let s = Settings { width: w, height: h, clean_hud: false, blur: std::env::var("SHARP").is_err(), bitrate: "60M".into(), focus: true, sky: "storm".into(), ..Default::default() };
+    let demo = local_demo(&local("DEMO").unwrap()).unwrap();
+    let info = demo::parse(&demo, &me().unwrap()).unwrap();
+    let jobs = plan::build(&info, &s, &HashSet::new()).me;
+    let j = jobs.iter().find(|j| j.round == round && j.kills.iter().all(|k| (start..end).contains(&k.tick))).expect("another demo");
+    let j = plan::Job { lead: start, start, end, stop: end, cut: (start, end), slow: false, cine: false, ..j.clone() };
+    let encoder = post::pick_encoder(&s.ffmpeg_path().unwrap(), &s.encoder);
+    let t = std::time::Instant::now();
+    let say = |m: &str| eprintln!("[{:6.1}] {m}", t.elapsed().as_secs_f64());
+    let mut cs2 = cs2::Session::open(&s, &encoder, &demo, &out.join("console.log"), &Default::default(), &say).unwrap();
+    say("recording");
+    assert!(cs2.record(&j, &out.join("clip.mp4"), None).unwrap());
+    say("done");
+    drop(cs2);
+    for (filter, weather, vertical) in [("cinema", "", false), ("cold", "rain", false)] {
+        let s = Settings { filter: filter.into(), weather: weather.into(), ..s.clone() };
+        let c = post::Clip { path: out.join("clip.mp4"), title: String::new(), enemy: false, from: 6.0, to: 15.0, kills: vec![], slow: None, bends: vec![], card: None, least: (1.0, 0.6), round: 1, weight: 1.0 };
+        post::compile_video(&s, &s.ffmpeg_path().unwrap(), &encoder, post::Edit { clips: vec![c], vertical, ..Default::default() }, &out.join(format!("{filter}.mp4")), &Default::default()).unwrap();
+        say(filter);
+    }
+}
+
 /// What the songs of this PC are understood as, and how a real match fits them:
 /// [DEMO=<part of the name>] [SONGS=<folder>] cargo test --release real_songs -- --ignored --nocapture
 #[test]
