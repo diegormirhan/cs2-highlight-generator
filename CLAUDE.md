@@ -163,7 +163,11 @@ into the video and the credit NCS asks for goes to the description by itself. Th
 `%APPDATA%\CS2HighlightGenerator\musicas`. The NCS terms do not let a program download by itself.
 Without an account, NCS allows 3 songs a day; with **Sign in to NCS**, 20. The sign-in stays in the app.
 
-**Picture:** CS2 records at 1280x960 (4:3) and the video is stretched to 16:9, with 150% saturation. Both are in the settings.
+**Picture:** CS2 records in 4:3 as tall as the video (1920x1440 for 1440p) and the video is stretched to 16:9, with 150% saturation. Both are in the settings.
+The hidden CS2 always uses the best graphics (`recording_config`), whatever the person plays with.
+
+**Effects:** motion blur (CS2 gives 8 frames for each one, 3 are mixed), blurred background (`r_dof_override`) and sky (`mirv_sky`, skies of CS2 itself) are in the
+recording, so they are part of the name of the clip (`plan::take`). Color filter (`post::filter`) and rain or snow (`weather.rs`, added over the picture) come in the editing: no new recording.
 
 **Skins:** the Skins tab shows the knives, gloves, weapons and agents with the names and images of the installed CS2. The choices go
 to `tools\demotools2\DemoTools2.cfg` when the recording starts. Changing a skin makes the old clips be recorded again.
@@ -176,6 +180,7 @@ written when the match ends, the game closes or the waiting clips pass 1 GB. The
 come from Game State Integration, Valve's official feature: the app only writes `gamestate_integration_cs2highlights.cfg` in the
 game's `cfg` folder and does not touch its process. After turning it on, reopen CS2 once. Closing the window
 leaves the app by the clock (to end it, use **Quit** on its icon) or ends it, as set in **Settings > Application**.
+When the folder of the clips changes, the app asks whether the ones already saved come along (`relocate`); to another disk, each original leaves only after its copy is whole.
 
 **Stats:** a single page, with filters of mode, map and period, over all the Premier and Competitive matches of the account. They come from CS2's personal data page on
 Steam, read in a window of the app after you sign in on it (`history.rs` and `history.js`), and are kept in `partidas_<steamid>.json`. The weapons table uses the numbers Steam keeps of the account since CS:GO (`Steam\appcache\stats`).
@@ -233,7 +238,7 @@ are in `%APPDATA%\CS2HighlightGenerator\historico`.
 
 With `fullscreen_min_on_focus_loss 1` in the player's configuration, CS2 minimizes itself when it loses the focus (even with
 `-windowed`) and the recording gets ~8 times slower. So:
-- CS2 uses a **copy** of the player's configuration (`USRLOCALCSGO`), with a borderless 1280x960 window that never minimizes;
+- CS2 uses a **copy** of the player's configuration (`USRLOCALCSGO`), with a borderless window that never minimizes;
   the original files are not touched;
 - it runs on another Windows desktop (`CreateDesktopW`), where neither the game nor the DemoTools2 menu shows up;
 - it is tied to the app by a Job Object: if the app closes, the hidden CS2 closes with it.
