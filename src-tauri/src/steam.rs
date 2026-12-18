@@ -1,0 +1,164 @@
+//! Steam / CS2 / demo discovery and share-code decoding.
+use crate::config::{err, Res};
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use winreg::{enums::*, RegKey};
+
+const STEAMID64_BASE: u64 = 76561197960265728;
+const ALPHABET: &str = "ABCDEFGHJKLMNOPQRSTUVWXYZabcdefhijkmnopqrstuvwxyz23456789";
+
+pub fn find_steam() -> Res<PathBuf> {
+    let get = |hive, key: &str, value: &str| -> Option<String> {
+        RegKey::predef(hive).open_subkey(key).ok()?.get_value(value).ok()
+    };
+    get(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+        .or_else(|| get(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .ok_or(tr!("Steam was not found on this PC.", "Steam não encontrada neste PC.").into())
+}
+
+/// CS2 install dir (…/Counter-Strike Global Offensive) across all Steam libraries.
+pub fn find_cs2(configured: &str) -> Res<PathBuf> {
+    if !configured.is_empty() {
+        return Ok(PathBuf::from(configured));
+    }
+    let steam = find_steam()?;
+    let vdf = std::fs::read(steam.join("steamapps").join("libraryfolders.vdf")).map_err(err)?;
+    let vdf = String::from_utf8_lossy(&vdf).into_owned();
+    let mut libs: Vec<PathBuf> = Regex::new(r#""path"\s+"([^"]+)""#).unwrap().captures_iter(&vdf)
+        .map(|c| PathBuf::from(c[1].replace(r"\\", r"\"))).collect();
+    if libs.is_empty() {
+        libs.push(steam);
+    }
+    for lib in &libs {
+        let Ok(acf) = std::fs::read_to_string(lib.join("steamapps").join("appmanifest_730.acf")) else { continue };
+        let dir = Regex::new(r#""installdir"\s+"([^"]+)""#).unwrap().captures(&acf)
+            .map_or("Counter-Strike Global Offensive".to_string(), |c| c[1].to_string());
+        let install = lib.join("steamapps").join("common").join(dir);
+        if install.join(r"game\bin\win64\cs2.exe").is_file() {
+            return Ok(install);
+        }
+    }
+    Err(tr!("CS2 was not found in the Steam libraries.", "CS2 não encontrado nas bibliotecas da Steam.").into())
+}
+
+pub fn replays_dir(cs2: &Path) -> PathBuf {
+    cs2.join("game").join("csgo").join("replays")
+}
+
+/// foo.dem.bz2 -> foo.dem next to it (once). Written under another name first: a cut-off file is never listed.
+pub fn unpack(z: &Path) -> Res<PathBuf> {
+    let out = z.with_extension("");
+    if !out.exists() {
+        let part = z.with_extension("part");
+        let mut src = bzip2::read::MultiBzDecoder::new(std::fs::File::open(z).map_err(err)?);
+        let mut dst = std::fs::File::create(&part).map_err(err)?;
+        if let Err(e) = std::io::copy(&mut src, &mut dst) {
+            drop(dst);
+            let _ = std::fs::remove_file(&part);
+            return Err(t!("Could not open {}: {e}", "Não consegui abrir {}: {e}", z.display()));
+        }
+        drop(dst);
+        std::fs::rename(&part, &out).map_err(err)?;
+    }
+    Ok(out)
+}
+
+/// *.dem files, newest first; *.dem.bz2 are unpacked on first sight.
+pub fn list_demos(folder: &Path) -> Vec<PathBuf> {
+    let files = || std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    for z in files().filter(|p| p.to_string_lossy().ends_with(".dem.bz2")) {
+        let _ = unpack(&z);
+    }
+    let mut out: Vec<_> = files().filter(|p| p.extension().is_some_and(|e| e == "dem"))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect();
+    out.sort_by(|a, b| b.cmp(a));
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
+fn active(value: &str) -> u32 {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam\ActiveProcess")
+        .and_then(|k| k.get_value(value))
+        .unwrap_or(0)
+}
+
+/// Account id of the logged-in user (the last one, if Steam is closed).
+pub fn active_user() -> u32 {
+    active("ActiveUser")
+}
+
+/// Process id of the Steam that wrote `active_user`.
+pub fn active_pid() -> u32 {
+    active("pid")
+}
+
+/// Logged-in account: registry ActiveUser, else loginusers.vdf MostRecent / newest Timestamp.
+pub fn my_steamid64() -> Option<String> {
+    if active_user() != 0 {
+        return Some((STEAMID64_BASE + active_user() as u64).to_string());
+    }
+    let vdf = std::fs::read(find_steam().ok()?.join("config").join("loginusers.vdf")).ok()?;
+    let vdf = String::from_utf8_lossy(&vdf);
+    let recent = Regex::new(r#""MostRecent"\s+"1""#).unwrap();
+    let stamp = Regex::new(r#""Timestamp"\s+"(\d+)""#).unwrap();
+    Regex::new(r#""(7656\d{13})"\s*\{([^}]*)\}"#).unwrap().captures_iter(&vdf)
+        .max_by_key(|c| {
+            let ts = stamp.captures(&c[2]).and_then(|t| t[1].parse::<u64>().ok()).unwrap_or(0);
+            (recent.is_match(&c[2]), ts)
+        })
+        .map(|c| c[1].to_string())
+}
+
+/// Account id of `my_steamid64` (0 if unknown).
+pub fn my_account() -> u32 {
+    my_steamid64().map_or(0, |id| account(&id))
+}
+
+pub fn account(steamid64: &str) -> u32 {
+    steamid64.parse::<u64>().ok().and_then(|id| id.checked_sub(STEAMID64_BASE)).unwrap_or(0) as u32
+}
+
+/// CSGO-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX -> (matchid, outcomeid, token).
+pub fn decode_sharecode(code: &str) -> Res<(u64, u64, u16)> {
+    let bad = || t!("Invalid share code: {code}", "Share code inválido: {code}");
+    let body = code.trim().trim_start_matches("CSGO-").replace('-', "");
+    if body.len() != 25 {
+        return Err(bad());
+    }
+    let mut n = [0u8; 19]; // big-endian base-256 accumulator (144 bits + room for the carry)
+    for c in body.chars().rev() {
+        let mut carry = ALPHABET.find(c).ok_or_else(bad)? as u32;
+        for b in n.iter_mut().rev() {
+            carry += *b as u32 * ALPHABET.len() as u32;
+            *b = carry as u8;
+            carry >>= 8;
+        }
+    }
+    let b = &n[1..];
+    Ok((u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        u16::from_le_bytes(b[16..].try_into().unwrap())))
+}
+
+/// Valve names files match730_<outcomeid:021>_<…>.dem; matchid is also tried.
+pub fn demo_for_sharecode<'a>(demos: &'a [PathBuf], code: &str) -> Res<Option<&'a PathBuf>> {
+    let (matchid, outcome, _) = decode_sharecode(code)?;
+    let keys = [format!("_{outcome:021}_"), format!("_{matchid:021}_")];
+    Ok(demos.iter().find(|d| keys.iter().any(|k| d.to_string_lossy().contains(k.as_str()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharecode() {
+        let code = "CSGO-8pHfp-J4aSD-DqENc-2WUVd-SbvhN";
+        assert_eq!(decode_sharecode(code).unwrap(), (1111111111111111111, 1234567890123456789, 12345));
+        assert!(decode_sharecode("CSGO-nope").is_err() && decode_sharecode(&"0".repeat(25)).is_err());
+        let demos = [PathBuf::from("match730_001234567890123456789_0123456789_202.dem"), PathBuf::from("match730_1_1_1.dem")];
+        assert_eq!(demo_for_sharecode(&demos, code).unwrap(), Some(&demos[0]));
+        assert_eq!(demo_for_sharecode(&demos[1..], code).unwrap(), None);
+    }
+}
