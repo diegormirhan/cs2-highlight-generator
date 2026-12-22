@@ -1,7 +1,8 @@
 //! End-to-end run: plan -> record (one hidden CS2 session) -> join the clips. UI-agnostic.
 use crate::config::{err, Res, Settings};
 use crate::cs2::{Say, Session};
-use crate::demo::{Info, ROUNDS, TICKRATE};
+use crate::demo::{Info, Kill, Round, ROUNDS, TICKRATE};
+use crate::effects::{self, Big, History};
 use crate::music::{self, Music};
 use crate::plan::{self, Job, Kind, Plan};
 use crate::post::{self, Clip, Edit, cancelled, CUT, SLOW};
@@ -19,6 +20,7 @@ fn names(kind: Kind) -> (&'static str, &'static str, [&'static str; 2]) {
         Kind::Me => ("meus_highlights.mp4", "meu_pov", ["BEST", "PLAYS"]),
         Kind::Victim => ("pov_vitimas.mp4", "pov_vitimas", ["", ""]),
         Kind::Match => ("partida_inteira.mp4", "partida", ["FULL", "MATCH"]),
+        Kind::Replay => ("replay.mp4", "replay", ["", ""]),
         Kind::Short => ("short.mp4", "", ["", ""]), // made of the Me clips
     }
 }
@@ -26,6 +28,13 @@ fn names(kind: Kind) -> (&'static str, &'static str, [&'static str; 2]) {
 /// `roots`: the folder of each match. A clip stays in the one of its match, for any video to use.
 fn clip_path(roots: &[PathBuf], j: &Job) -> PathBuf {
     roots[j.of()].join(names(j.kind).1).join(format!("{}.mp4", j.name))
+}
+
+/// The other side of the split screen of `j`: the same ticks, as the victim of its last kill sees them.
+fn beside(info: &Info, j: &Job) -> Job {
+    let mut b = Job { name: format!("{}_lado", j.name), kind: Kind::Victim, slot: j.kills[j.kills.len() - 1].victim_slot, switches: vec![], ..j.clone() };
+    plan::finish(info, &mut b); // he may be flashed where it starts
+    b
 }
 
 /// meus_highlights.mp4, then meus_highlights_2.mp4…: another run of the same demo never overwrites the earlier video.
@@ -45,12 +54,12 @@ fn reusable(ffmpeg: &Path, path: &Path, seconds: f64) -> bool {
     path.is_file() && post::probe(ffmpeg, path).is_ok_and(|(d, _)| (d - seconds).abs() < 1.0)
 }
 
-/// Final videos: my kills and the POV of my victims become one video, round by round, in the planned order.
+/// Final videos: my kills, the POV of my victims and the replays become one video, round by round, in the planned order.
 fn finals(plan: &Plan) -> Vec<(Kind, Vec<&Job>)> {
     let mut mine: Vec<&Job> = vec![];
     let mut seen = HashSet::new();
     for r in plan.me.iter().map(|j| j.round).filter(|r| seen.insert(*r)) {
-        mine.extend(plan.me.iter().chain(&plan.victim).filter(|j| j.round == r));
+        mine.extend(plan.me.iter().chain(&plan.victim).chain(&plan.replay).filter(|j| j.round == r));
     }
     [(Kind::Me, mine), (Kind::Match, plan.whole.iter().collect())].into_iter().filter(|f| !f.1.is_empty()).collect()
 }
@@ -61,19 +70,52 @@ fn at(j: &Job, tick: i32) -> f64 {
 }
 
 /// What the video may show of the clip: with a song all that was recorded, as `music::arrange` chooses.
-fn whole(roots: &[PathBuf], s: &Settings, j: &Job, title: &str, top: f64) -> Clip {
+fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let kills: Vec<f64> = j.kills.iter().map(|k| at(j, k.tick)).collect();
     let (from, to) = if s.music.is_empty() { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
-    let slow = kills.last().copied().filter(|_| s.slowmo && j.slow);
+    let slow = kills.last().copied().filter(|_| s.slowmo && j.slow && j.freeze.is_none());
+    let cam = j.cine.filter(|b| b.opens());
     let least = match j.kind {
         Kind::Victim => (0.5, 0.2),
+        Kind::Replay => (0.4 * (kills[0] - from) * j.rate() as f64, 0.4 * (to - kills[0]) * j.rate() as f64),
         Kind::Match => (kills.first().map_or(0.2, |k| k - from - 0.8), to - kills.last().unwrap_or(&(from + 1.0)) - 0.8),
-        _ => (1.0, if slow.is_some() { 0.6 } else { 0.45 }),
+        _ => (cam.map_or(1.0, |b| b.latest() as f64 / TICKRATE as f64), if slow.is_some() || j.freeze.is_some() { 0.6 } else { 0.45 }), // the camera needs this long
     };
     let card = j.card.map(|(t, n)| (at(j, t), n));
-    // the clutch's text is never cut; one from before the clip comes in with it (`Clip::card_at`), over the camera, which needs this long
-    let least = (card.map_or(least.0, |c| if j.cine { 2.75 } else if c.0 < from { post::CARD_ROOM } else { least.0.max(kills[0] - c.0 + 0.3) }), least.1);
-    Clip { path: clip_path(roots, j), title: title.into(), enemy: j.kind == Kind::Victim, from, to, kills, bends: vec![], card, slow, least, round: j.round, weight: j.impact / top.max(0.1) }
+    // the clutch's text is never cut; one from before the clip comes in with it (`Clip::card_at`), over the camera
+    let least = (card.map_or(least.0, |c| if cam.is_some() { least.0 } else if c.0 < from { post::CARD_ROOM } else { least.0.max(kills[0] - c.0 + 0.3) }), least.1);
+    let hard = j.kills.iter().filter(|k| j.kind != Kind::Replay && ["awp", "deagle", "hegrenade"].contains(&k.weapon.as_str())).map(|k| at(j, k.tick)).collect();
+    Clip {
+        path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, nth: j.nth, rate: j.rate(),
+        cine: cam.map(|b| kills[0] - b.span().1 as f64 / TICKRATE as f64), beside: j.split.then(|| clip_path(roots, &Job { name: format!("{}_lado", j.name), kind: Kind::Victim, ..j.clone() })).filter(|p| p.is_file()),
+        count: j.kind == Kind::Me, word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills, ..Default::default()
+    }
+}
+
+/// What the text over the last kill of a round says.
+fn word(rd: &Round) -> String {
+    if rd.kills.len() < 3 && rd.clutch > 0 { format!("1x{}", rd.clutch) } else { rd.multi().into() }
+}
+
+/// Makes a camera open the clip.
+fn fly(info: &Info, j: &mut Job, big: Big) {
+    j.cine = Some(big);
+    j.start = j.kills[0].tick - big.span().0;
+    plan::finish(info, j);
+    j.cut = (j.start, j.end);
+}
+
+/// Kill `k` of `j` again, as `big` shows it.
+fn replay(info: &Info, s: &Settings, big: Big, k: &Kill, j: &Job) -> Job {
+    let (before, after) = big.span();
+    let mut r = Job {
+        name: plan::safe(&format!("R{:02}_{}_{}", j.round % ROUNDS, k.weapon, k.victim)) + &plan::take(s),
+        kind: Kind::Replay, start: k.tick - before, end: k.tick + after, slot: if big == Big::Enemy { k.victim_slot } else { k.my_slot }, switches: vec![], title: String::new(), badge: String::new(),
+        kills: vec![k.clone()], slow: false, cine: Some(big), split: false, freeze: None, card: None, ..j.clone()
+    };
+    plan::finish(info, &mut r);
+    r.cut = (r.start, r.end);
+    r
 }
 
 /// Seconds the first clip needs before its kill: for the title, and then the clutch's text.
@@ -93,14 +135,17 @@ fn top<'a>(jobs: impl Iterator<Item = &'a Job>) -> f64 {
 
 /// The clips to record and their order. The best round opens the video, whole, so that it never starts with a stray kill
 /// (with "best at the end", the second best does). A song then says what is shown of each clip, and, with the automatic
-/// order, in which of its parts each round comes; only that is recorded.
-pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>) -> Plan {
+/// order, in which of its parts each round comes; only that is recorded. The big effects go in once the order is known.
+/// `free`: whether the camera of a clip (`Job::cine`) can be made.
+pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>, free: &dyn Fn(&Job) -> bool, sky: &dyn Fn(&Job) -> bool, past: &History) -> Plan {
     const LONG: f64 = 6.0; // before the first kill of the video, for the title and the song to build up
     const SPARE: i32 = 16; // recorded around each cut: a quarter of a second
     let mut plan = plan::build(info, s, skip);
     if plan.me.is_empty() {
         return plan;
     }
+    let (raw, views) = (plan.me.clone(), std::mem::take(&mut plan.victim));
+    let wanted = effects::wanted(s);
     let auto = s.order == "auto";
     let mut best: Vec<(f64, i32)> = plan.me.iter().map(|j| (j.impact, j.round)).collect();
     best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -108,7 +153,9 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     let mut rounds: Vec<i32> = vec![];
     for j in &plan.me { if !rounds.contains(&j.round) { rounds.push(j.round) } }
     let many = best.len() > 2;
-    if auto || s.intro {
+    if s.order == "custom" {
+        rounds.sort_by_key(|r| s.rounds.iter().position(|x| x == r).unwrap_or(usize::MAX));
+    } else if auto || s.intro {
         let first = best[(s.order == "best_last" && many) as usize].1;
         rounds.retain(|r| *r != first);
         rounds.insert(0, first);
@@ -119,32 +166,32 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     }
     let sort = |plan: &mut Plan, rounds: &[i32]| plan.me.sort_by_key(|j| rounds.iter().position(|r| *r == j.round)); // stable
     sort(&mut plan, &rounds);
-    let Some(m) = song else { return plan };
-
-    let opens = &mut plan.me[0];
-    let first = &opens.kills[0];
-    opens.cine = !(first.thrusmoke || first.wallbang); // the camera would cross them
-    opens.start = if opens.cine { first.tick - crate::cine::LEAD } else { opens.start.min(first.tick - (LONG * TICKRATE as f64) as i32) };
+    if song.is_some() {
+        let opens = &mut plan.me[0];
+        opens.start = opens.start.min(opens.kills[0].tick - (LONG * TICKRATE as f64) as i32);
+    }
     let clips = |plan: &Plan| -> Vec<(Job, Clip)> {
         let top = top(plan.me.iter());
         let all = finals(plan).swap_remove(0).1;
         all.into_iter().enumerate().map(|(i, j)| {
-            let mut c = whole(&vec![PathBuf::new(); info.maps.len().max(1)], s, j, "", top);
+            let mut c = whole(&vec![PathBuf::new(); info.maps.len().max(1)], s, j, top);
             if i == 0 && s.intro { c.least.0 = c.least.0.max(opening(&c)) }
             (j.clone(), c)
         }).collect()
     };
     // The video has the song from its start: what does not fit in it leaves, the weakest rounds first.
-    let fit = |plan: &Plan| clips(plan).iter().map(|(_, c)| music::least(c) + 0.3).sum::<f64>() <= m.length - 2.0;
-    while auto && rounds.len() > 3 && !fit(&plan) {
+    let room = |rounds: usize| if s.auto_effects { effects::covered(rounds) as f64 * 1.8 } else { wanted.iter().map(|(b, n)| *n.min(&rounds.div_ceil(2)) as f64 * match b { Big::Death => 2.5, Big::Freeze => 1.2, Big::Split => 0.0, Big::Dive => 3.5, b if b.opens() => 1.75, _ => 1.5 }).sum::<f64>() };
+    let fit = |plan: &Plan, m: &Music, rounds: usize| clips(plan).iter().map(|(_, c)| music::least(c) + 0.3).sum::<f64>() + room(rounds) <= m.length - 2.0;
+    while let Some(m) = song.filter(|_| auto && rounds.len() > 3) {
+        if fit(&plan, m, rounds.len()) { break }
         let weak = rounds[1..rounds.len() - 1].iter().copied().min_by(|a, b| {
             let of = |r: i32| plan.me.iter().filter(|j| j.round == r).map(|j| j.impact).fold(0.0, f64::max);
             of(*a).total_cmp(&of(*b))
         }).unwrap();
         rounds.retain(|r| *r != weak);
-        for list in [&mut plan.me, &mut plan.victim, &mut plan.whole] { list.retain(|j| j.round != weak) }
+        plan.me.retain(|j| j.round != weak);
     }
-    if auto && rounds.len() > 3 {
+    if let Some(m) = song.filter(|_| auto && rounds.len() > 3) {
         let mut groups: Vec<Vec<Clip>> = vec![];
         for (j, c) in clips(&plan) {
             match groups.last_mut() { Some(g) if g[0].round == j.round => g.push(c), _ => groups.push(vec![c]) }
@@ -152,13 +199,67 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
         rounds = music::order(&groups, m, s.crossfade.max(CUT), CUT).into_iter().map(|i| rounds[i]).collect();
         sort(&mut plan, &rounds);
     }
+    let of = |plan: &Plan, r: i32| (plan.me.iter().position(|j| j.round == r).unwrap(), plan.me.iter().rposition(|j| j.round == r).unwrap());
+    // The last kill of the round that suits it; the orbit is of the last one or of none.
+    let again = |plan: &Plan, big: Big, r: i32| -> Option<Job> {
+        let rd = &info.rounds[&r];
+        if big == Big::Enemy && rd.clutch > 0 && rd.alone_at > 0 { return None } // a clutch has no view of a victim
+        let kills = plan.me.iter().rev().filter(|j| j.round == r).flat_map(|j| j.kills.iter().rev().map(move |k| (j, k)));
+        kills.take(if big == Big::Orbit { 1 } else { 9 }).map(|(j, k)| replay(info, s, big, k, j)).find(|j| free(j))
+    };
+    let on = |b: Big| wanted.iter().any(|w| w.0 == b && w.1 > 0);
+    let with = |j: &Job, big: Big| Job { cine: Some(big), ..j.clone() };
+    let mut can: Vec<Vec<Big>> = rounds.iter().map(|r| {
+        let (rd, (first, last)) = (&info.rounds[r], of(&plan, *r));
+        let whole = plan.me[last].kills.last().map(|k| k.tick) == rd.kills.iter().map(|k| k.tick).max();
+        effects::ALL.into_iter().filter(|b| on(*b) && match b {
+            Big::Death => views.iter().any(|j| j.round == *r),
+            Big::Freeze | Big::Split => whole && !rd.label().is_empty(),
+            b if b.opens() => free(&with(&plan.me[first], *b)),
+            b => again(&plan, *b, *r).is_some(),
+        }).collect()
+    }).collect();
+    // The dive is for the rounds under the open sky; the ones under a roof are for when those are not enough.
+    let (open, roofed): (Vec<usize>, Vec<usize>) = (0..can.len()).filter(|i| can[*i].contains(&Big::Dive)).partition(|i| sky(&with(&plan.me[of(&plan, rounds[*i]).0], Big::Dive)));
+    if open.len() >= if s.auto_effects { 2 } else { s.dives } {
+        for i in roofed { can[i].retain(|b| *b != Big::Dive) }
+    }
+    plan.big = if s.auto_effects {
+        let weight: Vec<usize> = rounds.iter().map(|r| info.rounds[r].kills.len() + if info.rounds[r].clutch > 0 { 2 } else { 0 }).collect();
+        effects::fill(&can, &weight, &past.videos)
+    } else { effects::pick(&wanted, &can, &past.videos) };
+    for (big, place) in plan.big.clone() {
+        let (first, last) = of(&plan, rounds[place]);
+        match big {
+            Big::Death => plan.victim.extend(views.iter().filter(|j| j.round == rounds[place]).cloned()),
+            Big::Freeze => (plan.me[last].freeze, plan.me[last].slow) = (Some(word(&info.rounds[&rounds[place]])), false),
+            Big::Split => plan.me[last].split = true,
+            b if b.opens() => fly(info, &mut plan.me[first], b),
+            b => { let job = again(&plan, b, rounds[place]); plan.replay.extend(job) }
+        }
+    }
+    plan.rounds = rounds;
+    // Each clutch of a Short has a camera before it, or a freeze frame: those not flown to in the video are recorded again.
+    let mut last = past.shorts.last().and_then(|p| p.first()).map(|b| b.0);
+    for r in shorts(&plan.me.iter().collect::<Vec<_>>(), s.shorts, info).iter().flat_map(|r| playing(r)) {
+        let j = raw.iter().find(|j| j.round == r).unwrap();
+        let big = next_big(|b| (b == Big::Path || on(b)) && free(&with(j, b)), last);
+        last = big.or(last);
+        if let Some(b) = big.filter(|b| b.opens() && !plan.me.iter().any(|j| j.round == r && j.cine == Some(*b))) {
+            let mut j = j.clone();
+            fly(info, &mut j, b);
+            plan.short.push(j);
+        }
+    }
+    let Some(m) = song else { return plan };
     let (jobs, mut cuts): (Vec<Job>, Vec<Clip>) = clips(&plan).into_iter().unzip();
     let fades = post::fades(&cuts, s.crossfade);
     music::arrange(&mut cuts, m, &fades, true);
-    for j in plan.me.iter_mut().chain(&mut plan.victim) {
+    for j in plan.me.iter_mut().chain(&mut plan.victim).chain(&mut plan.replay) {
         let Some(c) = jobs.iter().position(|o| o.name == j.name && o.round == j.round && o.kind == j.kind).map(|i| &cuts[i]) else { continue };
         let tick = |t: f64| j.start + (t * TICKRATE as f64).round() as i32;
         j.cut = (tick(c.from), tick(c.to));
+        if j.kind == Kind::Replay { continue } // short, and its camera is of all of it: recorded whole
         (j.start, j.end) = (j.cut.0 - SPARE, (j.cut.1 + SPARE).min(j.end.max(j.cut.1)));
         plan::finish(info, j);
     }
@@ -167,11 +268,11 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
 
 /// Names each clip after the ticks it has, or takes a recorded one that has them all: another song shows other parts.
 fn settle(plan: &mut Plan, roots: &[PathBuf]) {
-    for j in plan.me.iter_mut().chain(&mut plan.victim) {
+    for j in plan.me.iter_mut().chain(&mut plan.victim).chain(&mut plan.replay).chain(&mut plan.short) {
         let l = j.local();
         let start = format!("{}_", j.name);
-        if j.cine {
-            j.name = format!("{start}{}-{}_cena", l.start, l.end); // never one recorded without the camera (_cine: those of a version that left it out)
+        if let Some(big) = j.cine {
+            j.name = format!("{start}{}-{}_{}", l.start, l.end, big.tag()); // never one recorded without the camera (_cine: those of a version that left it out)
             continue;
         }
         let folder = clip_path(roots, j);
@@ -188,10 +289,26 @@ fn settle(plan: &mut Plan, roots: &[PathBuf]) {
     }
 }
 
-/// Which rounds go to each Short, best first. They never repeat a round, and have two or more each: a match with few
-/// rounds gives fewer Shorts than asked.
-pub fn shorts(me: &[&Job], wanted: usize) -> Vec<Vec<i32>> {
+/// The effect of a round of a Short, never the kind that came before: the cameras it can have (`free`) take turns, from
+/// the camera path on, and with none left there is the freeze frame.
+fn next_big(free: impl Fn(Big) -> bool, last: Option<Big>) -> Option<Big> {
+    let all = effects::OPENERS;
+    let from = all.iter().position(|b| Some(*b) == last).map_or(0, |i| i + 1);
+    (0..all.len()).map(|i| all[(from + i) % all.len()]).find(|b| last != Some(*b) && free(*b)).or(Some(Big::Freeze).filter(|b| last != Some(*b)))
+}
+
+/// The rounds of a Short as they play: the best opens it, the second best comes last.
+fn playing<T: Clone>(best_first: &[T]) -> Vec<T> {
+    let mut out = best_first.to_vec();
+    if let Some(rest) = out.get_mut(1..) { rest.reverse() }
+    out
+}
+
+/// Which rounds go to each Short, best first: only won clutches of 3 kills or more. They never repeat a round, and have
+/// two or more each: a match with few of them gives fewer Shorts than asked, or none.
+pub fn shorts(me: &[&Job], wanted: usize, info: &Info) -> Vec<Vec<i32>> {
     let mut jobs = me.to_vec();
+    jobs.retain(|j| info.rounds.get(&j.round).is_some_and(|r| r.clutch > 0 && r.kills.len() > 2));
     jobs.sort_by(|a, b| better(a, b));
     let mut rounds: Vec<i32> = vec![];
     for j in jobs {
@@ -202,22 +319,24 @@ pub fn shorts(me: &[&Job], wanted: usize) -> Vec<Vec<i32>> {
 }
 
 /// The clips of a Short: the best of `rounds` opens it, the others follow, the second best last. Each is tighter than in
-/// the long video. Rounds are added until it has a minute, and never more than 90 s.
-fn short(roots: &[PathBuf], s: &Settings, me: &[&Job], rounds: &[i32], info: &Info) -> (Vec<i32>, Vec<Clip>) {
+/// the long video. Rounds are added until it has a minute, and never more than 90 s. The rounds take turns:
+/// the cameras that one of `flown` has, and the freeze frame. `last`: the effect before, never repeated.
+fn short(roots: &[PathBuf], s: &Settings, me: &[&Job], flown: &[&Job], rounds: &[i32], info: &Info, last: &mut Option<Big>) -> (Vec<i32>, Vec<Clip>, effects::Used) {
     let top = top(me.iter().copied());
+    const EXTRA: f64 = 1.2; // seconds a big effect adds
     const MAX: f64 = 89.0; // YouTube and friends count a little differently
     const ROUND: f64 = 29.0; // what comes first in a long round is what gets cut
     const AROUND: (f64, f64) = (2.5, 1.5); // seconds before the first kill and after the last one
     let mut picked: Vec<(i32, Vec<Clip>)> = vec![];
     let mut total = 0.0;
     for &round in rounds {
-        let what = info.rounds[&round].label();
         let mut jobs: Vec<&&Job> = me.iter().filter(|j| j.round == round).collect();
         jobs.sort_by_key(|j| -j.start);
         let (mut left, mut clips) = (ROUND, vec![]);
         for j in jobs {
-            let mut c = whole(roots, s, j, if what.is_empty() { "1 KILL" } else { &what }, top);
-            let before = if j.cine && j.card.is_none() { crate::cine::ARRIVE as f64 / TICKRATE as f64 } else { AROUND.0 }; // the Short starts in my eyes
+            let mut c = whole(roots, s, &Job { freeze: None, slow: j.slow || j.freeze.is_some(), ..(**j).clone() }, top);
+            let before = j.cine.map_or(AROUND.0, |b| b.span().1 as f64 / TICKRATE as f64); // without its camera, from my eyes
+            c.cine = None;
             (c.from, c.to) = ((c.kills[0] - before).max(c.from), (c.kills[c.kills.len() - 1] + AROUND.1).min(c.to));
             let seconds = c.to - c.from + if c.slow.is_some() { SLOW } else { 0.0 };
             if seconds > left && !clips.is_empty() {
@@ -230,22 +349,42 @@ fn short(roots: &[PathBuf], s: &Settings, me: &[&Job], rounds: &[i32], info: &In
             left -= seconds.min(left);
             clips.insert(0, c);
         }
-        if total + ROUND - left <= MAX {
-            total += ROUND - left;
+        if total + ROUND - left + EXTRA <= MAX {
+            total += ROUND - left + EXTRA;
             picked.push((round, clips));
         }
         if picked.len() > 1 && total >= 60.0 {
             break;
         }
     }
-    if let Some(rest) = picked.get_mut(1..) { rest.reverse() }
+    let mut picked = playing(&picked);
+    let mut used = vec![];
+    for (place, (round, clips)) in picked.iter_mut().enumerate() {
+        let kills = clips.first().map_or(0, |c| c.kills.len());
+        let of = |b: Big| flown.iter().find(|j| j.round == *round && j.cine == Some(b) && j.kills.len() == kills);
+        let big = next_big(|b| of(b).is_some(), *last);
+        if let Some((b, j)) = big.and_then(|b| Some((b, of(b)?))) {
+            let mut c = whole(roots, s, &Job { freeze: None, ..(**j).clone() }, top);
+            c.from = c.from.max(c.kills[0] - b.span().0 as f64 / TICKRATE as f64);
+            (c.to, c.slow) = ((c.to).min(c.kills[c.kills.len() - 1] + AROUND.1), clips[0].slow.and(c.kills.last().copied()));
+            c.least = (b.latest() as f64 / TICKRATE as f64, clips[0].least.1);
+            clips[0] = c;
+        }
+        *last = big.or(*last);
+        used.extend(big.map(|b| (b, place)));
+        let Some(c) = clips.last_mut() else { continue };
+        let kill = c.kills[c.kills.len() - 1];
+        c.word = Some((kill, word(&info.rounds[round])));
+        if big == Some(Big::Freeze) { (c.freeze, c.slow) = (true, None) }
+        c.least.1 = c.least.1.max(if c.freeze { 0.6 } else { 1.4 }); // for the text
+    }
     let (rounds, clips): (Vec<i32>, Vec<Vec<Clip>>) = picked.into_iter().unzip();
-    (rounds, clips.concat())
+    (rounds, clips.concat(), used)
 }
 
 /// Length of the final video, slow motion and crossfades included.
 pub fn duration(plan: &Plan, s: &Settings) -> f64 {
-    let slow = plan.all().filter(|j| s.slowmo && j.slow).count() as f64 * SLOW + plan.all().filter(|j| j.card.is_some()).count() as f64 * post::CARD;
+    let slow = plan.all().filter(|j| j.freeze.is_some()).count() as f64 * post::FREEZE + plan.all().filter(|j| s.slowmo && j.slow).count() as f64 * SLOW + plan.all().filter(|j| j.card.is_some()).count() as f64 * post::CARD;
     let rounds: HashSet<i32> = plan.all().map(|j| j.round).collect();
     plan.all().map(Job::shown).sum::<f64>() + slow - s.crossfade * rounds.len().saturating_sub(1) as f64
 }
@@ -274,15 +413,24 @@ pub fn run(
     let script = s.recorder == "script";
     if !s.music.is_empty() && !script { say(tr!("Listening to the song…", "Ouvindo a música…")) }
     let music = if script { None } else { Music::cached(&ffmpeg, &s.music)? };
-    let mut plan = self::plan(info, s, skip, music.as_deref());
+    say(tr!("Choosing the effects…", "Escolhendo os efeitos…"));
+    let past = History::load(s);
+    let mut plan = self::plan(info, s, skip, music.as_deref(), &|j| crate::cine::free(demos, info, j), &|j| crate::cine::outdoors(demos, info, j), &past);
+    if let Some(text) = effects::notice(&effects::wanted(s), &plan.big, plan.rounds.len()) { say(&text) }
     let roots = demos.iter().zip(&info.maps).map(|(d, m)| output_folder(s, d, m)).collect::<Res<Vec<_>>>()?;
-    if !script { settle(&mut plan, &roots) }
-    let jobs: Vec<&Job> = plan.all().collect();
+    if script {
+        plan.replay.retain(|j| j.cine == Some(Big::Enemy)); // the others need the free camera of HLAE
+        plan.short.clear();
+    } else {
+        settle(&mut plan, &roots);
+        plan.beside = plan.me.iter().filter(|j| j.split).map(|j| beside(info, j)).collect(); // now that the ticks of mine are settled
+    }
+    let jobs: Vec<&Job> = plan.all().chain(&plan.short).chain(&plan.beside).collect();
     if jobs.is_empty() {
         return Err(tr!("No plays selected.", "Nenhum momento selecionado.").into());
     }
     if script && demos.len() > 1 {
-        return Err(tr!("The script for OBS is made for one match at a time. For a compilation, change the recording method in Settings.", "O roteiro para o OBS é de uma partida por vez. Para o compilado, troque o método de gravação em Ajustes.").into());
+        return Err(tr!("The script for OBS is made for one match at a time. For a compilation, change the recording method in the video settings.", "O roteiro para o OBS é de uma partida por vez. Para o compilado, troque o método de gravação nos ajustes dos vídeos.").into());
     }
     let root = match &roots[..] {
         [one] => one.clone(),
@@ -305,7 +453,11 @@ pub fn run(
         say(tr!("Your graphics card did not accept the chosen encoder. The processor will be used, which is slower.", "Sua placa de vídeo não aceitou o codificador escolhido. Vou usar o processador, que é mais lento."));
     }
     let finals = finals(&plan);
-    let total = jobs.len() + finals.len() + shorts(&plan.me.iter().collect::<Vec<_>>(), s.shorts).len();
+    let clutches = shorts(&plan.me.iter().collect::<Vec<_>>(), s.shorts, info).len();
+    if s.shorts > 0 && clutches == 0 && !plan.me.is_empty() {
+        say(tr!("No Short this time: they are made of won clutches with 3 kills or more.", "Sem Short desta vez: eles são feitos de clutches vencidos com 3 kills ou mais."));
+    }
+    let total = jobs.len() + finals.len() + clutches;
     let mut todo: Vec<&&Job> = jobs.iter().filter(|j| !reusable(&ffmpeg, &clip_path(&roots, j), j.seconds())).collect();
     todo.sort_by_key(|j| j.end); // match by match, the last round last: if the end of the match shows up, no clip comes after it
     let missing = todo.len();
@@ -369,9 +521,14 @@ pub fn run(
             std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
             tried += 1;
             say(&t!("{map}Recording clip {tried} of {missing}", "{map}Gravando clipe {tried} de {missing}"));
-            let camera = if j.cine { crate::cine::path(demo, j) } else { None };
-            if j.cine && camera.is_none() {
-                say(tr!("Warning: the opening camera was left out of this play.", "Aviso: a câmera da abertura ficou de fora nesta jogada."));
+            let camera = j.cine.and_then(|b| crate::cine::camera(b, demo, &crate::cine::kills(info, m), j));
+            if camera.is_none() && j.cine.is_some_and(|b| b != Big::Enemy) {
+                say(tr!("Warning: the camera path was left out of this play.", "Aviso: o caminho da câmera ficou de fora nesta jogada."));
+                if j.kind == Kind::Replay {
+                    done += 1; // nothing of it to show
+                    progress(done, total);
+                    continue;
+                }
             }
             if !session.record(j, &path, camera.as_deref())? {
                 let _ = std::fs::remove_file(&path);
@@ -402,7 +559,7 @@ pub fn run(
     }
 
     let count = std::cell::Cell::new(done);
-    let studio = Studio { s, ffmpeg: &ffmpeg, encoder: &encoder, roots: &roots, root: &root, demos, info, music: music.as_deref(), say, cancel, step: &|| {
+    let studio = Studio { s, ffmpeg: &ffmpeg, encoder: &encoder, roots: &roots, root: &root, demos, info, music: music.as_deref(), past: &past, say, cancel, step: &|| {
         count.set(count.get() + 1);
         progress(count.get(), total)
     } };
@@ -412,7 +569,7 @@ pub fn run(
         if jobs.is_empty() {
             continue;
         }
-        let mut clips: Vec<Clip> = jobs.iter().map(|j| whole(&roots, s, j, &j.title, top(jobs.iter().copied()))).collect();
+        let mut clips: Vec<Clip> = jobs.iter().map(|j| whole(&roots, s, j, top(jobs.iter().copied()))).collect();
         say(&t!("Putting the video together with {} clips…", "Montando o vídeo com {} clipes…", clips.len()));
         if s.intro && kind == Kind::Me {
             clips[0].least.0 = clips[0].least.0.max(opening(&clips[0]));
@@ -421,9 +578,10 @@ pub fn run(
         let map = if info.maps.len() > 1 { "CS2".into() } else { plan::place(info) };
         // The numbers are of the whole match, also when the video has only a part of it.
         let lines = s.intro.then(|| [format!("{} - {best} {map} {plays}", info.me_name), plan::stats(info)]);
-        videos.push(studio.save(kind, clips, lines, library::meta(info))?);
+        videos.push(studio.save(kind, clips, lines, library::meta(info), &plan.big)?);
         let mine: Vec<&Job> = jobs.into_iter().filter(|j| j.kind == Kind::Me).collect();
-        videos.extend(studio.shorts(&mine)?);
+        let flown: Vec<&Job> = plan.me.iter().chain(&plan.short).filter(|j| j.cine.is_some() && clip_path(&roots, j).is_file()).collect();
+        videos.extend(studio.shorts(&mine, &flown)?);
     }
     if videos.is_empty() {
         return Err(tr!("No clip was recorded.", "Nenhum clipe foi gravado.").into());
@@ -433,35 +591,36 @@ pub fn run(
 
 /// Makes videos of the clips already recorded.
 struct Studio<'a> {
-    s: &'a Settings, ffmpeg: &'a Path, encoder: &'a str, roots: &'a [PathBuf], root: &'a Path, demos: &'a [PathBuf], info: &'a Info, music: Option<&'a Music>,
+    s: &'a Settings, ffmpeg: &'a Path, encoder: &'a str, roots: &'a [PathBuf], root: &'a Path, demos: &'a [PathBuf], info: &'a Info, music: Option<&'a Music>, past: &'a History,
     say: Say<'a>, cancel: &'a AtomicBool, step: &'a dyn Fn(),
 }
 
 impl Studio<'_> {
-    fn save(&self, kind: Kind, clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta) -> Res<PathBuf> {
+    fn save(&self, kind: Kind, clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta, big: &effects::Used) -> Res<PathBuf> {
         if self.cancel.load(Relaxed) {
             return Err(cancelled().into());
         }
         let out = new_name(self.root.join(names(kind).0));
-        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { clips, lines, vertical: kind == Kind::Short, music: self.music }, &out, self.cancel)?;
+        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { clips, lines, vertical: kind == Kind::Short, music: self.music, vary: (self.s.variety_memory > 0).then_some(self.past.made + (kind == Kind::Short) as u32) }, &out, self.cancel)?;
         // lets "Videos" suggest the texts of this video, and make Shorts of it later
         let meta = library::Meta { credit: crate::songs::credit(&self.s.music), music: self.s.music.clone(), demos: self.demos.to_vec(), ..meta };
         std::fs::write(out.with_extension("json"), serde_json::to_string(&meta).map_err(err)?).map_err(err)?;
+        if kind != Kind::Match { History::add(kind == Kind::Short, big)? }
         (self.step)();
         Ok(out)
     }
 
-    fn shorts(&self, mine: &[&Job]) -> Res<Vec<PathBuf>> {
-        let all = shorts(mine, self.s.shorts);
+    fn shorts(&self, mine: &[&Job], flown: &[&Job]) -> Res<Vec<PathBuf>> {
+        let all = shorts(mine, self.s.shorts, self.info);
+        let mut last = self.past.shorts.last().and_then(|p| p.first()).map(|b| b.0); // starts unlike the last one
         all.iter().enumerate().map(|(n, rounds)| {
             (self.say)(&if all.len() == 1 { tr!("Putting the Short together…", "Montando o Short…").into() } else { t!("Putting Short {} of {} together…", "Montando o Short {} de {}…", n + 1, all.len()) });
-            let (rounds, clips) = short(self.roots, self.s, mine, rounds, self.info);
+            let (rounds, clips, big) = short(self.roots, self.s, mine, flown, rounds, self.info, &mut last);
             let only = plan::shown(self.info, &mine.iter().filter(|j| rounds.contains(&j.round)).copied().collect::<Vec<_>>());
-            let lines = Some([String::new(), format!("{}  /  {}", self.info.me_name, plan::place(&only)).to_uppercase()]);
             // One round is named after its play; more of them, after the kills of the whole match.
             let of = if rounds.len() > 1 { self.info } else { &only };
             let meta = library::Meta { kills: of.kills.len(), hs: plan::hs_percent(of), ..library::meta(&only) };
-            self.save(Kind::Short, clips, lines, meta)
+            self.save(Kind::Short, clips, None, meta, &big)
         }).collect()
     }
 }
@@ -490,9 +649,10 @@ fn source(s: &Settings, folder: &Path, meta: &library::Meta, replays: &[PathBuf]
     Err(gone.into())
 }
 
-/// Points each job to the newest clip recorded of it, with any skins, and drops the others. `probe`: seconds of a clip.
-fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, probe: &dyn Fn(&Path) -> Option<f64>) -> Vec<Job> {
-    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(_(\d+)-(\d+))?\.mp4$", plan::TAKES);
+/// Points each job to the newest clip recorded of it, with any skins, and drops the others. `cine`: the ones with this
+/// camera, or the ones without any. `probe`: seconds of a clip.
+fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, cine: Option<Big>, probe: &dyn Fn(&Path) -> Option<f64>) -> Vec<Job> {
+    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(_(\d+)-(\d+)){}\.mp4$", plan::TAKES, cine.map_or("?".into(), |b| format!("_{}", b.tag())));
     let kind = regex::Regex::new(&kind).unwrap();
     jobs.into_iter().filter_map(|mut j| {
         let l = j.local();
@@ -512,6 +672,7 @@ fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, probe: &dyn Fn(&Path)
         (j.start, j.end) = (a + moved, b + moved);
         j.cut = (j.cut.0.max(j.start), j.cut.1.min(j.end));
         j.name = file.file_stem()?.to_string_lossy().into();
+        j.cine = cine;
         Some(j)
     }).collect()
 }
@@ -535,21 +696,26 @@ pub fn more_shorts(s: &Settings, video: &Path, replays: &[PathBuf], say: Say, pr
     // A song changes which kills share a clip, and the run may have had none: whichever finds more.
     let silent = Settings { music: String::new(), ..s.clone() };
     let seconds = |p: &Path| post::probe(&ffmpeg, p).ok().map(|d| d.0);
-    let jobs = [s, &silent].map(|s| recorded(plan::build(&info, s, &HashSet::new()).me, &roots, &look, &seconds)).into_iter()
+    let jobs = [s, &silent].map(|s| recorded(plan::build(&info, s, &HashSet::new()).me, &roots, &look, None, &seconds)).into_iter()
         .max_by_key(|j| j.iter().map(|j| j.kills.len()).sum::<usize>()).unwrap();
     if jobs.is_empty() {
         return Err(tr!("The separate clips of this match are no longer in the folder. Make the video again, now with the Shorts.", "Os clipes separados desta partida não estão mais na pasta. Gere o vídeo de novo, já com os Shorts.").into());
     }
-    let mine: Vec<&Job> = jobs.iter().collect();
+    let flown: Vec<Job> = effects::OPENERS.into_iter().flat_map(|b| recorded(plan::build(&info, s, &HashSet::new()).me, &roots, &look, Some(b), &seconds)).collect();
+    let (mine, flown): (Vec<&Job>, Vec<&Job>) = (jobs.iter().collect(), flown.iter().collect());
+    if shorts(&mine, s.shorts, &info).is_empty() {
+        return Err(tr!("This match has no won clutch with 3 kills or more, which is what Shorts are made of.", "Esta partida não tem clutch vencido com 3 kills ou mais, que é do que os Shorts são feitos.").into());
+    }
     if !s.music.is_empty() { say(tr!("Listening to the song…", "Ouvindo a música…")) }
     let music = Music::cached(&ffmpeg, &s.music)?;
     let encoder = post::pick_encoder(&ffmpeg, &s.encoder);
-    let (total, done) = (shorts(&mine, s.shorts).len(), std::cell::Cell::new(0));
+    let past = History::load(s);
+    let (total, done) = (shorts(&mine, s.shorts, &info).len(), std::cell::Cell::new(0));
     progress(0, total);
-    Studio { s, ffmpeg: &ffmpeg, encoder: &encoder, roots: &roots, root, demos: &demos, info: &info, music: music.as_deref(), say, cancel, step: &|| {
+    Studio { s, ffmpeg: &ffmpeg, encoder: &encoder, roots: &roots, root, demos: &demos, info: &info, music: music.as_deref(), past: &past, say, cancel, step: &|| {
         done.set(done.get() + 1);
         progress(done.get(), total)
-    } }.shorts(&mine)
+    } }.shorts(&mine, &flown)
 }
 
 /// Rounds with a clip of mine, and their names: the choices for the thumbnail background.
@@ -718,7 +884,7 @@ pub fn thumb_frames(o: &Outcome, round: i32) -> Res<Frames> {
 pub fn report(p: &Plan, s: &Settings, m: &Music) {
     let jobs = finals(p).swap_remove(0).1;
     let top = top(jobs.iter().copied());
-    let mut clips: Vec<Clip> = jobs.iter().map(|j| whole(&vec![PathBuf::new(); 9], s, j, "", top)).collect();
+    let mut clips: Vec<Clip> = jobs.iter().map(|j| whole(&vec![PathBuf::new(); 9], s, j, top)).collect();
     clips[0].least.0 = 2.5;
     let fades = post::fades(&clips, s.crossfade);
     m.report(&mut clips, &fades);
@@ -728,6 +894,70 @@ pub fn report(p: &Plan, s: &Settings, m: &Music) {
 mod tests {
     use super::*;
     use crate::plan::tests::synthetic;
+
+    /// One scene of each camera (of the dive two: under the sky and under a roof) with the real CS2, hidden, from the local demo that has the most of them (or the one of DEMO):
+    /// OUT=<folder> [CAMS=orbit,angle] cargo test --release real_scenes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_scenes() {
+        let out = PathBuf::from(std::env::var("OUT").unwrap());
+        let s = Settings { clean_hud: false, bars: true, bitrate: "30M".into(), ..Default::default() };
+        let only = std::env::var("CAMS").unwrap_or_default();
+        let t = std::time::Instant::now();
+        let say = |m: &str| eprintln!("[{:6.1}] {m}", t.elapsed().as_secs_f64());
+        let demos: Vec<PathBuf> = crate::steam::list_demos(&crate::steam::replays_dir(&crate::steam::find_cs2("").unwrap())).into_iter()
+            .filter(|d| std::env::var("DEMO").map_or(true, |x| d.to_string_lossy().contains(&x))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|scope| for _ in 0..4 {
+            scope.spawn(|| while let Some(demo) = demos.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let Ok(info) = crate::demo::parse(demo, &crate::tests::me().unwrap()) else { continue };
+                let me = plan::build(&info, &s, &HashSet::new()).me;
+                let scenes: Vec<Job> = crate::effects::ALL.into_iter().filter(|b| (b.shot().is_some() || *b == Big::Enemy) && (only.is_empty() || only.split(',').any(|o| o == b.tag()))).flat_map(|b| [true, false].map(|sky| (b, sky))).filter(|(b, sky)| *sky || *b == Big::Dive).filter_map(|(b, sky)| {
+                    me.iter().find_map(|j| if b.opens() {
+                        let mut j = j.clone();
+                        fly(&info, &mut j, b);
+                        Some(j)
+                    } else {
+                        Some(replay(&info, &s, b, j.kills.last()?, j))
+                    }.filter(|j| crate::cine::free(&[demo.clone()], &info, j) && (b != Big::Dive || crate::cine::outdoors(&[demo.clone()], &info, j) == sky)))
+                }).collect();
+                found.lock().unwrap().push((scenes, demo, info));
+            });
+        });
+        let (scenes, demo, info) = found.into_inner().unwrap().into_iter().max_by_key(|f| f.0.len()).unwrap();
+        say(&format!("{}: {:?}", info.maps[0], scenes.iter().map(|j| (j.cine.unwrap(), j.round)).collect::<Vec<_>>()));
+        let ff = s.ffmpeg_path().unwrap();
+        let encoder = post::pick_encoder(&ff, &s.encoder);
+        let mut cs2 = Session::open(&s, &encoder, demo, &out.join("console.log"), &Default::default(), &say).unwrap();
+        for j in &scenes {
+            let (big, path) = (j.cine.unwrap(), clip_path(&[out.clone()], j));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let points = crate::cine::camera(big, demo, &crate::cine::kills(&info, 0), j);
+            let ok = cs2.record(j, &path, points.as_deref()).unwrap();
+            say(&format!("{big:?} {ok} {} points, {:.1} s", points.map_or(0, |p| p.len()), j.seconds()));
+            if ok {
+                post::compile_video(&s, &ff, &encoder, post::Edit { clips: vec![whole(&[out.clone()], &s, j, 1.0)], ..Default::default() }, &out.join(format!("{}_R{}.mp4", big.tag(), j.round)), &Default::default()).unwrap();
+            }
+        }
+    }
+
+    /// How many rounds of each local match (or of the ones in DEMO, separated by commas) get an effect chosen by the app.
+    #[test]
+    #[ignore]
+    fn real_cover() {
+        let s = Settings { shorts: 0, ..Default::default() };
+        let mut bad = 0;
+        for demo in crate::steam::list_demos(&crate::steam::replays_dir(&crate::steam::find_cs2("").unwrap())).into_iter().filter(|d| std::env::var("DEMO").map_or(true, |x| x.split(',').any(|c| d.to_string_lossy().contains(c)))) {
+            let Ok(info) = crate::demo::parse(&demo, &crate::tests::me().unwrap()) else { continue };
+            let (demos, t) = ([demo], std::time::Instant::now());
+            let p = plan(&info, &s, &HashSet::new(), None, &|j| crate::cine::free(&demos, &info, j), &|j| crate::cine::outdoors(&demos, &info, j), &History::default());
+            let left: Vec<String> = (0..p.rounds.len()).filter(|i| !p.big.iter().any(|b| b.1 == *i)).map(|i| info.rounds[&p.rounds[i]].label()).collect();
+            bad += (p.big.len() < effects::covered(p.rounds.len()) || left.iter().any(|l| ["3K", "4K", "ACE"].iter().any(|k| l.contains(k)))) as i32;
+            eprintln!("{}: {} of {} in {:.1} s, {:?}, without: {left:?}", info.maps[0], p.big.len(), p.rounds.len(), t.elapsed().as_secs_f64(), p.big.iter().map(|b| b.0).collect::<Vec<_>>());
+        }
+        assert_eq!(bad, 0);
+    }
 
     #[test]
     fn a_teammate_at_the_side_blocks_the_portrait() {
@@ -756,9 +986,9 @@ mod tests {
         };
         use Kind::*;
         assert_eq!(order(&Settings::default()), [[(Me, 1), (Me, 1), (Victim, 1), (Victim, 1), (Victim, 1), (Me, 2)]]);
-        let best = order(&Settings { order: "best_last".into(), ..Default::default() });
+        let best = order(&Settings { auto_effects: false, order: "best_last".into(), ..Default::default() });
         assert_eq!(best[0][..2], [(Me, 2), (Me, 1)]); // rounds follow the plan; each ends with its victims
-        assert_eq!(order(&Settings { include_victims: false, ..Default::default() })[0].len(), 3);
+        assert_eq!(order(&Settings { auto_effects: false, include_victims: false, ..Default::default() })[0].len(), 3);
     }
 
     #[test]
@@ -767,27 +997,32 @@ mod tests {
         let p = plan::build(&info, &s, &HashSet::new());
         let (all, me): (Vec<&Job>, Vec<&Job>) = (p.all().collect(), p.me.iter().collect());
         assert_eq!(all.len(), 6);
-        let (rounds, clips) = short(root, &s, &me, &[1], &info);
-        assert_eq!((rounds, clips.len(), clips[0].slow, clips[1].slow), (vec![1], 2, None, Some(4.0)));
+        let (rounds, clips, _) = short(root, &s, &me, &[], &[1], &info, &mut Some(Big::Freeze));
+        assert_eq!((rounds, clips.len(), clips[0].slow, clips[1].slow, clips[1].freeze), (vec![1], 2, None, Some(4.0), false)); // not two freezes in a row
+        let (_, clips, big) = short(root, &s, &me, &[], &[1], &info, &mut None);
+        assert_eq!((clips[1].slow, clips[1].freeze, clips[1].word.clone(), big), (None, true, Some((4.0, "3K".into())), vec![(Big::Freeze, 0)]));
         assert_eq!((clips[0].from, clips[0].to), (1.5, 6.5)); // kills at 4 and 5 s
         let mut long = Job { end: me[0].start + 40 * TICKRATE, cut: (me[0].start, me[0].start + 40 * TICKRATE), ..me[0].clone() };
         long.kills[1].tick = long.start + 38 * TICKRATE;
-        assert_eq!(short(root, &s, &[&long], &[1], &info).1[0].from, 10.5); // 29 s up to 1.5 s after the last kill
-        assert_eq!(short(root, &s, &[&long, me[1]], &[1], &info).1.len(), 1); // no room for it
-        assert_eq!(short(root, &s, &me, &[1, 2], &info).0, [1, 2]);
+        assert_eq!(short(root, &s, &[&long], &[], &[1], &info, &mut None).1[0].from, 10.5); // 29 s up to 1.5 s after the last kill
+        assert_eq!(short(root, &s, &[&long, me[1]], &[], &[1], &info, &mut None).1.len(), 1); // no room for it
+        assert_eq!(short(root, &s, &me, &[], &[1, 2], &info, &mut None).0, [1, 2]);
         // Seven rounds, the first one the best: dealt without repeating, two or more to each Short.
         let many: Vec<Job> = (1..8).map(|n| Job { round: n, impact: 9.0 - n as f64, ..me[0].clone() }).collect();
         let many: Vec<&Job> = many.iter().collect();
-        assert_eq!(shorts(&many, 1), [[1, 2, 3, 4, 5, 6, 7]]);
-        assert_eq!(shorts(&many, 5), [vec![1, 4, 7], vec![2, 5], vec![3, 6]]);
-        assert_eq!((shorts(&many, 0).len(), shorts(&[], 5).len(), shorts(&many[..1], 5).len()), (0, 0, 1));
+        assert!(shorts(&many, 5, &info).concat() == [1], "the others are not clutches");
+        let mut won = info.clone();
+        for n in 2..8 { won.rounds.insert(n, info.rounds[&1].clone()); }
+        assert_eq!(shorts(&many, 1, &won), [[1, 2, 3, 4, 5, 6, 7]]);
+        assert_eq!(shorts(&many, 5, &won), [vec![1, 4, 7], vec![2, 5], vec![3, 6]]);
+        assert_eq!((shorts(&many, 0, &won).len(), shorts(&[], 5, &won).len(), shorts(&many[..1], 5, &won).len()), (0, 0, 1));
         assert!((duration(&p, &s) - (7.0 + 6.0 + 4.0 + 3.0 * 1.4 + 0.8 - 0.3)).abs() < 0.1);
     }
 
     #[test]
     fn opens_with_a_whole_round() {
         let (one, none) = (synthetic(), HashSet::new());
-        let rounds = |info: &Info, s: &Settings| { let mut r: Vec<i32> = plan(info, s, &none, None).me.iter().map(|j| j.round).collect(); r.dedup(); r };
+        let rounds = |info: &Info, s: &Settings| { let mut r: Vec<i32> = plan(info, s, &none, None, &|_| false, &|_| true, &History::default()).me.iter().map(|j| j.round).collect(); r.dedup(); r };
         // Round 1 with a lone kill, round 2 with the best play, round 3 in between.
         let mut info = one.clone();
         let (lone, best) = (one.rounds[&2].clone(), one.rounds[&1].clone());
@@ -799,27 +1034,163 @@ mod tests {
             info.rounds.insert(n, rd);
         }
         assert_eq!(rounds(&info, &Settings::default()), [2, 1, 3]); // the best, the others, the second best
-        assert_eq!(rounds(&info, &Settings { order: "match".into(), ..Default::default() }), [2, 1, 3]);
-        assert_eq!(rounds(&info, &Settings { order: "match".into(), intro: false, ..Default::default() }), [1, 2, 3]);
-        assert_eq!(rounds(&info, &Settings { order: "best_last".into(), ..Default::default() }), [3, 1, 2]);
+        assert_eq!(rounds(&info, &Settings { auto_effects: false, order: "match".into(), ..Default::default() }), [2, 1, 3]);
+        assert_eq!(rounds(&info, &Settings { auto_effects: false, order: "match".into(), intro: false, ..Default::default() }), [1, 2, 3]);
+        assert_eq!(rounds(&info, &Settings { auto_effects: false, order: "best_last".into(), ..Default::default() }), [3, 1, 2]);
+    }
+
+    /// Nine rounds of two kills: 2 and 2 effects, alternating, with a round free between them; and the order of the page.
+    #[test]
+    fn big_effects_go_into_the_plan() {
+        let one = synthetic();
+        let mut info = Info { rounds: Default::default(), ..one.clone() };
+        for n in 1..10 {
+            let mut rd = Round { num: n, clutch: 0, ..one.rounds[&1].clone() };
+            rd.kills.truncate(2);
+            for k in &mut rd.kills { (k.round, k.tick) = (n, k.tick + n * 10000) }
+            info.kills.extend(rd.kills.clone());
+            info.rounds.insert(n, rd);
+        }
+        let s = Settings { auto_effects: false, order: "custom".into(), rounds: vec![9, 8, 7, 6, 5, 4, 3, 2, 1], ..Default::default() };
+        let p = plan(&info, &s, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+        assert_eq!(p.rounds, s.rounds);
+        assert_eq!(p.big, [(Big::Death, 0), (Big::Path, 3), (Big::Death, 5), (Big::Path, 8)]);
+        let seen = |list: &[Job]| { let mut r: Vec<i32> = list.iter().map(|j| j.round).collect(); r.dedup(); r };
+        assert_eq!(seen(&p.victim), [9, 4]);
+        let flown: Vec<&Job> = p.me.iter().filter(|j| j.cine.is_some()).collect();
+        assert_eq!(flown.iter().map(|j| j.round).collect::<Vec<_>>(), [6, 1]);
+        assert!(flown.iter().all(|j| j.kills[0].tick - j.start == crate::cine::LEAD));
+        let p = plan(&info, &Settings { death_screens: 0, camera_paths: 0, freezes: 1, ..s }, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+        assert!(p.victim.is_empty() && p.me[0].freeze.as_deref() == Some("2K"));
+    }
+
+    /// `n` rounds of two kills, the second one through a wall.
+    fn rounds(n: i32) -> Info {
+        let one = synthetic();
+        let mut info = Info { rounds: Default::default(), kills: vec![], ..one.clone() };
+        for n in 1..=n {
+            let mut rd = Round { num: n, clutch: 0, ..one.rounds[&1].clone() };
+            rd.kills.truncate(2);
+            for k in &mut rd.kills { (k.round, k.tick) = (n, k.tick + n * 10000) }
+            info.kills.extend(rd.kills.clone());
+            info.rounds.insert(n, rd);
+        }
+        info
+    }
+
+    #[test]
+    fn new_cameras_go_into_the_plan() {
+        let info = rounds(20);
+        let none = Settings { auto_effects: false, order: "match".into(), intro: false, death_screens: 0, camera_paths: 0, shorts: 0, ..Default::default() };
+        let s = Settings { dives: 1, travels: 1, dollies: 1, xrays: 1, orbits: 1, bullets: 1, angles: 1, enemy_replays: 1, splits: 1, ..none.clone() };
+        let d = tempfile::tempdir().unwrap();
+        let roots = [d.path().to_path_buf()];
+        let mut p = plan(&info, &s, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+        assert_eq!((p.big.len(), p.replay.len(), p.me.iter().filter(|j| j.split).count()), (9, 4, 1));
+        assert!(p.big.windows(2).all(|w| w[1].1 >= w[0].1 + 2));
+        // each replay is the round's last kill, from the right eyes, and lasts longer than it took
+        for j in &p.replay {
+            let (big, k) = (j.cine.unwrap(), &j.kills[0]);
+            assert_eq!((j.kills.len(), k.tick, j.slot), (1, info.rounds[&j.round].kills[1].tick, if big == Big::Enemy { 5 } else { 1 }));
+            assert_eq!((k.tick - j.start, j.end - k.tick), big.span());
+            assert!((j.shown() - (j.end - j.start) as f64 / 64.0 * big.rate() as f64).abs() < 1e-9);
+        }
+        for j in p.me.iter().filter(|j| j.cine.is_some()) { assert_eq!(j.kills[0].tick - j.start, j.cine.unwrap().span().0) }
+        let plain = plan(&info, &none, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+        assert!(duration(&p, &s) > duration(&plain, &none) + 6.0);
+        // they come right after their round
+        let all = finals(&p).swap_remove(0).1;
+        for (i, j) in all.iter().enumerate().filter(|(_, j)| j.kind == Kind::Replay) { assert!(all[i - 1].round == j.round && all[i - 1].kind == Kind::Me && all.get(i + 1).is_none_or(|n| n.round != j.round)) }
+        settle(&mut p, &roots);
+        let names: HashSet<PathBuf> = p.all().map(|j| clip_path(&roots, j)).collect();
+        assert_eq!(names.len(), p.all().count());
+        for (big, _) in &p.big {
+            assert_eq!(p.all().filter(|j| j.name.ends_with(&format!("_{}", big.tag()))).count(), (*big != Big::Split) as usize, "{big:?}");
+        }
+        // the two sides of the split screen: the same ticks, another player
+        let mine = p.me.iter().find(|j| j.split).unwrap();
+        let his = beside(&info, mine);
+        assert_eq!((his.start, his.stop, his.end, his.slot, his.kind), (mine.start, mine.stop, mine.end, 5, Kind::Victim));
+        assert_ne!(clip_path(&roots, &his), clip_path(&roots, mine));
+        // a camera that cannot be made is left out, and said
+        let p = plan(&info, &s, &HashSet::new(), None, &|j| j.cine != Some(Big::Orbit), &|_| true, &History::default());
+        assert!(p.big.len() == 8 && effects::notice(&effects::wanted(&s), &p.big, p.rounds.len()).is_some());
+    }
+
+    /// With a song: a kill shown again falls on a hit too, and is recorded whole.
+    #[test]
+    fn the_dive_prefers_the_open_sky() {
+        let info = synthetic();
+        let of = |dives: usize, sky: &dyn Fn(&Job) -> bool| {
+            let s = Settings { auto_effects: false, order: "match".into(), death_screens: 0, camera_paths: 0, dives, shorts: 0, ..Default::default() };
+            let p = plan(&info, &s, &HashSet::new(), None, &|_| true, sky, &History::default());
+            p.big.iter().map(|b| p.rounds[b.1]).collect::<Vec<_>>()
+        };
+        for r in of(1, &|_| true).into_iter().chain(info.rounds.keys().copied()) {
+            let got = of(1, &|j| j.round == r);
+            assert!(got.len() == 1 && (got[0] == r || !of(9, &|_| true).contains(&r)), "{r}: {got:?}");
+        }
+        assert_eq!(of(1, &|_| false).len(), 1); // none: under a roof then
+    }
+
+    #[test]
+    fn replays_follow_the_song() {
+        let info = rounds(8);
+        let s = Settings { auto_effects: false, music: "x".into(), order: "match".into(), intro: false, death_screens: 0, camera_paths: 1, orbits: 1, enemy_replays: 1, splits: 1, shorts: 0, ..Default::default() };
+        let m = music::tests::drums();
+        let p = plan(&info, &s, &HashSet::new(), Some(&m), &|_| true, &|_| true, &History::default());
+        assert_eq!((p.big.len(), p.replay.len()), (4, 2));
+        for j in &p.replay {
+            assert_eq!((j.kills[0].tick - j.start, j.end - j.kills[0].tick), j.cine.unwrap().span());
+            assert!(j.cut.0 < j.kills[0].tick && j.cut.1 > j.kills[0].tick && j.cut.0 >= j.start);
+        }
+        let jobs = finals(&p).swap_remove(0).1;
+        let mut clips: Vec<Clip> = jobs.iter().map(|j| whole(&[PathBuf::new()], &s, j, 1.0)).collect();
+        let fades = post::fades(&clips, s.crossfade);
+        let cues = music::arrange(&mut clips, &m, &fades, true);
+        let mut at = cues[0].1;
+        for (c, fade) in clips.iter().zip(&fades) {
+            at -= fade;
+            for k in &c.kills { assert!(m.near(at + c.shown(*k)) < 0.05, "{} at {:.2}: {:.3}", c.rate, at + c.shown(*k), m.near(at + c.shown(*k))) }
+            at += c.length();
+        }
+    }
+
+    #[test]
+    fn cameras_of_the_shorts_take_turns() {
+        use Big::*;
+        let run = |on: &[Big], n: usize| { let mut last = None; (0..n).map(|_| { last = next_big(|b| on.contains(&b), last).or(last); last.unwrap() }).collect::<Vec<_>>() };
+        assert_eq!(run(&[Path], 4), [Path, Freeze, Path, Freeze]);
+        assert_eq!(run(&[Path, Dive, Xray], 5), [Path, Dive, Xray, Path, Dive]);
+        assert_eq!(next_big(|_| false, Some(Freeze)), None);
+        // what is planned for them is what they are made with
+        let mut info = rounds(3);
+        for rd in info.rounds.values_mut() { (rd.clutch, rd.kills) = (2, { let mut k = rd.kills.clone(); k.push(Kill { tick: k[1].tick + 64, ..k[1].clone() }); k }) }
+        let s = Settings { auto_effects: false, death_screens: 0, camera_paths: 0, dives: 1, ..Default::default() };
+        let p = plan(&info, &s, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+        let (me, flown): (Vec<&Job>, Vec<&Job>) = (p.me.iter().collect(), p.me.iter().chain(&p.short).filter(|j| j.cine.is_some()).collect());
+        let list = shorts(&me, 1, &info).remove(0);
+        let (_, clips, used) = short(&[PathBuf::from("x")], &s, &me, &flown, &list, &info, &mut None);
+        assert_eq!(used, [(Path, 0), (Dive, 1), (Path, 2)]);
+        assert_eq!(clips.iter().filter(|c| c.cine.is_some()).count(), 3);
     }
 
     #[test]
     fn clips_already_recorded() {
         let (d, s) = (tempfile::tempdir().unwrap(), Settings::default());
         let roots = [d.path().to_path_buf()];
-        let mut p = plan(&synthetic(), &s, &HashSet::new(), None);
+        let mut p = plan(&synthetic(), &s, &HashSet::new(), None, &|_| false, &|_| true, &History::default());
         settle(&mut p, &roots);
-        assert!(p.me[0].name.ends_with("_a+b_limpo3_1440x1080b_384-832"), "{}", p.me[0].name);
+        assert!(p.me[0].name.ends_with("_a+b_limpo4_1440x1080b_384-832"), "{}", p.me[0].name);
         // One that has more than what is asked is used; one that misses a part is not.
         std::fs::create_dir_all(d.path().join("meu_pov")).unwrap();
-        for (name, used) in [("R01_ak47_a+b_limpo3_1440x1080b_400-900.mp4", false), ("R01_ak47_a+b_limpo3_1440x1080b_300-900.mp4", true)] {
+        for (name, used) in [("R01_ak47_a+b_limpo4_1440x1080b_400-900.mp4", false), ("R01_ak47_a+b_limpo4_1440x1080b_300-900.mp4", true)] {
             std::fs::write(d.path().join("meu_pov").join(name), "x").unwrap();
-            let mut p = plan(&synthetic(), &s, &HashSet::new(), None);
+            let mut p = plan(&synthetic(), &s, &HashSet::new(), None, &|_| false, &|_| true, &History::default());
             settle(&mut p, &roots);
             let j = &p.me[0];
             assert_eq!((j.start, j.end, j.cut), if used { (300, 900, (384, 832)) } else { (384, 832, (384, 832)) });
-            let c = whole(&roots, &s, j, "", 1.0);
+            let c = whole(&roots, &s, j, 1.0);
             assert_eq!((c.kills[0] - c.from, c.to - c.kills[1]), (4.0, 2.0));
         }
     }
@@ -829,7 +1200,7 @@ mod tests {
         let (d, s) = (tempfile::tempdir().unwrap(), Settings::default());
         let roots = [d.path().to_path_buf()];
         std::fs::create_dir_all(d.path().join("meu_pov")).unwrap();
-        let found = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &roots, &plan::take(&s), &|_| Some(seconds));
+        let found = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &roots, &plan::take(&s), None, &|_| Some(seconds));
         let add = |name: &str| std::fs::write(d.path().join("meu_pov").join(name), "x").unwrap();
         add("R01_ak47_a+b_extra_hud2_300-900.mp4"); // another clip
         add("R01_ak47_a+b_hud2_s00ff_300-600.mp4"); // misses a kill
@@ -841,7 +1212,7 @@ mod tests {
         std::fs::create_dir_all(older.path().join("meu_pov")).unwrap();
         std::fs::write(older.path().join("meu_pov").join("R01_ak47_a+b_hud.mp4"), "x").unwrap();
         std::fs::write(older.path().join("meu_pov").join("R01_ak47_a+b_hud2.mp4"), "x").unwrap();
-        let old = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &[older.path().into()], &plan::take(&s), &|_| Some(seconds)).len();
+        let old = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &[older.path().into()], &plan::take(&s), None, &|_| Some(seconds)).len();
         assert_eq!((old(7.0), old(3.0)), (1, 0)); // without ticks in the name, only with the planned length
     }
 
@@ -860,7 +1231,7 @@ mod tests {
     #[test]
     fn each_match_of_a_compilation_brings_its_pictures() {
         let d = tempfile::tempdir().unwrap();
-        let s = Settings { output_dir: d.path().to_string_lossy().into(), ..Default::default() };
+        let s = Settings { auto_effects: false, output_dir: d.path().to_string_lossy().into(), ..Default::default() };
         let demos: Vec<PathBuf> = [("a.dem", 0), ("b.dem", 3600), ("c.dem", 7200)].iter().map(|(n, ago)| {
             let f = std::fs::File::create(d.path().join(n)).unwrap();
             f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(*ago)).unwrap();
