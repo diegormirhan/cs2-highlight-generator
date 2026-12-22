@@ -466,6 +466,11 @@ fn close_music(handle: AppHandle) -> Res<()> {
 }
 
 #[tauri::command(async)]
+fn playing_song(handle: AppHandle) -> Res<(String, String)> {
+    songs::playing(&handle)
+}
+
+#[tauri::command(async)]
 fn texts(video: PathBuf) -> library::Texts {
     library::texts_for(&video)
 }
@@ -587,7 +592,7 @@ fn downloads(state: State<downloads::Downloads>) -> Vec<downloads::Download> {
 }
 
 #[tauri::command]
-fn download(handle: AppHandle, url: String, title: String, video: bool, quality: u32) -> Res<()> {
+fn download(handle: AppHandle, url: String, title: String, video: bool, quality: u32) -> Res<u32> {
     downloads::start(&handle, url, title, video, quality)
 }
 
@@ -729,7 +734,7 @@ pub fn main() {
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
             watch_load, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
-            open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, tools, install_tools, media_info, downloads, download, drop_download
+            open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
         .expect("could not open the window");
