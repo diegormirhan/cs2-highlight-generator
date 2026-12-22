@@ -16,10 +16,10 @@ const CHIMES: [string, string][] = [["marimba", "Marimba"], ["cristal", tr("Crys
 const keep = (options: [string, string][], value: string) => (options.some((o) => o[0] === value) ? options : [...options, [value, value] as [string, string]]);
 
 /** Takes the next keys pressed as the shortcut. */
-function ShortcutButton({ value, set }: { value: string; set: (v: string) => void }) {
+export function ShortcutButton({ value, set }: { value: string; set: (v: string) => void }) {
   const [listening, setListening] = useState(false);
   return (
-    <Button aria-label={tr(`Shortcut: ${keyName(value)}. Click to change`, `Atalho: ${keyName(value)}. Clique para trocar`)} onClick={() => setListening(true)} onBlur={() => setListening(false)} onKeyDown={(e) => {
+    <Button data-listening={listening || undefined} aria-label={tr(`Shortcut: ${keyName(value)}. Click to change`, `Atalho: ${keyName(value)}. Clique para trocar`)} onClick={() => setListening(true)} onBlur={() => setListening(false)} onKeyDown={(e) => {
       if (!listening) return;
       e.preventDefault();
       if (/^(Control|Shift|Alt|Meta)/.test(e.code)) return;
@@ -93,12 +93,40 @@ function ToolsGroup() {
   );
 }
 
-function ClipGroups({ clips: c, stretched, tray, change, setFolder }: { clips: ClipOptions; stretched: boolean; tray: boolean; change: (s: Partial<Settings>) => void; setFolder: (s: Partial<Settings>) => void }) {
+type Props = { settings: Settings; change: (s: Partial<Settings>) => void };
+
+/** Changes where the clips go and, if the old folder has some, asks whether they come along. */
+function useClipsFolder({ settings: s, change }: Props) {
+  const attempt = useTry(), notify = useNotify();
+  const [old, setOld] = useState({ folder: "", count: 0 });
+  const [asking, setAsking] = useState(false);
+  const setFolder = (p: Partial<Settings>) => attempt(async () => {
+    const { folder, list } = await api.clips();
+    change(p);
+    await api.saveSettings({ ...s, ...p });
+    if (!list.length || (await api.clips()).folder === folder) return;
+    setOld({ folder, count: list.length });
+    setAsking(true);
+  });
+  const bring = () => attempt(async () => {
+    notify(tr("Moving the clips…", "Movendo os clipes…"));
+    const n = await api.moveClips(old.folder);
+    notify(n === 1 ? tr("1 clip moved.", "1 clipe movido.") : tr(`${n} clips moved.`, `${n} clipes movidos.`));
+  });
+  const ask = <Confirm open={asking} close={() => setAsking(false)} look="primary" title={old.count === 1 ? tr("Move 1 clip to the new folder?", "Mover 1 clipe para a nova pasta?") : tr(`Move ${old.count} clips to the new folder?`, `Mover ${old.count} clipes para a nova pasta?`)}
+        text={tr("The Clips tab only shows what is in the chosen folder. The ones that stay are not deleted.", "A aba Clips só mostra o que está na pasta escolhida. Os que ficarem na antiga não são apagados.")} action={tr("Move", "Mover")} cancel={tr("Leave there", "Deixar lá")} run={bring} />;
+  return { setFolder, ask };
+}
+
+/** Settings of the Clips tab. */
+export function ClipSettings({ settings, change }: Props) {
+  const { clips: c, stretched, tray } = settings;
+  const { setFolder, ask } = useClipsFolder({ settings, change });
   const set = (p: Partial<ClipOptions>) => change({ clips: { ...c, ...p } });
   const attempt = useTry();
   const minute = Math.round((c.mbps * 60) / 8 / 10) * 10;
   return <>
-    <Group title="Clips" note={tr(`Each minute of clip takes about ${minute} MB.${stretched ? " The picture is stretched to 16:9, as you play." : ""}`, `Cada minuto de clipe ocupa uns ${minute} MB.${stretched ? " A imagem sai esticada para 16:9, como você joga." : ""}`)}>
+    <Group note={tr(`Each minute of clip takes about ${minute} MB.${stretched ? " The picture is stretched to 16:9, as you play." : ""}`, `Cada minuto de clipe ocupa uns ${minute} MB.${stretched ? " A imagem sai esticada para 16:9, como você joga." : ""}`)}>
       <SwitchRow label={tr("Clipping on", "Clipping ativado")} hint={tray ? tr("Uses the graphics card. When you close the window, the app goes on recording by the clock", "Usa a placa de vídeo. Ao fechar a janela, o app continua gravando perto do relógio") : tr("Uses the graphics card. Records only while the app is open", "Usa a placa de vídeo. Só grava com o app aberto")} on={c.on} set={(on) => set({ on })} />
       <Row label={tr("Automatic clips", "Clipes automáticos")} hint={tr("How many kills in the same round make a clip", "Quantas kills no mesmo round viram clipe")}>
         <div className="toggles" role="group" aria-label={tr("Automatic clips", "Clipes automáticos")}>
@@ -131,38 +159,81 @@ function ClipGroups({ clips: c, stretched, tray, change, setFolder }: { clips: C
       </Row>
       <PathRow label={tr("Clips folder", "Pasta dos clipes")} value={c.dir} set={(dir) => setFolder({ clips: { ...c, dir } })} empty={tr("Clips, inside the videos folder", "Clips, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
     </Group>
-    <Group title="Discord">
-      <SwitchRow label={tr("Show the match in my status", "Mostrar a partida no meu status")} hint={tr("Menu, lobby, mode, map, score and kills, live. To show the lobby and tell Premier from Competitive, make your game details public in Steam's privacy settings", "Menu, lobby, modo, mapa, placar e kills, ao vivo. Para mostrar o lobby e separar Premier de Competitivo, deixe os detalhes de jogo públicos na privacidade da Steam")} on={c.discord} set={(discord) => set({ discord })} />
+    {ask}
+  </>;
+}
+
+/** Settings of the videos the app makes, for the tabs of the matches and of the videos. */
+export function VideoSettings({ settings: s, change }: Props) {
+  const size = `${s.width}x${s.height}`;
+  const { setFolder, ask } = useClipsFolder({ settings: s, change }); // the clips may be inside the videos folder
+  return <>
+    <Group title={tr("Picture", "Imagem")}>
+      <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
+      <Row label={tr("Video size", "Tamanho do vídeo")}>
+        <Select label={tr("Video size", "Tamanho do vídeo")} value={size} options={keep(SIZES, size)} set={(v) => { const [width, height] = v.split("x").map(Number); change({ width, height }); }} />
+      </Row>
+      <Row label={tr("Frames per second", "Quadros por segundo")}>
+        <Segmented label={tr("Frames per second", "Quadros por segundo")} value={`${s.fps}`} set={(v) => change({ fps: Number(v) })} options={keep([["30", "30"], ["60", "60"], ["120", "120"]], `${s.fps}`)} />
+      </Row>
+      <Row label={tr("Saturation", "Saturação")} hint={tr("100% keeps the colors of the game", "100% mantém as cores do jogo")}>
+        <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
+      </Row>
     </Group>
+    <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background and sky are recorded in CS2: changing them records the clips again. Color and weather are not.", "Desfoques e céu são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e clima, não.")}>
+      <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer", "Giros mais suaves, mas a gravação demora mais")} on={s.blur} set={(blur) => change({ blur })} />
+      <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
+      <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
+      <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
+      <Row label={tr("Weather", "Clima")} hint={tr("Falls in front of the camera, indoors too", "Cai na frente da câmera, também em lugares fechados")}>
+        <Segmented label={tr("Weather", "Clima")} value={s.weather} set={(weather) => change({ weather })} options={[["", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
+      </Row>
+    </Group>
+    <Group title={tr("Editing", "Edição")}>
+      <SwitchRow label={tr("Kill counter", "Contador de kills")} hint={tr("1K, 2K, 3K… in the corner", "1K, 2K, 3K… no canto")} on={s.counter} set={(counter) => change({ counter })} />
+      <SwitchRow label={tr("Camera shake", "Tremor de câmera")} hint={tr("On kills with the AWP, the Deagle and grenades", "Nas kills de AWP, Deagle e granada")} on={s.shake} set={(shake) => change({ shake })} />
+      <SwitchRow label={tr("Whoosh", "Som de passagem")} hint={tr("Between rounds and with the camera path", "Entre os rounds e no caminho de câmera")} on={s.whoosh} set={(whoosh) => change({ whoosh })} />
+      <SwitchRow label={tr("Cinema bars", "Faixas pretas de cinema")} hint={tr("Above and below, while a camera flies to your eyes. Not in the Shorts", "Em cima e embaixo, enquanto uma câmera voa até os seus olhos. Não nos Shorts")} on={s.bars} set={(bars) => change({ bars })} />
+      <Row label={tr("Different from the last videos", "Diferente dos últimos vídeos")} hint={tr("How many videos back the effects must not repeat. At zero, always the same recipe", "Quantos vídeos para trás os efeitos não repetem. Em zero, sempre a mesma receita")}>
+        <Stepper label={tr("Videos to look back at", "Vídeos para comparar")} value={s.variety_memory} set={(variety_memory) => change({ variety_memory })} min={0} max={10} />
+      </Row>
+      <Row label={tr("Zoom of the Shorts", "Zoom dos Shorts")} hint={tr("Height of the game on a screen of 1920", "Altura do jogo na tela de 1920")}>
+        <Stepper label={tr("Height of the game in the Shorts", "Altura do jogo nos Shorts")} value={s.tall} set={(tall) => change({ tall })} min={1240} max={1920} step={20} />
+      </Row>
+      <Row label={tr("Join close kills", "Juntar kills próximas")} hint={tr("Kills of the same round up to this far apart have no cut between them", "Kills do mesmo round com até este intervalo ficam sem corte entre elas")}>
+        <Stepper label={tr("Join close kills", "Juntar kills próximas")} value={s.join_gap} set={(join_gap) => change({ join_gap })} min={0} max={20} unit=" s" />
+      </Row>
+      <Row label={tr("Transition between clips", "Transição entre clipes")} hint={tr("At zero, a straight cut", "Em zero, o corte é seco")}>
+        <Stepper label={tr("Transition between clips", "Transição entre clipes")} value={s.crossfade} set={(crossfade) => change({ crossfade })} min={0} max={1} step={0.1} unit=" s" />
+      </Row>
+      <SwitchRow label={tr("Even out the volume", "Equilibrar o volume")} hint={tr("Brings the sound to the level YouTube uses", "Deixa o som no nível que o YouTube usa")} on={s.normalize_audio} set={(normalize_audio) => change({ normalize_audio })} />
+    </Group>
+    <Group title={tr("Recording", "Gravação")}>
+      <Row label={tr("Method", "Método")}>
+        <Select label={tr("Recording method", "Método de gravação")} value={s.recorder} set={(v) => change({ recorder: v as Settings["recorder"] })} options={[["hlae", tr("In the background", "Em segundo plano")], ["script", tr("Script for OBS", "Roteiro para o OBS")]]} />
+      </Row>
+      <Row label={tr("Encoder", "Codificador")}><Select label={tr("Encoder", "Codificador")} value={s.encoder} set={(encoder) => change({ encoder })} options={keep(ENCODERS, s.encoder)} /></Row>
+      <Row label={tr("Quality", "Qualidade")} hint={tr("Bitrate of the final video", "Taxa de bits do vídeo final")}>
+        <Stepper label={tr("Bitrate", "Taxa de bits")} value={parseFloat(s.bitrate) || 20} set={(v) => change({ bitrate: `${v}M` })} min={5} max={100} step={5} unit=" Mbps" />
+      </Row>
+    </Group>
+    <Group title={tr("Folder", "Pasta")}>
+      <PathRow label={tr("Videos", "Vídeos")} value={s.output_dir} set={(output_dir) => setFolder({ output_dir })} empty="" />
+    </Group>
+    {ask}
   </>;
 }
 
 export function SettingsPage({ settings: s, change, recording, lookForUpdate }: { settings: Settings; change: (s: Partial<Settings>) => void; recording: boolean; lookForUpdate: () => Promise<boolean> }) {
-  const size = `${s.width}x${s.height}`;
   const attempt = useTry();
   const notify = useNotify();
   const [version, setVersion] = useState("");
   const [looking, setLooking] = useState(false);
-  const [old, setOld] = useState({ folder: "", count: 0 });
-  const [asking, setAsking] = useState(false);
-  /** Changes where the clips go and, if the old folder has some, asks whether they come along. */
-  const setFolder = (p: Partial<Settings>) => attempt(async () => {
-    const { folder, list } = await api.clips();
-    change(p);
-    await api.saveSettings({ ...s, ...p });
-    if (!list.length || (await api.clips()).folder === folder) return;
-    setOld({ folder, count: list.length });
-    setAsking(true);
-  });
-  const bring = () => attempt(async () => {
-    notify(tr("Moving the clips…", "Movendo os clipes…"));
-    const n = await api.moveClips(old.folder);
-    notify(n === 1 ? tr("1 clip moved.", "1 clipe movido.") : tr(`${n} clips moved.`, `${n} clipes movidos.`));
-  });
   useEffect(() => { void getVersion().then(setVersion); }, []);
   return (
     <div className="page settings-page">
       <header className="page-head"><h1>{tr("Settings", "Ajustes")}</h1></header>
+      <p className="note">{tr("What belongs to one tab is in the Settings button at its top: matches, videos, clips, Replay Buffer and music.", "O que é de uma aba só fica no botão Ajustes no topo dela: partidas, vídeos, clipes, Replay Buffer e músicas.")}</p>
       <Group title={tr("Application", "Aplicativo")}>
         <Row label={tr("Language", "Idioma")} hint={s.language === "auto" ? tr("Follows the Windows language", "Segue o idioma do Windows") : undefined}>
           <Segmented label={tr("Language", "Idioma")} value={s.language} set={(language) => attempt(async () => {
@@ -188,55 +259,14 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
       </Group>
       <AccountsGroup />
       <ToolsGroup />
-      <Group title={tr("Picture", "Imagem")}>
-        <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
-        <Row label={tr("Video size", "Tamanho do vídeo")}>
-          <Select label={tr("Video size", "Tamanho do vídeo")} value={size} options={keep(SIZES, size)} set={(v) => { const [width, height] = v.split("x").map(Number); change({ width, height }); }} />
-        </Row>
-        <Row label={tr("Frames per second", "Quadros por segundo")}>
-          <Segmented label={tr("Frames per second", "Quadros por segundo")} value={`${s.fps}`} set={(v) => change({ fps: Number(v) })} options={keep([["30", "30"], ["60", "60"], ["120", "120"]], `${s.fps}`)} />
-        </Row>
-        <Row label={tr("Saturation", "Saturação")} hint={tr("100% keeps the colors of the game", "100% mantém as cores do jogo")}>
-          <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
-        </Row>
+      <Group title="Discord">
+        <SwitchRow label={tr("Show the match in my status", "Mostrar a partida no meu status")} hint={tr("Menu, lobby, mode, map, score and kills, live. To show the lobby and tell Premier from Competitive, make your game details public in Steam's privacy settings", "Menu, lobby, modo, mapa, placar e kills, ao vivo. Para mostrar o lobby e separar Premier de Competitivo, deixe os detalhes de jogo públicos na privacidade da Steam")} on={s.clips.discord} set={(discord) => change({ clips: { ...s.clips, discord } })} />
       </Group>
-      <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background and sky are recorded in CS2: changing them records the clips again. Color and weather are not.", "Desfoques e céu são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e clima, não.")}>
-        <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer", "Giros mais suaves, mas a gravação demora mais")} on={s.blur} set={(blur) => change({ blur })} />
-        <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
-        <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
-        <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
-        <Row label={tr("Weather", "Clima")} hint={tr("Falls in front of the camera, indoors too", "Cai na frente da câmera, também em lugares fechados")}>
-          <Segmented label={tr("Weather", "Clima")} value={s.weather} set={(weather) => change({ weather })} options={[["", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
-        </Row>
-      </Group>
-      <Group title={tr("Editing", "Edição")}>
-        <Row label={tr("Join close kills", "Juntar kills próximas")} hint={tr("Kills of the same round up to this far apart have no cut between them", "Kills do mesmo round com até este intervalo ficam sem corte entre elas")}>
-          <Stepper label={tr("Join close kills", "Juntar kills próximas")} value={s.join_gap} set={(join_gap) => change({ join_gap })} min={0} max={20} unit=" s" />
-        </Row>
-        <Row label={tr("Transition between clips", "Transição entre clipes")} hint={tr("At zero, a straight cut", "Em zero, o corte é seco")}>
-          <Stepper label={tr("Transition between clips", "Transição entre clipes")} value={s.crossfade} set={(crossfade) => change({ crossfade })} min={0} max={1} step={0.1} unit=" s" />
-        </Row>
-        <SwitchRow label={tr("Even out the volume", "Equilibrar o volume")} hint={tr("Brings the sound to the level YouTube uses", "Deixa o som no nível que o YouTube usa")} on={s.normalize_audio} set={(normalize_audio) => change({ normalize_audio })} />
-      </Group>
-      <Group title={tr("Recording", "Gravação")}>
-        <Row label={tr("Method", "Método")}>
-          <Select label={tr("Recording method", "Método de gravação")} value={s.recorder} set={(v) => change({ recorder: v as Settings["recorder"] })} options={[["hlae", tr("In the background", "Em segundo plano")], ["script", tr("Script for OBS", "Roteiro para o OBS")]]} />
-        </Row>
-        <Row label={tr("Encoder", "Codificador")}><Select label={tr("Encoder", "Codificador")} value={s.encoder} set={(encoder) => change({ encoder })} options={keep(ENCODERS, s.encoder)} /></Row>
-        <Row label={tr("Quality", "Qualidade")} hint={tr("Bitrate of the final video", "Taxa de bits do vídeo final")}>
-          <Stepper label={tr("Bitrate", "Taxa de bits")} value={parseFloat(s.bitrate) || 20} set={(v) => change({ bitrate: `${v}M` })} min={5} max={100} step={5} unit=" Mbps" />
-        </Row>
-      </Group>
-      <ClipGroups clips={s.clips} stretched={s.stretched} tray={s.tray} change={change} setFolder={setFolder} />
-      <Group title={tr("Folders", "Pastas")} note={tr("On automatic, the app finds each program by itself.", "No automático, o app encontra cada programa sozinho.")}>
-        <PathRow label={tr("Videos", "Vídeos")} value={s.output_dir} set={(output_dir) => setFolder({ output_dir })} empty="" />
-        <PathRow label={tr("Downloaded music and videos", "Músicas e vídeos baixados")} value={s.download_dir} set={(download_dir) => change({ download_dir })} empty="" />
+      <Group title={tr("Programs", "Programas")} note={tr("On automatic, the app finds each program by itself.", "No automático, o app encontra cada programa sozinho.")}>
         <PathRow label="CS2" value={s.cs2_dir} set={(cs2_dir) => change({ cs2_dir })} empty={tr("Automatic", "Automático")} />
         <PathRow label="HLAE" value={s.hlae_dir} set={(hlae_dir) => change({ hlae_dir })} empty={tr("Automatic", "Automático")} />
         <PathRow label="FFmpeg" value={s.ffmpeg} set={(ffmpeg) => change({ ffmpeg })} empty={tr("Automatic", "Automático")} file={{ name: tr("Program", "Programa"), extensions: ["exe"] }} />
       </Group>
-      <Confirm open={asking} close={() => setAsking(false)} look="primary" title={old.count === 1 ? tr("Move 1 clip to the new folder?", "Mover 1 clipe para a nova pasta?") : tr(`Move ${old.count} clips to the new folder?`, `Mover ${old.count} clipes para a nova pasta?`)}
-        text={tr("The Clips tab only shows what is in the chosen folder. The ones that stay are not deleted.", "A aba Clips só mostra o que está na pasta escolhida. Os que ficarem na antiga não são apagados.")} action={tr("Move", "Mover")} cancel={tr("Leave there", "Deixar lá")} run={bring} />
     </div>
   );
 }
