@@ -1,4 +1,5 @@
-//! The sound of one program (or of everything but this app), captured by Windows itself: no driver, nothing in the game.
+//! The sound of one program (or of everything but this app) or of the microphone, captured by Windows itself: no driver,
+//! nothing in the game.
 use crate::config::{err, Res};
 use std::io::Write;
 use std::mem::ManuallyDrop;
@@ -7,7 +8,7 @@ use windows::core::{implement, Interface, Ref};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, BLOB, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
@@ -34,8 +35,23 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
     }
 }
 
-fn open(pid: u32, everything_else: bool) -> Res<IAudioClient> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    Program(u32), // and what it starts
+    AllBut(u32),
+    Microphone, // the default one of Windows
+}
+
+fn open(source: Source) -> Res<IAudioClient> {
     unsafe {
+        let (pid, everything_else) = match source {
+            Source::Program(pid) => (pid, false),
+            Source::AllBut(pid) => (pid, true),
+            Source::Microphone => {
+                let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
+                return devices.GetDefaultAudioEndpoint(eCapture, eConsole).and_then(|d| d.Activate(CLSCTX_ALL, None)).map_err(err);
+            }
+        };
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -61,15 +77,16 @@ fn open(pid: u32, everything_else: bool) -> Res<IAudioClient> {
 }
 
 /// Writes 16-bit stereo to `out` until `stop` or until it closes. Sample n belongs to the moment `zero + n / RATE`:
-/// silence fills the gaps, so sound and picture never drift apart.
-pub fn pump(pid: u32, everything_else: bool, zero: f64, mut out: impl Write, stop: &AtomicBool) -> Res<()> {
+/// silence fills the gaps, so sound and picture never drift apart. `mute`: called at once if there will be only silence.
+pub fn pump(source: Source, zero: f64, mut out: impl Write, stop: &AtomicBool, mute: &dyn Fn(&str)) -> Res<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let client = open(pid, everything_else);
+        let client = open(source);
         let event = CreateEventW(None, false, false, None).map_err(err)?;
         let format = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: RATE as u32, nAvgBytesPerSec: RATE as u32 * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
         let capture = client.and_then(|c| {
-            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+            let loopback = if source == Source::Microphone { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
+            let flags = loopback | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
             c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None).map_err(err)?;
             c.SetEventHandle(event).map_err(err)?;
             let capture: IAudioCaptureClient = c.GetService().map_err(err)?;
@@ -77,6 +94,9 @@ pub fn pump(pid: u32, everything_else: bool, zero: f64, mut out: impl Write, sto
             Ok((c, capture))
         });
         let problem = capture.as_ref().err().cloned();
+        if let Some(e) = &problem {
+            mute(e);
+        }
         let mut written = 0usize;
         let index = |t: f64| ((t - zero).max(0.0) * RATE as f64) as usize;
         let silence = |out: &mut dyn Write, written: &mut usize, to: usize| -> std::io::Result<()> {
@@ -99,7 +119,8 @@ pub fn pump(pid: u32, everything_else: bool, zero: f64, mut out: impl Write, sto
                     if capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp)).is_err() {
                         break;
                     }
-                    let at = index(stamp as f64 / 1e7);
+                    let unstamped = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0; // some microphones
+                    let at = if unstamped { written } else { index(stamp as f64 / 1e7) };
                     let mut bytes = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 { vec![0; frames as usize * 4] } else { std::slice::from_raw_parts(data, frames as usize * 4).to_vec() };
                     let _ = capture.ReleaseBuffer(frames);
                     let slack = RATE / 33; // 30 ms
