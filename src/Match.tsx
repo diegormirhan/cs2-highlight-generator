@@ -1,9 +1,11 @@
 import { Check, ChevronLeft, Clapperboard, Star } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState } from "react";
-import { api, type Demo, mmss, type Players, type Preview, type Settings, type Summary, when } from "./api";
+import { Reorder } from "motion/react";
+import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { api, type Big, type Card, type Demo, mmss, type Players, type Preview, type Settings, type Summary, when } from "./api";
 import { MapTile } from "./Matches";
 import { Songs } from "./Songs";
-import { Button, Group, PathRow, Row, Segmented, Select, Stepper, SwitchRow, useNotify } from "./ui";
+import { VideoSettings } from "./SettingsPage";
+import { Button, Fold, Group, Options, PathRow, Row, Segmented, Select, Stepper, SwitchRow, useNotify } from "./ui";
 import { tr } from "./i18n";
 
 type Props = {
@@ -12,13 +14,69 @@ type Props = {
 };
 
 const ORDER: Record<Settings["order"], string> = {
+  custom: tr("The one you dragged below the rounds", "A que você arrastou embaixo dos rounds"),
   auto: tr("The best round opens, and the music places the others", "O melhor round abre, e a música decide o lugar dos outros"), match: tr("In the order they happened", "Na ordem em que aconteceram"), best_last: tr("From the simplest to the best", "Do mais simples ao melhor"),
 };
+
+const BIG: Record<Big, string> = {
+  death: tr("Victims' views", "Visão das vítimas"), path: tr("Camera path", "Caminho de câmera"), freeze: tr("Freeze frame", "Imagem congelada"),
+  dive: tr("Dive from above", "Mergulho do alto"), travel: tr("Tracking shot", "Travelling lateral"), dolly: tr("Dolly zoom", "Dolly zoom"), xray: tr("Behind the wall", "Atrás da parede"),
+  orbit: tr("Orbit", "Órbita"), bullet: tr("Bullet camera", "Câmera da bala"), angle: tr("Another angle", "Outro ângulo"), enemy: tr("Replay by the enemy", "Replay do inimigo"), split: tr("Split screen", "Tela dividida"),
+};
+
+/** The other big effects, off at first: setting, kind, what it shows. In the order that settles a tie (`effects::ALL`). */
+const CAMERAS = [
+  ["dives", "dive", tr("From high over the map into your eyes", "Do alto do mapa até os seus olhos")],
+  ["travels", "travel", tr("Beside you as you move, before the first kill", "Ao seu lado enquanto você anda, antes da primeira kill")],
+  ["dollies", "dolly", tr("The background stretches, before the first kill", "O fundo se estica, antes da primeira kill")],
+  ["xrays", "xray", tr("The enemy behind the wall, before your shot", "O inimigo atrás da parede, antes do seu tiro")],
+  ["orbits", "orbit", tr("Around you, with time almost stopped, at the last kill", "Em volta de você, com o tempo quase parado, na última kill")],
+  ["bullets", "bullet", tr("The kill again, following the bullet", "A kill de novo, seguindo a bala")],
+  ["angles", "angle", tr("The kill again, from outside", "A kill de novo, vista de fora")],
+  ["enemy_replays", "enemy", tr("A flick or a kill through a wall, as the enemy saw it", "Um flick ou uma kill pela parede, como o inimigo viu")],
+  ["splits", "split", tr("You and the enemy side by side, at the last kill", "Você e o inimigo lado a lado, na última kill")],
+] as const;
+
+/** The rounds as they come in the video. Dragging one, or moving it with the arrow keys, changes the order. */
+function Strip({ cards, demos, set }: { cards: Card[]; demos: Demo[]; set: (rounds: number[]) => void }) {
+  const [order, setOrder] = useState(cards.map((c) => c.id));
+  const now = useRef(order);
+  const move = (ids: number[]) => { now.current = ids; setOrder(ids); };
+  useEffect(() => move(cards.map((c) => c.id)), [cards]);
+  const drop = () => { if (now.current.some((id, i) => id !== cards[i]?.id)) set(now.current); };
+  const key = (e: KeyboardEvent, id: number) => {
+    const at = order.indexOf(id), to = at + ({ ArrowLeft: -1, ArrowRight: 1 }[e.key] ?? 0);
+    if (to === at || to < 0 || to >= order.length) return;
+    e.preventDefault();
+    move(order.toSpliced(at, 1).toSpliced(to, 0, id));
+    drop();
+  };
+  return (
+    <Reorder.Group as="ol" axis="x" values={order} onReorder={move} className="lineup" layoutScroll>
+      {order.map((id) => {
+        const c = cards.find((c) => c.id === id);
+        if (!c) return null;
+        const extras = [c.clutch && `1x${c.clutch}`, c.slow && tr("Slow motion", "Câmera lenta")].filter(Boolean).join(" · ");
+        return (
+          <Reorder.Item key={id} value={id} tabIndex={0} onKeyDown={(e) => key(e, id)} onDragEnd={drop} whileDrag={{ scale: 1.04, zIndex: 2 }}
+            aria-label={tr(`Round ${c.round}, place ${order.indexOf(id) + 1} of ${order.length}. The arrow keys move it.`, `Round ${c.round}, posição ${order.indexOf(id) + 1} de ${order.length}. As setas mudam o lugar.`)}>
+            <span><strong>Round {c.round}</strong><small>{mmss(c.seconds)}</small></span>
+            {demos.length > 1 && <small>{demos[c.match]?.info?.map}</small>}
+            <small>{c.badge || tr("1 kill", "1 kill")}</small>
+            {extras && <small>{extras}</small>}
+            {c.big && <b>{BIG[c.big]}</b>}
+          </Reorder.Item>
+        );
+      })}
+    </Reorder.Group>
+  );
+}
 
 /** One match, or the best plays of several in one video. */
 export function Match({ demos, summary, settings: saved, change, busy, start, back }: Props) {
   const demo = demos[0], several = demos.length > 1, paths = demos.map((d) => d.path);
-  const settings = useMemo(() => (several ? { ...saved, mode: "kills" as const } : saved), [several, saved]);
+  const [dragged, setDragged] = useState<number[] | null>(null); // the order of this video only
+  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }) }), [several, saved, dragged]);
   const [players, setPlayers] = useState<Players | null>(null);
   const [player, setPlayer] = useState("");
   const [songs, setSongs] = useState(false);
@@ -45,6 +103,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
     setView(null);
     setProblem("");
     setSkip(new Set());
+    setDragged(null);
     api.analyze(paths, player).then(() => live && setReady((n) => n + 1), (e) => live && setProblem(String(e)));
     return () => { live = false; };
   }, [player]);
@@ -81,6 +140,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <p>{several ? [...new Set(demos.map((d) => d.info?.map).filter(Boolean))].join(", ") : when(demo.date)}{several ? "" : demo.info ? ` · ${demo.info.score.join(" : ")}` : summary?.score && ` · ${summary.score.replace(" x ", " : ")}`}{view?.stats && ` · ${view.stats.toLowerCase().replaceAll("  ·  ", " · ").replace("hs", "HS").replace(/× (\w+)/g, (_, t) => `× ${t.toUpperCase()}`)}`}</p>
           </div>
           {players && <Select label={tr("Player", "Jogador")} value={player} set={choosePlayer} options={players.players} />}
+          <Options title={tr("Video settings", "Ajustes dos vídeos")}><VideoSettings settings={settings} change={change} /></Options>
         </div>
       </header>
 
@@ -120,6 +180,13 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
                 );
               })}
             </div>
+            {!!view.strip.length && <>
+              <div className="list-head">
+                <h2>{tr("In the video", "No vídeo")}</h2>
+                {dragged && <Button look="plain" onClick={() => setDragged(null)}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
+              </div>
+              <Strip cards={view.strip} demos={demos} set={setDragged} />
+            </>}
           </>}
         </section>
 
@@ -130,12 +197,34 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
               <SwitchRow label={tr("Follow the team", "Seguir o time")} hint={tr("After you die", "Depois que você morre")} on={settings.match_spectate_when_dead} set={(v) => change({ match_spectate_when_dead: v })} />
             ) : <>
               <SwitchRow label={tr("Impact rounds only", "Só rounds de impacto")} hint={tr("Weighs kills, clutch, health, weapons and the moment of the match", "Pesa kills, clutch, vida, armas e o momento da partida")} on={settings.only_highlights} set={(v) => change({ only_highlights: v })} />
-              <SwitchRow label={tr("Victims' view", "Visão das vítimas")} hint={tr("Quick, one after the other, only in multikills and clutches", "Rápida, uma atrás da outra, só em multikills e clutches")} on={settings.include_victims} set={(v) => change({ include_victims: v })} />
               <Row label={tr("Order", "Ordem")} hint={ORDER[settings.order]}>
-                <Select label={tr("Order", "Ordem")} value={settings.order} set={(v) => change({ order: v as Settings["order"] })} options={[["auto", tr("Automatic", "Automática")], ["match", several ? tr("As played", "Das partidas") : tr("As played", "Da partida")], ["best_last", tr("Best at the end", "Melhor no final")]]} />
+                <Select label={tr("Order", "Ordem")} value={settings.order} set={(v) => { if (v === "custom") return; setDragged(null); change({ order: v as Settings["order"] }); }} options={[...(dragged ? [["custom", tr("Yours", "Sua")] as [string, string]] : []), ["auto", tr("Automatic", "Automática")], ["match", several ? tr("As played", "Das partidas") : tr("As played", "Da partida")], ["best_last", tr("Best at the end", "Melhor no final")]]} />
               </Row>
             </>}
           </Group>
+          {!whole && (
+            <Group title={tr("Big effects", "Efeitos grandes")} note={settings.auto_effects ? undefined : view?.notice ?? tr("One for each round at most, with a round free between two of them.", "No máximo um por round, com um round livre entre dois deles.")}>
+              <SwitchRow label={tr("Automatic", "Automático")} hint={tr("In at least 8 of each 10 rounds, each time a different one, and in all with 3 kills or more", "Em pelo menos 8 de cada 10 rounds, cada vez um diferente, e em todos com 3 kills ou mais")} on={settings.auto_effects} set={(auto_effects) => change({ auto_effects })} />
+              {!settings.auto_effects && <>
+              <Row label={tr("Victims' views", "Visão das vítimas")} hint={tr("In how many rounds: only 2 kills or more, never a clutch", "Em quantos rounds: só com 2 kills ou mais, nunca em clutch")}>
+                <Stepper label={tr("Rounds with the victims' views", "Rounds com a visão das vítimas")} value={settings.include_victims ? settings.death_screens : 0} set={(n) => change({ death_screens: n, include_victims: n > 0 })} min={0} max={10} />
+              </Row>
+              <Row label={tr("Camera path", "Caminho de câmera")} hint={tr("From in front of the victim to your eyes", "Da frente da vítima até os seus olhos")}>
+                <Stepper label={tr("Rounds with a camera path", "Rounds com caminho de câmera")} value={settings.camera_paths} set={(camera_paths) => change({ camera_paths })} min={0} max={10} />
+              </Row>
+              <Row label={tr("Freeze frame", "Imagem congelada")} hint={tr("The last kill stops, with 3K, 4K or ACE over it", "A última kill para, com 3K, 4K ou ACE por cima")}>
+                <Stepper label={tr("Rounds with a freeze frame", "Rounds com imagem congelada")} value={settings.freezes} set={(freezes) => change({ freezes })} min={0} max={10} />
+              </Row>
+              <Fold label={tr("More cameras", "Mais câmeras")} hint={CAMERAS.filter(([key]) => settings[key]).map(([key, big]) => `${BIG[big]} ${settings[key]}`).join(" · ") || tr("None on", "Nenhuma ligada")}>
+                {CAMERAS.map(([key, big, hint]) => (
+                  <Row key={key} label={BIG[big]} hint={hint}>
+                    <Stepper label={tr(`Rounds with: ${BIG[big]}`, `Rounds com: ${BIG[big]}`)} value={settings[key]} set={(n) => change({ [key]: n })} min={0} max={10} />
+                  </Row>
+                ))}
+              </Fold>
+              </>}
+            </Group>
+          )}
           {!whole && (
             <Group title={tr("Length of each kill", "Duração de cada kill")} note={settings.music ? tr("This is the most: the music decides how much of each play to show.", "É o máximo: a música escolhe quanto mostrar de cada jogada.") : tr("A single kill gets up to 4 s.", "Uma kill sozinha fica com até 4 s.")}>
               <Row label={tr("Before", "Antes")}><Stepper label={tr("Seconds before the kill", "Segundos antes da kill")} value={settings.pre} set={(pre) => change({ pre })} min={1} max={15} step={0.5} unit=" s" /></Row>
@@ -156,8 +245,8 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
           </Group>
           <Songs open={songs} close={() => setSongs(false)} choose={(music) => change({ music })} />
           {!whole && (
-            <Group title={tr("For phones", "Para o celular")} note={view && settings.shorts > view.shorts ? tr(`These rounds are enough for ${view.shorts}. ${settings.only_highlights ? "Turn off “Impact rounds only” to get more." : "Select more rounds to get more."}`, `Com estes rounds dá para fazer ${view.shorts}. ${settings.only_highlights ? "Desligue “Só rounds de impacto” para ter mais." : "Marque mais rounds para ter mais."}`) : undefined}>
-              <Row label="Shorts" hint={tr("Vertical, up to 90 s, each with different rounds", "Verticais, de até 90 s, cada um com rounds diferentes")}><Stepper label={tr("Number of Shorts", "Quantidade de Shorts")} value={settings.shorts} set={(shorts) => change({ shorts })} min={0} max={5} /></Row>
+            <Group title={tr("For phones", "Para o celular")} note={view && settings.shorts > view.shorts ? view.shorts ? tr(`These rounds are enough for ${view.shorts}.`, `Com estes rounds dá para fazer ${view.shorts}.`) : tr("There is no won clutch with 3 kills or more here, so there will be no Short.", "Não há clutch vencido com 3 kills ou mais aqui, então não vai ter Short.") : undefined}>
+              <Row label="Shorts" hint={tr("Vertical, up to 90 s, only won clutches with 3 kills or more", "Verticais, de até 90 s, só clutches vencidos com 3 kills ou mais")}><Stepper label={tr("Number of Shorts", "Quantidade de Shorts")} value={settings.shorts} set={(shorts) => change({ shorts })} min={0} max={5} /></Row>
             </Group>
           )}
         </aside>
@@ -166,7 +255,6 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
       <footer className="generate">
         <div>
           <strong>{view ? (count ? `${count} ${count === 1 ? "round" : "rounds"}, ${mmss(view.seconds)}` : tr("Nothing selected", "Nada selecionado")) : tr("Analyzing…", "Analisando…")}</strong>
-          {!!view?.victims && <small>{tr("With", "Com")} {view.victims} {view.victims === 1 ? tr("view", "visão") : tr("views", "visões")} {tr("from the victims", "das vítimas")}</small>}
         </div>
         <Button look="primary" disabled={!count || busy} onClick={() => start([...skip], settings)} icon={<Clapperboard size={16} />}>
           {busy ? tr("Recording in progress", "Gravação em andamento") : settings.recorder === "script" ? tr("Make the script", "Gerar roteiro") : tr("Make the video", "Gerar vídeo")}
