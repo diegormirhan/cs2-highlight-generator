@@ -6,7 +6,8 @@ import { api, baseName, type Entry, isHighlights, isShort, parentName, type Sett
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
 import { choosePlaces, chosenPlaces, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
-import { Button, Confirm, CopyButton, Picture, Segmented, Select, Switch, useNotify, useTry } from "./ui";
+import { VideoSettings } from "./SettingsPage";
+import { Button, Confirm, CopyButton, Options, Picture, Segmented, Select, Switch, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const date = (e: Entry) => when(new Date(e.saved.replace(" ", "T")).getTime());
@@ -14,7 +15,7 @@ const date = (e: Entry) => when(new Date(e.saved.replace(" ", "T")).getTime());
 let lastTab: "videos" | "shorts" = "videos"; // kept when the user looks at another page
 export const showShorts = () => { lastTab = "shorts"; };
 
-export function Videos({ entries, refresh, choose, play }: { entries: Entry[] | null; refresh: () => Promise<unknown>; choose: (e: Entry) => void; play: PlayFn }) {
+export function Videos({ settings, change, entries, refresh, choose, play }: { settings: Settings; change: (s: Partial<Settings>) => void; entries: Entry[] | null; refresh: () => Promise<unknown>; choose: (e: Entry) => void; play: PlayFn }) {
   const [tab, setTab] = useState(lastTab);
   const [picked, setPicked] = useState<string[] | null>(null); // null: not choosing
   const [deleting, setDeleting] = useState(false);
@@ -36,7 +37,7 @@ export function Videos({ entries, refresh, choose, play }: { entries: Entry[] | 
   });
   return (
     <div className={`page ${picked ? "choosing" : ""}`}>
-      <header className="page-head"><h1>{tr("Videos", "Vídeos")}</h1></header>
+      <header className="page-head"><h1>{tr("Videos", "Vídeos")}</h1><Options title={tr("Video settings", "Ajustes dos vídeos")}><VideoSettings settings={settings} change={change} /></Options></header>
       {!!entries?.length && (
         <div className="tabs two pick">
           <Segmented label={tr("Videos", "Vídeos")} value={tab} set={(t) => { setTab(t); setPicked(picked && []); }} options={[["videos", tr(`Videos  ${of("videos").length}`, `Vídeos  ${of("videos").length}`)], ["shorts", `Shorts  ${of("shorts").length}`]]} />
