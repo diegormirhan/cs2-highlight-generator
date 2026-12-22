@@ -4,6 +4,7 @@
 mod lang;
 mod accounts;
 mod audio;
+mod cams;
 mod card;
 mod cine;
 mod clips;
@@ -12,22 +13,26 @@ mod cs2;
 mod demo;
 mod discord;
 mod downloads;
+mod effects;
 mod history;
 mod library;
 mod live;
 mod matches;
 mod music;
+mod optimize;
 mod pipeline;
 mod plan;
 mod post;
 mod presence;
 mod rating;
+mod replay;
 mod skins;
 mod songs;
 mod stats;
 mod steam;
 mod tools;
 mod update;
+mod walls;
 mod weather;
 mod win;
 
@@ -195,11 +200,11 @@ fn analyze(app: State<App>, paths: Vec<PathBuf>, steamid: String) -> Res<()> {
 #[tauri::command(async)]
 fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value> {
     let guard = app.analysis.lock().unwrap();
-    let (_, info) = guard.as_ref().ok_or(tr!("Choose a match.", "Escolha uma partida."))?;
+    let (demos, info) = guard.as_ref().ok_or(tr!("Choose a match.", "Escolha uma partida."))?;
     let whole = settings.mode == "match";
     let skip = if whole { HashSet::new() } else { skip };
     let song = settings.ffmpeg_path().and_then(|f| music::Music::cached(&f, &settings.music)).unwrap_or(None); // the generation tells what is wrong with it
-    let (all, used) = (plan::build(info, &settings, &HashSet::new()), pipeline::plan(info, &settings, &skip, song.as_deref()));
+    let (all, used) = (plan::build(info, &settings, &HashSet::new()), pipeline::plan(info, &settings, &skip, song.as_deref(), &|j| cine::free(demos, info, j), &|j| cine::outdoors(demos, info, j), &effects::History::load(&settings)));
     let best = used.me.iter().max_by(|a, b| a.impact.total_cmp(&b.impact)).map(|j| j.round);
     let seconds = |p: &plan::Plan, round: i32| p.all().filter(|j| j.round == round).map(plan::Job::shown).sum::<f64>();
     let rounds: std::collections::BTreeSet<i32> = all.me.iter().chain(&all.whole).map(|j| j.round).collect();
@@ -211,10 +216,19 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
         let long = Some(seconds(&used, *r)).filter(|s| *s > 0.0).unwrap_or_else(|| seconds(&all, *r));
         json!({ "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": rd.label(), "kills": kills, "seconds": long, "best": best == Some(*r) })
     }).collect();
+    // The video as it will be, for the person to see and to change the order of.
+    let strip: Vec<Value> = used.rounds.iter().enumerate().map(|(place, r)| {
+        let of = || used.me.iter().filter(|j| j.round == *r);
+        json!({
+            "id": r, "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": info.rounds[r].label(), "seconds": seconds(&used, *r),
+            "big": used.big.iter().find(|b| b.1 == place).map(|b| b.0), "slow": settings.slowmo && of().any(|j| j.slow), "clutch": of().find_map(|j| j.card).map(|c| c.1),
+        })
+    }).collect();
     let count = used.me.iter().chain(&used.whole).map(|j| j.round).collect::<HashSet<_>>().len();
     Ok(json!({
-        "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "victims": used.victim.len(),
-        "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::shorts(&used.me.iter().collect::<Vec<_>>(), 5).len(),
+        "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
+        "notice": effects::notice(&effects::wanted(&settings), &used.big, used.rounds.len()),
+        "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::shorts(&used.me.iter().collect::<Vec<_>>(), 5, info).len(),
     }))
 }
 
@@ -314,6 +328,9 @@ fn quit(handle: AppHandle, app: State<App>) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     handle.state::<clips::Clips>().finish();
+    handle.state::<replay::Preview>().stop();
+    handle.state::<replay::Replay>().finish();
+    optimize::leave();
     handle.exit(0);
 }
 
@@ -369,6 +386,46 @@ fn move_clips(handle: AppHandle, from: PathBuf) -> Res<usize> {
 fn delete_clip(path: PathBuf) -> Res<()> {
     if path.parent() != Some(&clips::folder(&Settings::load())) {
         return Err(tr!("That file is not a clip.", "Esse arquivo não é um clipe.").into());
+    }
+    win::recycle(&path)
+}
+
+/// The replays folder and whether it is recording.
+#[tauri::command(async)]
+fn replay_state(app: AppHandle, state: State<replay::Replay>) -> Value {
+    let folder = replay::folder(&Settings::load());
+    let _ = app.asset_protocol_scope().allow_directory(&folder, false);
+    let status = state.status.lock().unwrap().clone();
+    json!({ "list": replay::list(&folder), "status": status, "folder": folder })
+}
+
+#[tauri::command(async)]
+fn replay_windows() -> Vec<win::Window> {
+    win::windows()
+}
+
+/// Sends the preview to the page until `replay_preview_stop`; an empty picture = the window is closed or minimized.
+#[tauri::command(async)]
+fn replay_preview(handle: AppHandle, preview: State<replay::Preview>, to: tauri::ipc::Channel<tauri::ipc::Response>) -> Res<()> {
+    let shown = || handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+    preview.show(shown, move |jpeg| { let _ = to.send(tauri::ipc::Response::new(jpeg)); })
+}
+
+#[tauri::command]
+fn replay_preview_stop(preview: State<replay::Preview>) {
+    preview.stop();
+}
+
+/// Writes the last minutes to a file.
+#[tauri::command(async)]
+fn replay_save(handle: AppHandle) -> Res<PathBuf> {
+    replay::save(&handle, log)
+}
+
+#[tauri::command(async)]
+fn replay_delete(path: PathBuf) -> Res<()> {
+    if !replay::ours(&replay::folder(&Settings::load()), &path) {
+        return Err(tr!("That file is not a replay.", "Esse arquivo não é um replay.").into());
     }
     win::recycle(&path)
 }
@@ -540,6 +597,60 @@ fn drop_download(handle: AppHandle, id: u32) {
     downloads::remove(&handle, id);
 }
 
+// ---------- optimization ----------
+
+/// Event "load" every second while the tab is open; it also comes while CS2 is.
+#[tauri::command]
+fn watch_load(on: bool) {
+    optimize::watch(on);
+}
+
+#[tauri::command]
+async fn clean_ram() -> Res<optimize::Freed> {
+    tauri::async_runtime::spawn_blocking(optimize::clean_ram).await.map_err(err)? // waits for the prompt of Windows
+}
+
+#[tauri::command(async)]
+fn clean_temp() -> optimize::Cleaned {
+    optimize::clean_temp()
+}
+
+#[tauri::command(async)]
+fn bin_size() -> Res<optimize::Bin> {
+    optimize::bin_size()
+}
+
+#[tauri::command(async)]
+fn empty_bin() -> Res<()> {
+    optimize::empty_bin()
+}
+
+#[tauri::command(async)]
+fn old_files(handle: AppHandle, app: State<App>) -> Vec<optimize::Old> {
+    let s = Settings::load();
+    for folder in [clips::folder(&s), replay::folder(&s)] {
+        let _ = handle.asset_protocol_scope().allow_directory(folder, false); // to play them there
+    }
+    optimize::old_files(&s, app.busy.load(Relaxed))
+}
+
+#[tauri::command(async)]
+fn delete_old(handle: AppHandle, app: State<App>, paths: Vec<PathBuf>) -> Res<optimize::Freed> {
+    let out = optimize::delete_old(&Settings::load(), app.busy.load(Relaxed), &paths);
+    let _ = handle.emit("clips", ());
+    out
+}
+
+#[tauri::command(async)]
+fn windows_status() -> optimize::Status {
+    optimize::windows_status()
+}
+
+#[tauri::command]
+fn open_windows_page(page: String) -> Res<()> {
+    optimize::open_windows_page(&page)
+}
+
 fn show(handle: &AppHandle) {
     if let Some(w) = handle.get_window("main") {
         let _ = w.show();
@@ -583,6 +694,9 @@ pub fn main() {
     if args.len() == 3 && args[1] == "--matches" {
         std::process::exit(matches::child(Path::new(&args[2])));
     }
+    if args.len() == 2 && args[1] == "--clean-ram" {
+        std::process::exit(optimize::child());
+    }
     std::panic::set_hook(Box::new(|p| log(&format!("INTERNAL ERROR: {p}"))));
     let mut app = tauri::Builder::default();
     if std::env::var_os("CS2HL_DATA").is_none() { // a test runs next to the user's own
@@ -592,10 +706,14 @@ pub fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(App::default())
         .manage(clips::Clips::default())
+        .manage(replay::Replay::default())
+        .manage(replay::Preview::default())
         .manage(downloads::Downloads::default())
         .setup(|app| {
             tray(app)?;
             let handle = app.handle().clone();
+            replay::run(handle.clone(), log);
+            optimize::run(handle.clone(), log);
             clips::run(handle.clone(), move || handle.state::<App>().busy.load(Relaxed), log);
             Ok(())
         })
@@ -609,7 +727,8 @@ pub fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
+            watch_load, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
