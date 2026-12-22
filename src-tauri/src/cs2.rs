@@ -6,7 +6,8 @@
 //! - cs2_video.txt wins over -windowed: with fullscreen 1 the game minimizes itself when it loses the focus. So it runs
 //!   on a copy of the user's configuration (USRLOCALCSGO), borderless; the real one is never written.
 use crate::config::{app_dir, err, skins_dll, Res, Settings};
-use crate::plan::Job;
+use crate::effects::Big;
+use crate::plan::{Job, Kind};
 use crate::post::{args, command, encoder_args, cancelled};
 use crate::{steam, win};
 use regex::Regex;
@@ -30,6 +31,8 @@ const CVARS: &[(&str, &str)] = &[
 const SKIES: [(&str, &str); 4] = [("sunset", "sky_cbble_sunset"), ("storm", "sky_overcast_01"), ("night", "sky_rain_night_01"), ("blue", "sky_de_vertigo")];
 /// Far things out of focus, in units of the game; the gun, which is near, stays sharp. The pictures of the thumbnails stay sharp, so it is on only while a clip records.
 const FOCUS: [&str; 5] = ["r_dof_override_near_blurry -100", "r_dof_override_near_crisp 0", "r_dof_override_far_crisp 400", "r_dof_override_far_blurry 1200", "r_dof_override 1"];
+/// My kills stay in the kill feed until the round is over: this many times longer than the game keeps them.
+const FEED: &str = "mirv_deathmsg lifetimeMod 100";
 /// Motion blur: CS2 gives this many frames for each one of the clip, and the last `SHUTTER` of them are mixed.
 const BLUR: u32 = 8;
 const SHUTTER: u32 = 3;
@@ -46,6 +49,23 @@ const FULL_HUD: &[(&str, &str)] = &[
 
 fn steam_not_ready() -> &'static str {
     tr!("Steam is not signed in. Sign in to your account in Steam and try again.", "A Steam não está conectada. Entre na sua conta na Steam e tente de novo.")
+}
+
+/// The commands of the free camera of `job`: now, and each at its tick. An opener hands over to my first person at
+/// `arrive`. The new cameras look at me from outside, which my first person would leave out of the picture; not with the
+/// player's HUD (`pov`), which stays locked on the first person.
+fn camera(job: &Job, arrive: i32, pov: bool) -> (Vec<String>, Vec<(i32, String)>) {
+    let opens = job.kind != Kind::Replay;
+    let outside = !pov && job.cine != Some(Big::Path);
+    let mut now: Vec<String> = ["mirv_campath enabled 1", "r_drawviewmodel 0", "cl_drawhud 0"].map(String::from).into();
+    if outside { now.insert(0, "spec_mode 4".into()) }
+    let mut later = vec![];
+    if opens {
+        // back a little before it arrives, or it ends inside my head
+        if outside { later.extend(["spec_mode 1".into(), format!("spec_player {}", job.slot + 1)].map(|c| (arrive - 8, c))) }
+        later.extend(["mirv_campath enabled 0", "r_drawviewmodel 1", "cl_drawhud 1"].map(|c| (arrive, c.into())));
+    }
+    (now, later)
 }
 
 pub type Say<'a> = &'a (dyn Fn(&str) + Sync);
@@ -342,6 +362,7 @@ impl<'a> Session<'a> {
             me.restore.push(("volume".into(), old));
         }
         me.con.send("volume 0");
+        me.con.send(FEED);
         // "hlblur" is for the clips; the pictures, taken with "hl", stay sharp.
         for (name, filter) in [("hl", String::new()), ("hlblur", format!("-vf tmix=frames={SHUTTER},framestep={BLUR} "))] {
             me.con.send(&format!("mirv_streams settings remove {name}"));
@@ -367,6 +388,12 @@ impl<'a> Session<'a> {
         self.con.send("demo_pause");
         self.con.send(&format!("demo_gototick {}", tick.max(0)));
         sleep(3.0); // the seek resets TrueView (and may restore the previous camera), so choose it afterwards
+        // on a busy PC it takes longer, and a player chosen before its end is forgotten
+        let seen = |text: &str| self.con.last(mark, |l| l.contains(text)).is_some();
+        if seen("Demo Skipping: skipping") && !seen("Demo Skipping finished") {
+            self.con.wait_for("Demo Skipping finished", 30.0, mark)?;
+            sleep(1.0);
+        }
         self.con.send(&format!("spec_player {}", slot + 1));
         let want = format!("TrueView active for slot {slot}");
         let t = Instant::now();
@@ -491,9 +518,9 @@ impl<'a> Session<'a> {
         Ok((c[1].parse().map_err(err)?, c[2].parse().map_err(err)?))
     }
 
-    /// Records `job` into `out`; false if CS2 or HLAE didn't deliver the clip. `camera`: the opening's campath, which
+    /// Records `job` into `out`; false if CS2 or HLAE didn't deliver the clip. `points`: its campath, which in an opener
     /// hands over to my first person where it ends.
-    pub fn record(&mut self, job: &Job, out: &Path, camera: Option<&[crate::cine::Point]>) -> Res<bool> {
+    pub fn record(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>) -> Res<bool> {
         if std::mem::replace(&mut self.dirty, job.stop >= job.round_end) {
             // Seeking leaves it there; seeing a round start takes it away.
             self.con.send("demo_pause");
@@ -502,7 +529,14 @@ impl<'a> Session<'a> {
             self.con.send("demo_resume");
             sleep(2.0);
         }
-        self.seek(job.lead, job.slot)?;
+        // no player's HUD in a free camera, which it would hold in the first person
+        let free = job.kind == Kind::Replay && points.is_some();
+        let hud = self.pov_hud;
+        self.pov_hud = hud && !free;
+        let sought = self.seek(job.lead, job.slot);
+        self.pov_hud = hud;
+        sought?;
+        self.con.send("mirv_deathmsg clear"); // what stayed of the clip before
         // The end-of-match screen opens on the very tick of the last kill.
         self.con.send("mirv_panorama panelStyle panelId=EndOfMatch opacity=0");
         // mirv_streams writes video.mp4 + a .wav under <take>/take0000/
@@ -510,26 +544,27 @@ impl<'a> Session<'a> {
         let _ = fs::remove_dir_all(&take);
         fs::create_dir_all(&take).map_err(err)?;
         let mark = self.con.mark();
-        if let Some(points) = camera {
+        if let Some(points) = points {
             let (now, time) = self.demo_time()?;
             let file = take.join("camera.xml");
-            fs::write(&file, crate::cine::xml(points, |t| time + (t - now) as f64 / crate::demo::TICKRATE as f64)).map_err(err)?;
+            // still from the lead on: outside its points a campath does nothing (4 of them, as `xml` takes one in 4)
+            let (first, wait) = (points[0], (points[0].0 - job.lead).max(0));
+            let held: Vec<_> = (0..if wait > 0 { 4 } else { 0 }).map(|i| (job.lead + wait * i / 4, first.1, first.2, first.3)).chain(points.iter().copied()).collect();
+            fs::write(&file, crate::cine::xml(&held, |t| time + (t - now) as f64 / crate::demo::TICKRATE as f64)).map_err(err)?;
             let arrive = points.last().map_or(job.start, |p| p.0);
-            for c in [
-                format!("mirv_campath load \"{}\"", file.display()), "mirv_campath enabled 1".into(), "r_drawviewmodel 0".into(), "cl_drawhud 0".into(),
-            ] {
-                self.con.send(&c);
-            }
+            let (now, later) = camera(job, arrive, self.pov_hud);
+            self.con.send(&format!("mirv_campath load \"{}\"", file.display()));
+            now.iter().for_each(|c| self.con.send(c));
             self.con.send("mirv_cmd clear");
-            for c in ["mirv_campath enabled 0", "r_drawviewmodel 1", "cl_drawhud 1"] {
-                self.con.send(&format!("mirv_cmd addAtTick {arrive} {c}"));
+            for (tick, c) in later {
+                self.con.send(&format!("mirv_cmd addAtTick {tick} {c}"));
             }
         } else {
             self.con.send("mirv_cmd clear");
         }
         self.con.send(&format!("mirv_streams record name \"{}\"", take.display()));
-        // slow motion needs twice the frames
-        self.con.send(&format!("host_framerate {}", self.fps * if job.slow { 2 } else { 1 } * if self.blur { BLUR } else { 1 }));
+        // slow motion needs twice the frames, and a replay as many times as it is slowed
+        self.con.send(&format!("host_framerate {}", self.fps * if job.slow { 2 } else { job.rate() } * if self.blur { BLUR } else { 1 }));
         self.con.send(&format!("mirv_streams record screen settings {}", if self.blur { "hlblur" } else { "hl" }));
         if self.focus {
             FOCUS.iter().for_each(|c| self.con.send(c));
@@ -546,12 +581,12 @@ impl<'a> Session<'a> {
         }
         self.con.send("demo_resume");
         // Normally faster than real time; 10x + margin covers a slow PC.
-        let done = self.con.wait_line(60.0 + 10.0 * (job.stop - job.lead) as f64 / 64.0, mark, |l| l.trim() == "HL_CLIP_DONE");
+        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| l.trim() == "HL_CLIP_DONE");
         for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
-        if camera.is_some() {
-            for c in ["mirv_campath enabled 0", "mirv_campath clear", "r_drawviewmodel 1", "cl_drawhud 1"] {
+        if points.is_some() {
+            for c in ["mirv_campath enabled 0", "mirv_campath clear", "r_drawviewmodel 1", "cl_drawhud 1", "spec_mode 1"] {
                 self.con.send(c);
             }
         }
@@ -620,5 +655,19 @@ mod tests {
         };
         assert_eq!(borderless(&file([1, 1920, 1080, 0, 1, 2]), 1280, 960), file([0, 1280, 960, 1, 0, 2]));
     }
-}
 
+    #[test]
+    fn a_free_camera_gives_the_screen_back() {
+        let info = crate::plan::tests::synthetic();
+        let job = crate::plan::build(&info, &Settings::default(), &Default::default()).me.remove(0);
+        let has = |list: &[String], c: &str| list.iter().any(|x| x == c);
+        // the camera path is as it was: my first person all the time
+        let (now, later) = camera(&Job { cine: Some(Big::Path), ..job.clone() }, 500, false);
+        assert!(!has(&now, "spec_mode 4") && later.len() == 3 && later.iter().all(|c| c.0 == 500));
+        let (now, later) = camera(&Job { cine: Some(Big::Travel), ..job.clone() }, 500, false);
+        assert!(has(&now, "spec_mode 4") && later[1] == (492, "spec_player 2".into()) && later.len() == 5);
+        // a replay never leaves it
+        let (now, later) = camera(&Job { cine: Some(Big::Orbit), kind: Kind::Replay, ..job }, 500, false);
+        assert!(has(&now, "spec_mode 4") && has(&now, "cl_drawhud 0") && has(&now, "r_drawviewmodel 0") && later.is_empty());
+    }
+}
