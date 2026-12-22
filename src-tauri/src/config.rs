@@ -24,9 +24,31 @@ pub struct Settings {
     pub pre: f64,
     pub post: f64,
     pub join_gap: f64,
-    pub order: String, // "auto" | "match" | "best_last"
+    pub order: String, // "auto" | "match" | "best_last"; "custom", never saved, follows `rounds`
+    #[serde(skip_serializing, default)]
+    pub rounds: Vec<i32>, // of this video, as dragged on its page
     pub intro: bool,  // title and numbers over the best round, which opens the video
     pub slowmo: bool, // last kill of a 4K, ACE or clutch
+    // The big effects: how many rounds get each (`effects`).
+    pub auto_effects: bool, // the app chooses the big effects; the counts below are for when it does not
+    pub death_screens: usize,
+    pub camera_paths: usize,
+    pub freezes: usize,
+    pub dives: usize,
+    pub travels: usize,
+    pub dollies: usize,
+    pub xrays: usize,
+    pub orbits: usize,
+    pub bullets: usize,
+    pub angles: usize,
+    pub enemy_replays: usize,
+    pub splits: usize,
+    pub bars: bool, // black bars of cinema while a camera flies into my eyes
+    pub variety_memory: usize, // how many videos back the next one has to differ from; 0 = off
+    pub shake: bool,   // on the shots of the AWP and the Deagle, and on grenades
+    pub counter: bool, // 1K, 2K… in the corner
+    pub whoosh: bool,  // between rounds and with the camera path
+    pub tall: u32, // height of the game in a Short, of its 1920
     pub shorts: usize, // also makes up to 5 vertical videos with the best rounds
     pub music: String, // empty = game sound only
     pub width: u32,
@@ -54,6 +76,8 @@ pub struct Settings {
     pub ffmpeg: String,   // empty = bundled / PATH
     pub cs2_dir: String,  // empty = auto-detect
     pub clips: crate::clips::Options,
+    pub replay: crate::replay::ReplayOptions,
+    pub optimize: crate::optimize::OptimizeOptions,
     pub language: String, // "auto" (as Windows) | "en" | "pt"
     pub theme: String, // "auto" (as Windows) | "light" | "dark"
     pub tray: bool, // closing the window leaves the app by the clock; false = the app ends
@@ -75,8 +99,28 @@ impl Default for Settings {
             post: 2.0,
             join_gap: 3.0,
             order: "auto".into(),
+            rounds: vec![],
             intro: true,
             slowmo: true,
+            auto_effects: true,
+            death_screens: 2,
+            camera_paths: 2,
+            freezes: 0,
+            dives: 0,
+            travels: 0,
+            dollies: 0,
+            xrays: 0,
+            orbits: 0,
+            bullets: 0,
+            angles: 0,
+            enemy_replays: 0,
+            splits: 0,
+            bars: false,
+            variety_memory: 3,
+            shake: false,
+            counter: false,
+            whoosh: false,
+            tall: 1500,
             shorts: 1,
             music: String::new(),
             width: 1920,
@@ -104,6 +148,8 @@ impl Default for Settings {
             ffmpeg: String::new(),
             cs2_dir: String::new(),
             clips: Default::default(),
+            replay: Default::default(),
+            optimize: Default::default(),
             language: "auto".into(),
             theme: "auto".into(),
             tray: true,
@@ -209,8 +255,19 @@ mod tests {
         let s = Settings::parse(r#"{"pre": 3, "fps": "60", "overlay": 1, "zzz": 1, "order": "chrono", "post": 1.5, "recorder": "screen"}"#);
         assert_eq!((s.pre, s.fps, s.post, s.recorder.as_str()), (3.0, 60, 1.5, "hlae"));
         assert_eq!(s.order, "auto");
+        assert_eq!(s.optimize, Default::default()); // a file from before the Optimization tab
+        let s = Settings::parse(r#"{"pre": 3, "optimize": {"clean_ram": true, "gone": 1}}"#);
+        assert!(s.pre == 3.0 && s.optimize.clean_ram);
+        let s = Settings::parse(r#"{"pre": 3, "fps": 60, "optimize": 1}"#);
+        assert_eq!((s.pre, s.optimize.clone()), (3.0, Default::default()));
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());
+        let older = Settings::parse(r#"{"death_screens": 4, "camera_paths": 1}"#);
+        assert_eq!((older.death_screens, older.camera_paths, older.orbits, older.splits, older.bars), (4, 1, 0, 0, false));
         assert_eq!(s.record_size(), (1440, 1080));
+        // a file from before Replay Buffer, and one with only some of its options
+        assert!(s.replay == Default::default() && !s.replay.on);
+        let s = Settings::parse(r#"{"fps": 30, "replay": {"on": true, "minutes": 15}}"#);
+        assert_eq!((s.fps, s.replay.on, s.replay.minutes, s.replay.app.as_str()), (30, true, 15, "Discord.exe"));
         assert_eq!(Settings { width: 2560, height: 1440, ..s.clone() }.record_size(), (1920, 1440));
     }
 }
