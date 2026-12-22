@@ -19,8 +19,8 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
-/// Ids of the running processes called `image` ("cs2.exe").
-pub fn pids(image: &str) -> Vec<u32> {
+/// Id and name of the running processes.
+pub fn processes() -> Vec<(u32, String)> {
     let mut out = vec![];
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
@@ -28,14 +28,17 @@ pub fn pids(image: &str) -> Vec<u32> {
         let mut more = Process32FirstW(snap, &mut e).is_ok();
         while more {
             let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(image) {
-                out.push(e.th32ProcessID);
-            }
+            out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
             more = Process32NextW(snap, &mut e).is_ok();
         }
         let _ = CloseHandle(snap);
     }
     out
+}
+
+/// Ids of the running processes called `image` ("cs2.exe").
+pub fn pids(image: &str) -> Vec<u32> {
+    processes().into_iter().filter(|p| p.1.eq_ignore_ascii_case(image)).map(|p| p.0).collect()
 }
 
 pub fn is_running(image: &str) -> bool {
@@ -66,6 +69,60 @@ pub fn window_of(pid: u32) -> Option<isize> {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut _ as isize));
     }
     (s.window != 0).then_some(s.window)
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct Window {
+    #[serde(skip)]
+    pub window: isize,
+    #[serde(skip)]
+    pub pid: u32,
+    #[serde(skip)]
+    area: i32,
+    pub exe: String,
+    pub title: String,
+}
+
+/// The windows a person sees as open, minimized ones included, the largest first. None of this app nor of the desktop
+/// itself, nor the ones of Store apps: they all belong to one program of Windows, so one could be taken for another.
+pub fn windows() -> Vec<Window> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe extern "system" fn each(w: HWND, to: LPARAM) -> BOOL {
+        let (mut pid, mut r, mut hidden, mut title) = (0, RECT::default(), 0u32, [0; 256]);
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let _ = GetWindowRect(w, &mut r);
+        let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut hidden as *mut _ as _, 4);
+        let tool = GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        if IsWindowVisible(w).as_bool() && hidden == 0 && !tool && pid != std::process::id() && w != GetShellWindow() {
+            let n = GetWindowTextW(w, &mut title) as usize;
+            if n > 0 {
+                let area = (r.right - r.left) * (r.bottom - r.top);
+                (*(to.0 as *mut Vec<Window>)).push(Window { window: w.0 as isize, pid, area, exe: String::new(), title: String::from_utf16_lossy(&title[..n]) });
+            }
+        }
+        true.into()
+    }
+    let mut out: Vec<Window> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    let names: std::collections::HashMap<u32, String> = processes().into_iter().collect();
+    out.retain_mut(|w| names.get(&w.pid).inspect(|n| w.exe.clone_from(n)).is_some_and(|n| !n.eq_ignore_ascii_case("ApplicationFrameHost.exe")));
+    out.sort_by_key(|w| std::cmp::Reverse(w.area));
+    out
+}
+
+/// Open and not minimized: it can be filmed.
+pub fn showing(window: isize) -> bool {
+    let w = HWND(window as _);
+    unsafe { IsWindow(Some(w)).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }
+}
+
+/// The size of what a window shows, without its border.
+pub fn inside(window: isize) -> (i32, i32) {
+    let mut r = RECT::default();
+    let _ = unsafe { GetClientRect(HWND(window as _), &mut r) };
+    (r.right, r.bottom)
 }
 
 pub fn monitor_of(window: isize) -> isize {
@@ -129,6 +186,25 @@ pub struct Contained {
 unsafe impl Send for Contained {}
 
 impl Contained {
+    /// A program already started by this app, to end with it.
+    pub fn adopt(child: &std::process::Child) -> Res<Self> {
+        use std::os::windows::io::AsRawHandle;
+        let me = Self::new()?;
+        unsafe { AssignProcessToJobObject(me.job, HANDLE(child.as_raw_handle())) }.map_err(err)?;
+        Ok(me)
+    }
+
+    fn new() -> Res<Self> {
+        unsafe {
+            let me = Self { job: CreateJobObjectW(None, PCWSTR::null()).map_err(err)?, desktop: None };
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(me.job, JobObjectExtendedLimitInformation, &limits as *const _ as _, size_of_val(&limits) as u32)
+                .map_err(err)?;
+            Ok(me)
+        }
+    }
+
     pub fn launch(args: &[String], cwd: &Path, env: &[(&str, &Path)]) -> Res<Self> {
         let mut cmd = wide(args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
         let mut block: Vec<u16> = std::env::vars_os()
@@ -138,11 +214,7 @@ impl Contained {
             .collect();
         block.push(0);
         unsafe {
-            let mut me = Self { job: CreateJobObjectW(None, PCWSTR::null()).map_err(err)?, desktop: None };
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(me.job, JobObjectExtendedLimitInformation, &limits as *const _ as _, size_of_val(&limits) as u32)
-                .map_err(err)?;
+            let mut me = Self::new()?;
             let mut name = wide("WinSta0\\cs2hl");
             let mut si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             me.desktop = Some(
@@ -218,6 +290,15 @@ mod tests {
         assert_eq!(quote(r"C:\Program Files\"), r#""C:\Program Files\\""#);
         assert_eq!(quote(r#"a "b c""#), r#""a \"b c\"""#);
         assert_eq!(quote(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    /// Reads the list only; an empty one is right where nobody is signed in.
+    #[test]
+    fn windows_that_can_be_chosen() {
+        for w in windows() {
+            assert!(w.pid != std::process::id() && !w.title.is_empty() && !w.exe.is_empty() && !w.exe.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+        }
+        assert!(!showing(0));
     }
 
     #[test]
