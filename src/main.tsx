@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChartNoAxesColumn, Clapperboard, Download as Get, Film, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { ChartNoAxesColumn, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,7 +10,9 @@ import { Downloads } from "./Downloads";
 import icon from "./icon.svg";
 import { Match } from "./Match";
 import { Matches } from "./Matches";
+import { Optimize } from "./Optimize";
 import { Player, type PlayFn, type Playing } from "./Player";
+import { Replay } from "./Replay";
 import { Ring, Run, type RunState } from "./Run";
 import { SettingsPage } from "./SettingsPage";
 import { Skins } from "./Skins";
@@ -30,8 +32,8 @@ const OFFER = {
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "stats" | "skins" | "download" | "settings";
-const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, stats: 0, skins: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
@@ -177,8 +179,10 @@ function App({ first }: { first: Settings }) {
           {tab("matches", ["matches", "match"], tr("Matches", "Partidas"), Clapperboard)}
           {tab("videos", ["videos", "video"], tr("Videos", "Vídeos"), Film, entries?.length)}
           {tab("clips", ["clips"], "Clips", Scissors)}
+          {tab("replay", ["replay"], "Replay Buffer", History)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
           {tab("skins", ["skins"], "Skins", Palette)}
+          {tab("optimize", ["optimize"], tr("Optimization", "Otimização"), Gauge)}
           {tab("download", ["download"], tr("Download music", "Baixar música"), Get)}
           {tab("settings", ["settings"], tr("Settings", "Ajustes"), Gear)}
           <div className="spacer" data-tauri-drag-region />
@@ -207,14 +211,16 @@ function App({ first }: { first: Settings }) {
             {view === "run" && run && (
               <Run run={run} cancel={cancel} back={() => { if (!run.active) setRun(null); go(run.shorts ? "video" : "match"); }} />
             )}
-            {view === "videos" && <Videos entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
+            {view === "videos" && <Videos settings={settings} change={change} entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
             {view === "video" && video && (
               <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, n) => void begin(true, () => api.makeShorts(v, n))} refresh={() => void refresh().catch(fail)} back={() => go("videos")} />
             )}
             {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
-            {view === "clips" && <Clips settings={settings} change={change} play={play} options={() => go("settings")} />}
+            {view === "clips" && <Clips settings={settings} change={change} play={play} />}
+            {view === "replay" && <Replay settings={settings} change={change} play={play} />}
             {view === "stats" && <Stats matches={() => go("matches")} />}
             {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
+            {view === "optimize" && <Optimize settings={settings} change={change} play={play} />}
             {view === "skins" && <Skins settings={settings} change={change} />}
           </motion.div>
         </main>
