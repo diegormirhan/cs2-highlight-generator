@@ -12,11 +12,15 @@ pub fn cancelled() -> &'static str {
     tr!("Canceled. The clips already recorded are kept and will be used next time.", "Cancelado. Os clipes já gravados ficam guardados e serão aproveitados na próxima vez.")
 }
 const ACCENT: &str = "0xFFE11A"; // the yellow of the thumbnails
-/// The game in a vertical video: stretched to 16:9 and larger than the screen, so the sides stay out.
-const TALL: u32 = 1240;
-const TALL_Y: u32 = 440;
+/// Where the game keeps the kill feed (5 lines): x, y, width and height, in parts of the picture.
+const FEED: [f64; 4] = [0.666, 0.069, 0.314, 0.155];
+const FEED_H: u32 = 300; // of a Short: it goes across the top
 const FADE_OUT: f64 = 0.8;
 pub const SLOW: f64 = 0.8; // seconds of game shown at half speed
+pub const FREEZE: f64 = 1.2; // seconds the picture stops for
+const STILL: f64 = 1.0 / 60.0; // of game, stretched to them
+const AFTER: f64 = 0.12; // from the kill to its text, and to the picture stopping: the hit is seen first
+const WHOOSH: f64 = 0.35; // second of its file where it is loudest
 /// A straight cut: the fade of the pictures is too short to be seen. Inside a round, as a fade would slow it down.
 pub const CUT: f64 = 0.04;
 
@@ -138,6 +142,11 @@ pub fn slow_part(c: &Clip, k: f64) -> (f64, f64) {
     ((k - c.from - 0.2).max(0.0), (k - c.from + SLOW - 0.2).min(c.to - c.from))
 }
 
+/// The part of the clip the picture stops at, after `c.from`.
+pub fn freeze_part(c: &Clip) -> Option<(f64, f64)> {
+    c.kills.last().filter(|_| c.freeze).map(|k| k - c.from + AFTER).filter(|a| a + STILL <= c.to - c.from).map(|a| (a, a + STILL))
+}
+
 /// drawtext filters; each string goes to its own file (textfile= avoids escaping player names).
 struct Text<'a> {
     dir: &'a Path,
@@ -197,10 +206,9 @@ impl<'a> Text<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Clip {
     pub path: PathBuf,
-    pub title: String, // over a vertical video
     pub enemy: bool,   // seen by an enemy: in washed out colors
     pub from: f64,     // part of the file used, in seconds
     pub to: f64,
@@ -212,6 +220,14 @@ pub struct Clip {
     pub least: (f64, f64), // seconds always left before the first kill and after the last one
     pub round: i32,
     pub weight: f64, // how good the round is, from 0 to 1
+    pub hard: Vec<f64>, // the kills that shake the picture
+    pub nth: usize, // kills of the round before the ones here
+    pub count: bool, // mine, for the counter
+    pub cine: Option<f64>, // a camera opens it, and is in my eyes at this second of the file
+    pub rate: u32, // a kill shown again: all of it this many times slower
+    pub beside: Option<PathBuf>, // the same seconds as the victim of the last kill saw them, for the split screen
+    pub word: Option<(f64, String)>, // (its last kill, text over it)
+    pub freeze: bool, // the picture stops at the last kill
 }
 
 impl Clip {
@@ -220,22 +236,28 @@ impl Clip {
         self.card.map(|c| c.0.max(self.from + 0.3).min(self.kills[0] - CARD - 0.3).max(self.from))
     }
 
+    /// How many times longer than recorded it is shown, outside of its slow moments.
+    pub fn pace(&self) -> f64 {
+        self.rate.max(1) as f64
+    }
+
     /// The used part as stretches (from, to, factor), in seconds after `self.from`.
     fn pieces(&self) -> Vec<(f64, f64, f64)> {
         let mut marks: Vec<(f64, f64, f64)> = self.bends.iter().map(|b| (b.0 - self.from, b.1 - self.from, b.2)).collect();
         marks.extend(self.slow.map(|k| slow_part(self, k)).map(|(a, b)| (a, b, 2.0)));
+        marks.extend(freeze_part(self).map(|(a, b)| (a, b, 1.0 + FREEZE / STILL)));
         marks.extend(self.card_at().map(|a| (a - self.from, a - self.from + CARD, 2.0)));
         marks.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (mut out, mut at) = (vec![], 0.0);
         for (a, b, factor) in marks {
             if a > at {
-                out.push((at, a, 1.0));
+                out.push((at, a, self.pace()));
             }
             out.push((a, b, factor));
             at = b;
         }
         if self.to - self.from > at {
-            out.push((at, self.to - self.from, 1.0));
+            out.push((at, self.to - self.from, self.pace()));
         }
         out
     }
@@ -249,14 +271,21 @@ impl Clip {
     pub fn length(&self) -> f64 {
         self.shown(self.to)
     }
+
+    /// Seconds of the video, after the start of the clip, with the screen split: around the last kill, after the one before it.
+    fn duel(&self) -> Option<(f64, f64)> {
+        let (k, before) = (*self.kills.last()?, self.kills.iter().rev().nth(1).map_or(0.0, |k| k + 0.3));
+        Some((self.shown((k - 1.6).max(before)), self.shown((k + 0.4).min(self.to)))) // then the victim only sees the death screen
+    }
 }
 
 #[derive(Default)]
 pub struct Edit<'a> {
     pub clips: Vec<Clip>,
-    pub lines: Option<[String; 2]>, // title and a smaller line over the first seconds; always on in a vertical video
+    pub lines: Option<[String; 2]>, // title and a smaller line over the first seconds; not in a vertical video
     pub vertical: bool,
     pub music: Option<&'a Music>,
+    pub vary: Option<u32>, // the zoom of each kill changes with it
 }
 
 /// Seconds that each clip fades in over the one before it.
@@ -264,14 +293,13 @@ pub fn fades(clips: &[Clip], xf: f64) -> Vec<f64> {
     (0..clips.len()).map(|i| if i == 0 { 0.0 } else if clips[i].round == clips[i - 1].round { CUT } else { xf.max(CUT) }).collect()
 }
 
-/// Second of the video of every kill.
-fn kills(clips: &[Clip], fades: &[f64]) -> Vec<f64> {
-    let mut start = 0.0;
-    clips.iter().zip(fades).flat_map(|(c, fade)| {
-        start -= fade;
-        let from = start;
-        start += c.length();
-        c.kills.iter().map(move |k| from + c.shown(*k))
+/// Second of the video where each clip starts.
+fn starts(clips: &[Clip], fades: &[f64]) -> Vec<f64> {
+    let mut end = 0.0;
+    clips.iter().zip(fades).map(|(c, fade)| {
+        let start = end - fade;
+        end = start + c.length();
+        start
     }).collect()
 }
 
@@ -309,12 +337,15 @@ pub fn filter(name: &str) -> &'static str {
 }
 
 pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out: &Path, cancel: &AtomicBool) -> Res<()> {
-    let Edit { mut clips, lines, vertical, music } = edit;
+    let Edit { mut clips, lines, vertical, music, vary } = edit;
     let tmp = tempfile::tempdir().map_err(err)?;
     let mut text = Text::new(tmp.path());
     let fps = s.fps;
-    let (w, h) = if vertical { (1080, TALL) } else { (s.width, s.height) }; // the game's picture
-    let fill = if vertical { format!("scale={}:{h}:out_range=tv,crop={w}:{h}", (TALL * 16 / 9 + 1) & !1) } else { format!("scale={w}:{h}:out_range=tv") };
+    // In a vertical video the game is stretched to 16:9 and larger than the screen, so the sides stay out.
+    let tall = s.tall.clamp(1240, 1920) & !1;
+    let tall_y = (1920 - tall) * 5 / 7;
+    let (w, h) = if vertical { (1080, tall) } else { (s.width, s.height) }; // the game's picture
+    let fill = if vertical { format!("scale={}:{h}:out_range=tv,crop={w}:{h}", (tall * 16 / 9 + 1) & !1) } else { format!("scale={w}:{h}:out_range=tv") };
     let sounds = clips.iter().map(|c| probe(ffmpeg, &c.path)).collect::<Res<Vec<_>>>()?;
     for (c, (d, _)) in clips.iter_mut().zip(&sounds) {
         c.to = c.to.min(*d);
@@ -327,7 +358,9 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
     if let (Some(_), false, Some(k)) = (&lines, vertical, clips[0].kills.first().copied()) {
         if let Some(card) = &mut clips[0].card { card.0 = k } // as late as it can be: the title comes first
     }
-    let hits = kills(&clips, &fades);
+    let starts = starts(&clips, &fades);
+    let hits: Vec<f64> = clips.iter().zip(&starts).flat_map(|(c, at)| c.kills.iter().map(move |k| at + c.shown(*k))).collect();
+    let mut nth_kill = 0;
     let durs: Vec<f64> = clips.iter().map(Clip::length).collect();
     let (mut inputs, mut graph, mut n_in): (Vec<String>, Vec<String>, usize) = (vec![], vec![], 0);
     let mut input = |args: Vec<String>| {
@@ -338,7 +371,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
 
     for (i, (c, (_, audio))) in clips.iter().zip(&sounds).enumerate() {
         let part = args!["-ss", format!("{:.3}", c.from), "-t", format!("{:.3}", c.to - c.from)];
-        let vi = input([part, args!["-i", c.path.display()]].concat());
+        let vi = input([part.clone(), args!["-i", c.path.display()]].concat());
         // silence so concat/xfade line up
         let ai = if *audio { vi } else { input(args!["-f", "lavfi", "-t", format!("{:.3}", c.to - c.from), "-i", "anullsrc=r=48000:cl=stereo"]) };
         let mut f = vec!["setpts=PTS-STARTPTS".to_string()];
@@ -357,18 +390,25 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             sound += &format!(",asplit={}{};", pieces.len(), names("i"));
             for (k, (a, b, factor)) in pieces.iter().enumerate() {
                 // deep sound in slow motion, the same pitch elsewhere
-                let speed = match *factor { 1.0 => String::new(), 2.0 => ",asetrate=24000,aresample=48000".into(), x => format!(",atempo={:.5}", 1.0 / x) };
+                let speed = match *factor { 1.0 => String::new(), x if x > 9.0 => ",volume=0".into(), x if x >= 2.0 => format!(",asetrate={:.0},aresample=48000", 48000.0 / x), x => format!(",atempo={:.5}", 1.0 / x) };
                 let long = (b - a) * factor;
                 sound += &format!("[s{i}i{k}]atrim={a:.4}:{b:.4},asetpts=PTS-STARTPTS{speed},apad=whole_dur={long:.4},atrim=end={long:.4}[s{i}o{k}];");
             }
             sound += &format!("{}concat=n={}:v=0:a=1", names("o"), pieces.len());
+        }
+        let time = f.join(",");
+        if vertical {
+            let [x, y, fw, fh] = FEED;
+            f.push(format!("fps={fps},split[z{i}][y{i}];[y{i}]crop=iw*{fw}:ih*{fh}:iw*{x}:ih*{y},scale=1080:{FEED_H}:out_range=tv,setsar=1,eq=saturation={},format=yuv420p[feed{i}];[z{i}]null", s.saturation));
         }
         f.push(format!("fps={fps},{fill},setsar=1,format=yuv420p,settb=AVTB"));
         // A small push towards the crosshair with each kill, and a longer one while slow motion lasts.
         let t = format!("in/{fps}");
         let (mut zoom, mut when) = (vec![], vec![]);
         for k in c.kills.iter().map(|k| c.shown(*k)) {
-            zoom.push(format!("0.03*between({t},{0:.3},{1:.3})*clip(({t}-{0:.3})/0.05,0,1)*exp(({k:.3}-{t})*5)*clip(({1:.3}-{t})/0.2,0,1)", k - 0.05, k + 0.6));
+            nth_kill += 1;
+            let much = 0.03 + vary.map_or(0.0, |v| 0.01 * crate::card::noise(v.wrapping_mul(997).wrapping_add(nth_kill)));
+            zoom.push(format!("{much:.4}*between({t},{0:.3},{1:.3})*clip(({t}-{0:.3})/0.05,0,1)*exp(({k:.3}-{t})*5)*clip(({1:.3}-{t})/0.2,0,1)", k - 0.05, k + 0.6));
             when.push(format!("between(t,{:.3},{:.3})", k - 0.05, k + 0.6));
         }
         if let Some((a, b)) = c.slow.map(|k| slow_part(c, k)) {
@@ -376,10 +416,17 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             zoom.push(format!("0.055*clip(({t}-{a:.3})/0.35,0,1)*clip(({end:.3}-{t})/0.45,0,1)"));
             when.push(format!("between(t,{a:.3},{end:.3})"));
         }
+        let (mut dx, mut dy) = (String::from("0"), String::from("0"));
+        for k in c.hard.iter().filter(|k| s.shake && c.kills.contains(k)).map(|k| c.shown(*k)) {
+            let push = format!("between({t},{k:.3},{:.3})*exp(({k:.3}-{t})*9)", k + 0.5);
+            zoom.push(format!("0.012*{push}")); // room for the picture to move in
+            dx += &format!("+0.01*sin(({t}-{k:.3})*95)*{push}");
+            dy += &format!("+0.01*cos(({t}-{k:.3})*78)*{push}");
+        }
         if !zoom.is_empty() {
             let z = format!("({})", zoom.join("+"));
             f.push(format!(
-                "perspective=x0='W*{z}':y0='H*{z}':x1='W-W*{z}':y1='H*{z}':x2='W*{z}':y2='H-H*{z}':x3='W-W*{z}':y3='H-H*{z}'\
+                "perspective=x0='W*({z}+{dx})':y0='H*({z}+{dy})':x1='W-W*({z}-({dx}))':y1='H*({z}+{dy})':x2='W*({z}+{dx})':y2='H-H*({z}-({dy}))':x3='W-W*({z}-({dx}))':y3='H-H*({z}-({dy}))'\
                  :eval=frame:enable='{}'", when.join("+")
             ));
         }
@@ -387,23 +434,53 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         if saturation != 1.0 || !s.filter.is_empty() {
             f.push(format!("eq=saturation={saturation}{},format=yuv420p", filter(&s.filter))); // game footage only, not the graphics
         }
+        if let (false, Some(path), Some((a, b))) = (vertical, &c.beside, c.duel()) {
+            // the middle of each picture, where the crosshair is, with a line between them; only my sound
+            let bi = input([part.clone(), args!["-i", path.display()]].concat());
+            let half = format!("crop={}:{h}", w / 2);
+            f.push(format!(
+                "split[l{i}][j{i}];[l{i}]{half}[l{i}a];[{bi}:v]{time},fps={fps},{fill},setsar=1,format=yuv420p,settb=AVTB,eq=saturation={}{},format=yuv420p,{half}[r{i}];\
+                 [l{i}a][r{i}]hstack,drawbox=x=iw/2-2:w=4:h=ih:c=black:t=fill[p{i}];[j{i}][p{i}]overlay=enable='between(t,{a:.3},{b:.3})',format=yuv420p", s.saturation * 0.5, filter(&s.filter)
+            ));
+        }
+        if let (true, false, Some(end)) = (s.bars, vertical, c.cine.map(|t| c.shown(t)).filter(|t| *t > 0.0)) {
+            // cinema's 2.39:1 while the camera flies
+            let bar = (h.saturating_sub((w as f64 / 2.39) as u32) / 2) & !1;
+            if bar > 0 {
+                let bi = input(args!["-f", "lavfi", "-i", format!("color=black:s={w}x{bar}:r={fps}:d={:.3}", end + 0.1)]);
+                let out = format!("(1-pow(clip(t/0.45,0,1)*clip(({end:.3}-t)/0.35,0,1),0.5))*{bar}"); // how much of them is out of the screen
+                f.push(format!(
+                    "null[bar{i}];[{bi}:v]split[up{i}][down{i}];[bar{i}][up{i}]overlay=0:'-{out}':eof_action=pass:enable='lt(t,{end:.3})'[half{i}];\
+                     [half{i}][down{i}]overlay=0:'H-h+{out}':eof_action=pass:enable='lt(t,{end:.3})',format=yuv420p"
+                ));
+            }
+        }
+        if s.counter && c.count {
+            // the big text of the last kill says the same
+            for (n, k) in c.kills.iter().enumerate().filter(|k| c.word.as_ref().is_none_or(|w| w.0 != *k.1)) {
+                let (a, b) = (c.shown(*k), c.kills.get(n + 1).map_or(c.length(), |k| c.shown(*k)).min(c.shown(*k) + 2.5));
+                let label = match c.nth + n + 1 { 5 => "ACE".into(), n => format!("{n}K") };
+                let size = format!("'h/13*(1+0.7*exp(({a:.3}-t)*9))'"); // lands with the kill
+                f.push(text.draw(&label, Face::Anton, [&size, "w*0.045", "h*0.74-th/2", ACCENT], (a - 0.2, b), 1.0)? + &format!(":enable='between(t,{a:.3},{b:.3})'"));
+            }
+        }
         if vertical {
             f.push(format!(
                 "split[g{i}][b{i}];[b{i}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=14,eq=brightness=-0.12,\
-                 scale=1080:1920[c{i}];[c{i}][g{i}]overlay=0:{TALL_Y},format=yuv420p"
+                 scale=1080:1920[c{i}];[c{i}][g{i}]overlay=0:{tall_y}[d{i}];\
+                 [d{i}][feed{i}]overlay=0:0:enable='gte(t,{:.3})',format=yuv420p", c.kills.first().map_or(1e6, |k| c.shown(*k))
             ));
-            if !c.title.is_empty() {
-                let size: usize = (2500 / c.title.chars().count()).min(210); // fits the width
-                f.push(text.draw(&c.title, Face::Anton, [&size.to_string(), "(w-tw)/2", "330-th", ACCENT], (-1.0, 1e6), 1.0)?);
-            }
         }
-        if let (Some(at), Some((_, enemies))) = (c.card_at(), c.card) {
-            // the game darkens and slows down, the text slams in with a deep hit
-            let (a, b) = (c.shown(at), c.shown(at) + crate::card::SECONDS);
+        let mut cards: Vec<(f64, String)> = c.card_at().zip(c.card).map(|(at, (_, n))| (c.shown(at), format!("1x{n}"))).into_iter().collect();
+        cards.extend(c.word.iter().filter(|w| !w.1.is_empty()).map(|w| (c.shown(w.0) + AFTER, w.1.clone())));
+        for (n, (a, label)) in cards.into_iter().enumerate() {
+            // the game darkens, slowed down or stopped, and the text slams in with a deep hit
+            let b = a + crate::card::SECONDS;
+            let i = format!("{i}_{n}");
             let (cw, ch) = if vertical { (1080, 1920) } else { (w as usize, h as usize) };
-            let file = tmp.path().join(format!("card{enemies}.mov"));
+            let file = tmp.path().join(format!("card{label}.mov"));
             if !file.exists() {
-                crate::card::make(ffmpeg, &text.font_file(Face::Anton)?, &format!("1x{enemies}"), cw, ch, fps, &file)?;
+                crate::card::make(ffmpeg, &text.font_file(Face::Anton)?, &label, cw, ch, fps, &file)?;
             }
             let ci = input(args!["-i", file.display()]);
             f.push(format!(
@@ -452,6 +529,24 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             (v, a) = (nv, na);
         }
     }
+    let mut heard = "ac";
+    if s.whoosh {
+        let mut at: Vec<f64> = (1..n).filter(|i| clips[*i].round != clips[i - 1].round).map(|i| starts[i] + fades[i] / 2.0).collect();
+        let fly = (crate::cine::LEAVE - crate::cine::ARRIVE) as f64 / 2.0 / crate::demo::TICKRATE as f64; // before it is in my eyes
+        at.extend(clips.iter().zip(&starts).filter_map(|(c, at)| Some(at + c.shown(c.cine? - fly))));
+        let file = tmp.path().join("whoosh.wav");
+        std::fs::write(&file, include_bytes!("../sounds/whoosh.wav")).map_err(err)?;
+        let mut all = String::from("[ac]");
+        for (j, t) in at.iter().enumerate() {
+            let (wi, ms) = (input(args!["-i", file.display()]), ((t - WHOOSH).max(0.0) * 1000.0) as i64);
+            graph.push(format!("[{wi}:a]volume=0.6,adelay={ms}|{ms}[w{j}]"));
+            all += &format!("[w{j}]");
+        }
+        if !at.is_empty() {
+            graph.push(format!("{all}amix=inputs={}:duration=first:normalize=0[aw]", at.len() + 1));
+            heard = "aw";
+        }
+    }
     let mut joined = "vc";
     if ["rain", "snow"].contains(&s.weather.as_str()) {
         let (cw, ch) = if vertical { (1080, 1920) } else { (w, h) };
@@ -463,17 +558,8 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
     }
     let total = durs.iter().sum::<f64>() - fades.iter().sum::<f64>();
     let fo = (total - FADE_OUT).max(0.0);
-    if vertical {
-        let mut f = vec![];
-        if let Some([_, who]) = &lines {
-            f.push(text.draw(who, Face::Bold, [&(1500 / who.chars().count().max(1)).min(50).to_string(), "(w-tw)/2", "362", "white"], (0.0, 1e6), 1.0)?);
-        }
-        graph.push(format!("[{joined}]{}[vt]", if f.is_empty() { "null".into() } else { f.join(",") }));
-    } else {
-        graph.push(format!("[{joined}]null[vt]"));
-    }
     graph.push(format!(
-        "[vt]fade=t=in:d=0.2,fade=t=out:st={fo:.3}:d={FADE_OUT},\
+        "[{joined}]fade=t=in:d=0.2,fade=t=out:st={fo:.3}:d={FADE_OUT},\
          setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vo]"
     ));
     let loud = |level: i32| if s.normalize_audio { format!("loudnorm=I={level}:TP=-1.5:LRA=11,") } else { String::new() };
@@ -487,7 +573,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             graph.push(format!("[{mi}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[m{j}]", from - a, from + b));
             song = if j == 0 { "[m0]".into() } else { graph.push(format!("{song}[m{j}]acrossfade=d={BLEND}[n{j}]")); format!("[n{j}]") };
         }
-        graph.push(format!("[ac]{}aresample=48000,asplit[game][key]", loud(-18)));
+        graph.push(format!("[{heard}]{}aresample=48000,asplit[game][key]", loud(-18)));
         graph.push(format!(
             "{song}asetnsamples=240,\
              {}[song];\
@@ -495,7 +581,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
              [game][low]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.84:level=0[mix]", swell(m.gain, &hits)
         ));
     }
-    let (from, loud) = if music.is_some() { ("mix", String::new()) } else { ("ac", loud(-14)) };
+    let (from, loud) = if music.is_some() { ("mix", String::new()) } else { (heard, loud(-14)) };
     graph.push(format!("[{from}]{loud}aresample=48000,afade=t=in:d=0.3,afade=t=out:st={fo:.3}:d={FADE_OUT}[aout]"));
 
     let script = tmp.path().join("graph.txt");
@@ -534,11 +620,18 @@ pub mod tests {
         assert!(run(ff, &a, &AtomicBool::new(false)).unwrap().0);
     }
 
+    #[test]
+    fn the_picture_stops_after_the_last_kill() {
+        let c = Clip { from: 1.0, to: 6.0, kills: vec![2.0, 4.0], freeze: true, ..Default::default() };
+        assert!((c.length() - 5.0 - FREEZE).abs() < 1e-6 && (c.shown(4.0) - 3.0).abs() < 1e-6);
+        assert!((c.shown(4.0 + AFTER + STILL) - 3.0 - AFTER - STILL - FREEZE).abs() < 1e-6);
+    }
+
     /// The opening's camera starts after it became 1 against N: the text comes in with the clip, and never on a kill.
     #[test]
     fn the_clutch_text_is_always_shown() {
         for (card, from) in [(-0.6, 0.0), (1.0, 2.0), (1.5, 0.5), (9.0, 0.5)] {
-            let c = Clip { path: "x".into(), title: String::new(), enemy: false, from, to: 8.0, kills: vec![4.0], slow: Some(4.0), bends: vec![], card: Some((card, 3)), least: (1.0, 0.6), round: 1, weight: 1.0 };
+            let c = Clip { path: "x".into(), from, to: 8.0, kills: vec![4.0], slow: Some(4.0), card: Some((card, 3)), ..Default::default() };
             let at = c.card_at().unwrap();
             assert!(at >= from && at + CARD < 4.0 - 0.2, "{card}: {at}");
             assert!((c.shown(4.0) - (4.0 - from + CARD + 0.2)).abs() < 1e-6, "its slow moment and the kill's");
@@ -569,7 +662,7 @@ pub mod tests {
         let make = args!["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=640x360:r=60:d=9", "-f", "lavfi", "-i", format!("aevalsrc='sin(6000*t)*({})':d=9", on("t")),
             "-vf", format!("drawbox=c=white:t=fill:enable='{}'", on("t")), "-pix_fmt", "yuv420p", a.display()];
         assert!(run(&ff, &make, &AtomicBool::new(false)).unwrap().0);
-        let c = Clip { path: a, title: String::new(), enemy: false, from: 0.4, to: 8.5, kills: vec![2.0, 4.7, 7.1], slow: Some(7.1), bends: vec![(2.3, 4.55, 1.12), (5.0, 6.9, 0.87)], card: None, least: (0.0, 0.0), round: 1, weight: 1.0 };
+        let c = Clip { path: a, from: 0.4, to: 8.5, kills: vec![2.0, 4.7, 7.1], slow: Some(7.1), bends: vec![(2.3, 4.55, 1.12), (5.0, 6.9, 0.87)], round: 1, weight: 1.0, ..Default::default() };
         compile_video(&s, &ff, &pick_encoder(&ff, "h264_amf"), Edit { clips: vec![c.clone()], ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
         let starts = |filter: &str, what: &str| -> Vec<f64> {
             let log = run(&ff, &args!["-i", out.display(), "-filter_complex", filter, "-f", "null", "-"], &AtomicBool::new(false)).unwrap().1;
@@ -583,6 +676,80 @@ pub mod tests {
         }
     }
 
+    /// The brightness (0 to 255) of a part of the picture at `t` s; `at`: x, y, width and height.
+    fn gray(ff: &Path, video: &Path, t: f64, at: [u32; 4]) -> f64 {
+        let [x, y, w, h] = at;
+        let a = args!["-v", "error", "-ss", format!("{t:.3}"), "-i", video.display(), "-frames:v", "1", "-vf", format!("crop={w}:{h}:{x}:{y},format=gray"), "-f", "rawvideo", "-"];
+        let px = command(ff).args(a).output().unwrap().stdout;
+        assert!(!px.is_empty());
+        px.iter().map(|p| *p as f64).sum::<f64>() / px.len() as f64
+    }
+
+    /// My white picture and the enemy's dark one share the screen around the last kill, also in slow motion; my sound stays.
+    #[test]
+    fn the_screen_splits_at_the_last_kill() {
+        let s = Settings { width: 640, height: 360, fps: 30, bitrate: "4M".into(), saturation: 1.0, normalize_audio: false, crossfade: 0.0, ..Default::default() };
+        let (ff, d) = (s.ffmpeg_path().unwrap(), tempfile::tempdir().unwrap());
+        let (mine, his, out) = (d.path().join("mine.mp4"), d.path().join("his.mp4"), d.path().join("out.mp4"));
+        for (file, color) in [(&mine, "white"), (&his, "0x404040")] {
+            let a = args!["-v", "error", "-y", "-f", "lavfi", "-i", format!("color={color}:s=640x480:r=60:d=7"), "-f", "lavfi", "-i", "sine=d=7", "-pix_fmt", "yuv420p", "-shortest", file.display()];
+            assert!(run(&ff, &a, &AtomicBool::new(false)).unwrap().0);
+        }
+        let c = Clip { path: mine, beside: Some(his), from: 0.5, to: 6.5, kills: vec![2.0, 5.0], slow: Some(5.0), ..Default::default() };
+        let (a, b) = c.duel().unwrap();
+        assert!((a - 2.9).abs() < 1e-6 && (b - 5.5).abs() < 1e-6, "{a} {b}");
+        compile_video(&s, &ff, "libx264", Edit { clips: vec![c.clone()], ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+        let (left, right) = ([40, 100, 200, 100], [400, 100, 200, 100]);
+        for (t, split) in [(a - 0.3, false), (a + 0.3, true), (b - 0.2, true), (b + 0.2, false)] {
+            assert!(gray(&ff, &out, t, left) > 200.0, "mine at {t}");
+            assert_eq!(gray(&ff, &out, t, right) < 100.0, split, "his at {t}");
+        }
+        let (dur, audio) = probe(&ff, &out).unwrap();
+        assert!(audio && (dur - c.length()).abs() < 0.1, "{dur} {}", c.length());
+        // two kills close together: the screen splits only after the first
+        assert!(Clip { kills: vec![4.6, 5.0], slow: None, ..c }.duel().unwrap().0 > 4.3);
+    }
+
+    /// A kill shown again 4 times slower, from a clip with 4 times the frames: the right length, sound, and no frame twice.
+    #[test]
+    fn a_replay_is_slow_without_repeated_frames() {
+        let s = Settings { width: 640, height: 360, fps: 30, bitrate: "8M".into(), saturation: 1.0, normalize_audio: false, crossfade: 0.0, ..Default::default() };
+        let (ff, d) = (s.ffmpeg_path().unwrap(), tempfile::tempdir().unwrap());
+        let (file, out) = (d.path().join("a.mp4"), d.path().join("out.mp4"));
+        // a ramp that moves by several pixels with every frame
+        let a = args!["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=640x360:r=120:d=1,format=gray,geq=lum='mod(X*2+N*24,256)'", "-f", "lavfi", "-i", "sine=d=1", "-pix_fmt", "yuv420p", file.display()];
+        assert!(run(&ff, &a, &AtomicBool::new(false)).unwrap().0);
+        let frozen = |rate: u32| {
+            let c = Clip { path: file.clone(), to: 1.0, kills: vec![0.6], rate, ..Default::default() };
+            assert!((c.length() - rate as f64).abs() < 1e-6 && (c.shown(0.6) - 0.6 * rate as f64).abs() < 1e-6);
+            compile_video(&s, &ff, "libx264", Edit { clips: vec![c], ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+            let (dur, audio) = probe(&ff, &out).unwrap();
+            assert!(audio && (dur - rate as f64).abs() < 0.1, "{dur}");
+            // without the fades of the video, where everything is black
+            let log = run(&ff, &args!["-ss", "0.3", "-t", rate as f64 - 1.3, "-i", out.display(), "-vf", "mpdecimate=max=0", "-f", "null", "-"], &AtomicBool::new(false)).unwrap().1;
+            let left: f64 = log.rsplit("frame=").next().unwrap().split_whitespace().next().unwrap().parse().unwrap();
+            left / ((rate as f64 - 1.3) * 30.0)
+        };
+        assert!(frozen(4) > 0.95);
+        assert!(frozen(8) < 0.6, "with too few frames this check does see the repeated ones");
+    }
+
+    #[test]
+    fn bars_only_while_the_camera_flies() {
+        let s = Settings { width: 640, height: 360, fps: 30, bitrate: "4M".into(), saturation: 1.0, normalize_audio: false, bars: true, ..Default::default() };
+        let (ff, d) = (s.ffmpeg_path().unwrap(), tempfile::tempdir().unwrap());
+        let (file, out) = (d.path().join("a.mp4"), d.path().join("out.mp4"));
+        assert!(run(&ff, &args!["-v", "error", "-y", "-f", "lavfi", "-i", "color=white:s=640x360:r=30:d=5", "-pix_fmt", "yuv420p", file.display()], &AtomicBool::new(false)).unwrap().0);
+        let c = Clip { path: file, to: 5.0, kills: vec![3.0], cine: Some(2.0), ..Default::default() };
+        let edge = |s: &Settings, t: f64| -> [bool; 3] {
+            compile_video(s, &ff, "libx264", Edit { clips: vec![c.clone()], ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+            [4, 170, 336].map(|y| gray(&ff, &out, t, [100, y, 400, 20]) < 60.0)
+        };
+        assert_eq!(edge(&s, 1.0), [true, false, true]);
+        assert_eq!(edge(&s, 2.3), [false; 3]);
+        assert_eq!(edge(&Settings { bars: false, ..s.clone() }, 1.0), [false; 3]);
+    }
+
     #[test]
     fn joins_and_stretches() {
         let s = Settings { width: 1280, height: 720, fps: 30, bitrate: "8M".into(), crossfade: 0.5, ..Default::default() };
@@ -591,11 +758,11 @@ pub mod tests {
         let (a, b, out) = (d.path().join("a b.mp4"), d.path().join("c.mp4"), d.path().join("final.mp4"));
         make(&ff, &a, "640x360", 3.0, true);
         make(&ff, &b, "1280x960", 2.0, false); // 4:3 recording, silent
-        let clip = |p: &Path, t: &str, slow: Option<f64>| Clip { bends: vec![], card: None, path: p.into(), title: t.into(), enemy: false, from: 0.0, to: 9.0, kills: std::iter::once(1.0).chain(slow).collect(), slow, least: (0.4, 0.4), round: 1, weight: 1.0 };
-        let clips: Vec<Clip> = [clip(&a, "POV: it's 100% ok 😀 名前", Some(1.5)), clip(&b, "", None)].into_iter().enumerate().map(|(i, c)| Clip { round: i as i32, ..c }).collect();
+        let clip = |p: &Path, slow: Option<f64>| Clip { path: p.into(), to: 9.0, kills: std::iter::once(1.0).chain(slow).collect(), slow, least: (0.4, 0.4), weight: 1.0, ..Default::default() };
+        let clips: Vec<Clip> = [clip(&a, Some(1.5)), clip(&b, None)].into_iter().enumerate().map(|(i, c)| Clip { round: i as i32, ..c }).collect();
         let enc = pick_encoder(&ff, "h264_amf");
         let go = |s: &Settings, e: Edit| compile_video(s, &ff, &enc, Edit { clips: clips.to_vec(), ..e }, &out, &AtomicBool::new(false));
-        let lines = || Some(["Eu - BEST Mirage PLAYS".into(), "4 kills".into()]);
+        let lines = || Some(["Eu - BEST Mirage PLAYS".into(), "it's 100% ok 😀 名前".into()]);
         go(&s, Edit { lines: lines(), ..Default::default() }).unwrap();
         let (dur, audio) = probe(&ff, &out).unwrap();
         assert!(audio && (dur - 5.3).abs() < 0.2, "{dur}"); // clips + slow motion - crossfade
@@ -616,6 +783,16 @@ pub mod tests {
         assert!(Music::load(&ff, &out.with_extension("txt")).is_err());
         for (filter, weather, vertical) in [("cinema", "rain", false), ("noir", "snow", true), ("warm", "", false), ("cold", "", false)] {
             go(&Settings { filter: filter.into(), weather: weather.into(), ..s.clone() }, Edit { vertical, ..Default::default() }).unwrap();
+        }
+        // Every small effect at once, with the picture stopped at the last kill of the first clip.
+        let all = Settings { shake: true, counter: true, whoosh: true, crossfade: 0.0, ..s.clone() };
+        for vertical in [false, true] {
+            let mut clips = clips.clone();
+            let c = &mut clips[0];
+            (c.freeze, c.slow, c.count, c.nth, c.cine, c.hard, c.word) = (true, None, true, 3, Some(0.8), c.kills.clone(), Some((1.5, "ACE".into())));
+            compile_video(&all, &ff, &enc, Edit { clips, vertical, vary: Some(3), ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+            let dur = probe(&ff, &out).unwrap().0;
+            assert!((dur - (5.0 + FREEZE - CUT)).abs() < 0.2, "{dur}");
         }
         let stop = compile_video(&s, &ff, &enc, Edit { clips: clips.to_vec(), ..Default::default() }, &out, &AtomicBool::new(true));
         assert_eq!(stop.unwrap_err(), cancelled());
