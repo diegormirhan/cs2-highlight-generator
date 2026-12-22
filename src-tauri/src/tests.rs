@@ -50,14 +50,14 @@ fn impact() {
 
 /// Records clips with the real CS2, hidden: nothing may take the focus, show a window or play on the speakers.
 /// Several matches: DEMO=a,b ROUNDS=3,1005 (round 5 of the second one).
-/// OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
+/// [SET='{"counter": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_cs2() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let paths: Vec<PathBuf> = local("DEMO").expect("fill in DEMO in .env").split(',').map(|d| local_demo(d).unwrap()).collect();
     let out = PathBuf::from(std::env::var("OUT").unwrap());
-    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), ..Default::default() };
+    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
     let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
     let play = info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
     let rounds: Vec<i32> = std::env::var("ROUNDS").map_or(vec![info.kills[0].round, play], |r| r.split(',').map(|n| n.parse().unwrap()).collect());
@@ -109,7 +109,7 @@ fn same_clip() {
     let info = demo::parse(&demo, &me().unwrap()).unwrap();
     let jobs = plan::build(&info, &s, &HashSet::new()).me;
     let j = jobs.iter().find(|j| j.round == round && j.kills.iter().all(|k| (start..end).contains(&k.tick))).expect("another demo");
-    let j = plan::Job { lead: start, start, end, stop: end, cut: (start, end), slow: false, cine: false, ..j.clone() };
+    let j = plan::Job { lead: start, start, end, stop: end, cut: (start, end), slow: false, cine: None, ..j.clone() };
     let encoder = post::pick_encoder(&s.ffmpeg_path().unwrap(), &s.encoder);
     let t = std::time::Instant::now();
     let say = |m: &str| eprintln!("[{:6.1}] {m}", t.elapsed().as_secs_f64());
@@ -120,7 +120,7 @@ fn same_clip() {
     drop(cs2);
     for (filter, weather, vertical) in [("cinema", "", false), ("cold", "rain", false)] {
         let s = Settings { filter: filter.into(), weather: weather.into(), ..s.clone() };
-        let c = post::Clip { path: out.join("clip.mp4"), title: String::new(), enemy: false, from: 6.0, to: 15.0, kills: vec![], slow: None, bends: vec![], card: None, least: (1.0, 0.6), round: 1, weight: 1.0 };
+        let c = post::Clip { path: out.join("clip.mp4"), from: 6.0, to: 15.0, ..Default::default() };
         post::compile_video(&s, &s.ffmpeg_path().unwrap(), &encoder, post::Edit { clips: vec![c], vertical, ..Default::default() }, &out.join(format!("{filter}.mp4")), &Default::default()).unwrap();
         say(filter);
     }
@@ -132,7 +132,8 @@ fn same_clip() {
 #[ignore]
 fn real_songs() {
     let ff = Settings::default().ffmpeg_path().unwrap();
-    let info = demo::parse(&local_demo(&local("DEMO").unwrap()).unwrap(), &me().unwrap()).unwrap();
+    let demo = local_demo(&local("DEMO").unwrap()).unwrap();
+    let info = demo::parse(&demo, &me().unwrap()).unwrap();
     let folder = std::env::var("SONGS").map_or(app_dir().join("musicas"), PathBuf::from);
     for song in std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mp3")) {
         let s = Settings { music: song.to_string_lossy().into(), ..Default::default() };
@@ -140,7 +141,8 @@ fn real_songs() {
         let m = music::Music::load(&ff, &song).unwrap();
         let heard = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let p = pipeline::plan(&info, &s, &HashSet::new(), Some(&m));
+        let p = pipeline::plan(&info, &s, &HashSet::new(), Some(&m), &|j| cine::free(std::slice::from_ref(&demo), &info, j), &|_| true, &Default::default());
+        eprintln!("   {:?} em {:?}", p.big, p.rounds);
         eprintln!("== {}\n   {} | ouvir {heard:.1}s, planejar {:.2}s, video {:.0}s", song.file_stem().unwrap().to_string_lossy(), m.describe(), t.elapsed().as_secs_f64(), pipeline::duration(&p, &s));
         pipeline::report(&p, &s, &m);
     }
