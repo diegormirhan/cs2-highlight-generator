@@ -75,6 +75,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     say("installing", 0); // `busy` stays on: nothing new starts
     std::thread::sleep(Duration::from_secs(4)); // to be read, and for what was just typed to be saved
     handle.state::<clips::Clips>().finish();
+    handle.state::<crate::replay::Replay>().finish();
     if let Err(e) = install(&setup, &base(), &dir.join("install.log")) {
         app.busy.store(false, Relaxed);
         return Err(e);
