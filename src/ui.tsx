@@ -1,8 +1,8 @@
 // Small set of controls on top of Radix (behavior, keyboard, accessibility) and Motion (springs).
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronsUpDown, Copy, Minus, Plus } from "lucide-react";
+import { Check, ChevronRight, ChevronsUpDown, Copy, Minus, Plus, Settings as Gear, X } from "lucide-react";
 import { motion, type Transition } from "motion/react";
-import { AlertDialog, Select as RSelect, Slider as RSlider, Switch as RSwitch } from "radix-ui";
+import { AlertDialog, Dialog, Select as RSelect, Slider as RSlider, Switch as RSwitch } from "radix-ui";
 import { type ButtonHTMLAttributes, createContext, type ReactNode, useContext, useEffect, useId, useState } from "react";
 import { api } from "./api";
 import { locale, tr } from "./i18n";
@@ -46,11 +46,11 @@ export function Segmented<T extends string>({ value, set, options, label }: { va
   );
 }
 
-export function Select({ value, set, options, label }: { value: string; set: (v: string) => void; options: [string, string][]; label: string }) {
+export function Select({ value, set, options, label, placeholder }: { value: string; set: (v: string) => void; options: [string, string][]; label: string; placeholder?: string }) {
   return (
     <RSelect.Root value={value} onValueChange={set}>
       <RSelect.Trigger className="select" aria-label={label}>
-        <span className="ellipsis"><RSelect.Value /></span>
+        <span className="ellipsis"><RSelect.Value placeholder={placeholder} /></span>
         <RSelect.Icon><ChevronsUpDown size={13} /></RSelect.Icon>
       </RSelect.Trigger>
       <RSelect.Portal>
@@ -107,6 +107,28 @@ export const Group = ({ title, note, children }: { title?: string; note?: ReactN
     <div className="rows">{children}</div>
     {note && <p className="note">{note}</p>}
   </section>
+);
+
+/** Button with the settings of one tab, in a panel beside it. */
+export const Options = ({ title, children }: { title: string; children: ReactNode }) => (
+  <Dialog.Root>
+    <Dialog.Trigger asChild><Button icon={<Gear size={15} aria-hidden />}>{tr("Settings", "Ajustes")}</Button></Dialog.Trigger>
+    <Dialog.Portal>
+      <Dialog.Overlay className="scrim" />
+      <Dialog.Content className="drawer" aria-describedby={undefined} onEscapeKeyDown={(e) => { if ((e.target as Element).closest?.("[data-listening]")) e.preventDefault(); /* Esc gives up choosing a shortcut */ }}>
+        <header><Dialog.Title>{title}</Dialog.Title><Dialog.Close asChild><Button look="plain" aria-label={tr("Close", "Fechar")} icon={<X size={18} />} /></Dialog.Close></header>
+        <div>{children}</div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
+);
+
+/** Rows of a Group that stay closed until asked for. */
+export const Fold = ({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) => (
+  <details className="fold">
+    <summary className="row"><div className="row-text"><span>{label}</span>{hint && <small>{hint}</small>}</div><ChevronRight size={14} aria-hidden /></summary>
+    {children}
+  </details>
 );
 
 export const Row = ({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) => (
