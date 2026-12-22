@@ -1,26 +1,47 @@
-//! The opening's camera: close in front of the victim, then along the line of the shot into my eyes, which it reaches
+//! The camera path of a round: close in front of the victim, then along the line of the shot into my eyes, which it reaches
 //! `ARRIVE` ticks before the kill; from there the clip is my first person.
+use crate::cams;
 use crate::config::Res;
-use crate::demo::{self, TICKRATE};
+use crate::demo::{self, Info, Kill, TICKRATE, TICKS};
+use crate::effects::Big;
 use crate::plan::Job;
 use parser::second_pass::variants::VarVec;
 use std::f64::consts::PI;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-pub const LEAD: i32 = 230; // ticks before the kill where the video opens
+pub const LEAD: i32 = 230; // ticks before the kill where the clip starts
 pub const ARRIVE: i32 = 58; // at the latest: later if I was still stepping out of cover
-const LEAVE: i32 = 175; // it stops following him here
+pub const LEAVE: i32 = 175; // it stops following him here
 const AHEAD: f64 = 48.0; // units in front of him along his own path
-const EYE: f64 = 62.0;
+pub(crate) const EYE: f64 = 62.0;
 
 /// (tick, position, [pitch, yaw], fov)
 pub type Point = (i32, [f64; 3], [f64; 2], f64);
 
-type Track = (Vec<f64>, Vec<[f64; 5]>); // ticks, [x, y, z, pitch, yaw]
+pub(crate) type Track = (Vec<f64>, Vec<[f64; 5]>); // ticks, [x, y, z, pitch, yaw]
 
-/// Where my player and the victim of `kill` were, every other tick from 9 s before it, and the smokes that were up then.
-fn tracks(demo_path: &Path, kill: i32, slots: [i32; 2]) -> Res<([Track; 2], Vec<[f64; 3]>)> {
-    let ticks: Vec<i32> = (kill - 576..=kill).step_by(2).collect();
+pub(crate) const AFTER: i32 = 48; // and this many after it, for the replays of `cams`
+
+/// Where everyone was, every other tick, in the 9 s before each kill of mine, and all the smokes of the demo.
+pub(crate) struct Seen { pub players: HashMap<i64, Track>, pub smokes: Vec<Smoke> }
+pub(crate) struct Smoke { pub up: i32, pub gone: i32, pub at: [f64; 3] }
+
+/// Reading the demo takes seconds, and the page of the match asks again with each option.
+pub(crate) fn seen(demo_path: &Path, kills: &[i32]) -> Res<Arc<Seen>> {
+    type Kept = (PathBuf, Vec<i32>, Arc<Seen>);
+    static LAST: Mutex<Vec<Kept>> = Mutex::new(vec![]);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = last.iter().find(|k| k.0 == demo_path && k.1 == kills) { return Ok(k.2.clone()) }
+    let new = Arc::new(read(demo_path, kills)?);
+    if last.len() > 9 { last.remove(0); }
+    last.push((demo_path.into(), kills.into(), new.clone()));
+    Ok(new)
+}
+
+fn read(demo_path: &Path, kills: &[i32]) -> Res<Seen> {
+    let ticks: Vec<i32> = kills.iter().flat_map(|k| (k - 576..=k + AFTER).filter(|t| t % 2 == 0).chain([*k])).collect::<BTreeSet<_>>().into_iter().collect();
     let cols = ["X", "Y", "Z", "pitch", "yaw"];
     let out = demo::scan(demo_path, demo::Query { player: &["X", "Y", "Z", "pitch", "yaw", "user_id"], ticks, ..Default::default() })?;
     let grenades = demo::scan(demo_path, demo::Query { events: &["smokegrenade_detonate", "smokegrenade_expired"], ..Default::default() })?; // with the ticks the parser leaves the positions out
@@ -29,28 +50,70 @@ fn tracks(demo_path: &Path, kill: i32, slots: [i32; 2]) -> Res<([Track; 2], Vec<
         let p = out.prop_controller.prop_infos.iter().find(|p| p.prop_friendly_name == *c);
         match p.and_then(|p| out.df.get(&p.id)?.data.as_ref()) { Some(VarVec::F32(v)) => v.clone(), _ => vec![] }
     }).collect();
-    let track = |slot: i32| {
-        let mut t: Track = (vec![], vec![]);
-        for (i, r) in ints.iter().enumerate() {
-            let row: Option<Vec<f64>> = f.iter().map(|c| c.get(i).copied().flatten().map(f64::from)).collect();
-            if let (Some(tick), Some(id), Some(row)) = (r[0], r[1], row) {
-                if id & 0xffff == slot as i64 && t.0.last().is_none_or(|l| *l < tick as f64) {
-                    t.0.push(tick as f64);
-                    t.1.push([row[0], row[1], row[2], row[3], row[4]]);
-                }
+    let mut players: HashMap<i64, Track> = HashMap::new();
+    for (i, r) in ints.iter().enumerate() {
+        let row: Option<Vec<f64>> = f.iter().map(|c| c.get(i).copied().flatten().map(f64::from)).collect();
+        if let (Some(tick), Some(id), Some(row)) = (r[0], r[1], row) {
+            let t = players.entry(id & 0xffff).or_default();
+            if t.0.last().is_none_or(|l| *l < tick as f64) {
+                t.0.push(tick as f64);
+                t.1.push([row[0], row[1], row[2], row[3], row[4]]);
             }
         }
-        t
-    };
+    }
     let events: Vec<demo::Event> = grenades.game_events.iter().map(demo::Event).collect();
-    let gone = |e: &demo::Event| events.iter().any(|x| x.0.name == "smokegrenade_expired" && x.int("entityid") == e.int("entityid") && x.0.tick > e.0.tick && x.0.tick < kill - LEAD - 16);
-    let smokes = events.iter()
-        .filter(|e| e.0.name == "smokegrenade_detonate" && (kill - 23 * TICKRATE..kill).contains(&e.0.tick) && !gone(e))
-        .map(|e| [e.float("x"), e.float("y"), e.float("z")]).collect();
-    Ok((slots.map(track), smokes))
+    let gone = |e: &demo::Event| events.iter().filter(|x| x.0.name == "smokegrenade_expired" && x.int("entityid") == e.int("entityid") && x.0.tick > e.0.tick).map(|x| x.0.tick).min();
+    let smokes = events.iter().filter(|e| e.0.name == "smokegrenade_detonate")
+        .map(|e| Smoke { up: e.0.tick, gone: gone(e).unwrap_or(i32::MAX), at: [e.float("x"), e.float("y"), e.float("z")] }).collect();
+    Ok(Seen { players, smokes })
 }
 
-fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
+/// The kills of match `m`, in the ticks of its own demo.
+pub fn kills(info: &Info, m: usize) -> Vec<i32> {
+    let mut all: Vec<i32> = info.kills.iter().filter(|k| k.tick / TICKS == m as i32).map(|k| k.tick % TICKS).collect();
+    all.sort();
+    all
+}
+
+/// Whether the camera of `job` (`cine`) can be made: of an opener, wherever in its first second the song makes the clip start.
+pub fn free(demos: &[PathBuf], info: &Info, job: &Job) -> bool {
+    let (l, m, big) = (job.local(), job.of(), job.cine.unwrap_or(Big::Path));
+    let (Some(demo), Some(k), Some(rd)) = (demos.get(m), l.kills.first(), info.rounds.get(&job.round)) else { return false };
+    if big.shot().is_some_and(|s| !cams::suits(s, k, rd.clutch > 0, rd.kills.len())) { return false }
+    // Flashed, my white screen covers the picture of the free camera too.
+    let ((before, after), kill) = (big.span(), job.kills[0].tick);
+    let until = if big.opens() { kill - after } else { kill + after };
+    if big != Big::Enemy && info.blinds.iter().any(|b| b.2 == job.slot && b.0 < until && b.1 > kill - before) { return false }
+    let all = kills(info, m);
+    match big {
+        Big::Enemy => k.wallbang || seen(demo, &all).is_ok_and(|s| flick(&s, k)),
+        _ if big.opens() => [big.span().0, (big.latest() + 25).min(big.span().0)].iter().all(|lead| camera(big, demo, &all, &Job { start: k.tick - lead, ..l.clone() }).is_some()),
+        _ => camera(big, demo, &all, &l).is_some(),
+    }
+}
+
+/// Whether there is only sky over me where the dive of `job` ends.
+pub fn outdoors(demos: &[PathBuf], info: &Info, job: &Job) -> bool {
+    demos.get(job.of()).is_some_and(|d| cams::outdoors(d, &kills(info, job.of()), &job.local()))
+}
+
+/// The camera of `big` for `job` (local ticks), if it has one.
+pub fn camera(big: Big, demo: &Path, kills: &[i32], job: &Job) -> Option<Vec<Point>> {
+    match big.shot() {
+        Some(shot) => cams::path(shot, demo, kills, job),
+        None if big == Big::Path => path(demo, kills, job),
+        None => None,
+    }
+}
+
+/// Whether I turned fast onto the victim: more than 25 degrees in the last 0.2 s.
+fn flick(seen: &Seen, k: &Kill) -> bool {
+    let Some((ticks, at)) = seen.players.get(&(k.my_slot as i64)) else { return false };
+    let yaw = |t: i32| at.get(ticks.partition_point(|x| *x < f64::from(t))).map(|r| r[4]);
+    yaw(k.tick - 13).zip(yaw(k.tick)).is_some_and(|(a, b)| ((b - a + 540.0).rem_euclid(360.0) - 180.0).abs() > 25.0)
+}
+
+pub(crate) fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
     let i = xs.partition_point(|v| *v < x);
     if i == 0 { return ys[0] }
     if i == xs.len() { return ys[ys.len() - 1] }
@@ -59,7 +122,7 @@ fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
 }
 
 /// Moving average with a Hann window of `n`, the edges held.
-fn smooth<const D: usize>(x: &[[f64; D]], n: usize) -> Vec<[f64; D]> {
+pub(crate) fn smooth<const D: usize>(x: &[[f64; D]], n: usize) -> Vec<[f64; D]> {
     let w: Vec<f64> = (1..=n).map(|k| 0.5 - 0.5 * (2.0 * PI * k as f64 / (n + 1) as f64).cos()).collect();
     let sum: f64 = w.iter().sum();
     let p = n / 2;
@@ -73,23 +136,30 @@ fn smooth<const D: usize>(x: &[[f64; D]], n: usize) -> Vec<[f64; D]> {
     }).collect()
 }
 
-fn angles(d: [f64; 3]) -> [f64; 2] {
+pub(crate) fn angles(d: [f64; 3]) -> [f64; 2] {
     [-d[2].atan2(d[0].hypot(d[1])).to_degrees(), d[1].atan2(d[0]).to_degrees()]
 }
 
-fn lerp<const D: usize>(a: [f64; D], b: [f64; D], k: f64) -> [f64; D] {
+pub(crate) fn lerp<const D: usize>(a: [f64; D], b: [f64; D], k: f64) -> [f64; D] {
     std::array::from_fn(|d| a[d] + (b[d] - a[d]) * k)
 }
 
 /// The camera of `job` (local ticks) from its start to my eyes, or None when the kill is through smoke or a wall, or
-/// the clip begins too late for it.
-pub fn path(demo_path: &Path, job: &Job) -> Option<Vec<Point>> {
+/// the clip begins too late for it. `kills`: all of the match (`kills`).
+pub fn path(demo_path: &Path, kills: &[i32], job: &Job) -> Option<Vec<Point>> {
     let k = job.kills.first()?;
     let (kill, start) = (k.tick, job.start);
     if k.thrusmoke || k.wallbang || start > kill - LEAVE - 16 {
         return None;
     }
-    let ([(mt, m), (vt, v)], smokes) = tracks(demo_path, kill, [k.my_slot, k.victim_slot]).ok()?;
+    let seen = seen(demo_path, kills).ok()?;
+    let track = |slot: i32| -> Option<Track> {
+        let (t, at) = seen.players.get(&(slot as i64))?;
+        let part = t.partition_point(|x| *x < f64::from(kill - 576))..t.partition_point(|x| *x <= f64::from(kill));
+        Some((t[part.clone()].to_vec(), at[part].to_vec()))
+    };
+    let ((mt, m), (vt, v)) = (track(k.my_slot)?, track(k.victim_slot)?);
+    let smokes: Vec<[f64; 3]> = seen.smokes.iter().filter(|s| (kill - 23 * TICKRATE..kill).contains(&s.up) && s.gone >= kill - LEAD - 16).map(|s| s.at).collect();
     if mt.len() < 50 || vt.len() < 50 {
         return None;
     }
@@ -195,5 +265,16 @@ mod tests {
         let x = xml(&p, |t| t as f64 / TICKRATE as f64);
         assert_eq!(x.matches("<p ").count(), 4); // 0, 4, 8, 9
         assert!(x.contains("qw=\"0.7071068\""));
+    }
+
+    #[test]
+    fn a_flick_is_a_fast_turn() {
+        // from 170 to -160 degrees: 30, through the back
+        for (from, to, want) in [(170.0, -160.0, true), (10.0, 20.0, false)] {
+            let ticks: Vec<f64> = (900..=1000).step_by(2).map(f64::from).collect();
+            let at = ticks.iter().map(|t| [0.0, 0.0, 0.0, 0.0, if *t < 994.0 { from } else { to }]).collect();
+            let seen = Seen { players: [(1, (ticks, at))].into(), smokes: vec![] };
+            assert_eq!(flick(&seen, &Kill { tick: 1000, my_slot: 1, ..Default::default() }), want);
+        }
     }
 }
