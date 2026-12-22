@@ -1,16 +1,17 @@
 //! Turns the demo analysis + settings into recording jobs (and the manual OBS script).
 use crate::config::{err, Res, Settings};
+use crate::effects::Big;
 use crate::demo::{Info, Kill, Round, ROUNDS, TICKRATE, TICKS};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics.
-pub const TAKES: &str = r"_(?:hud|limpo)(?:2|3_\d+x\d+[a-z]*)";
+/// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics; 3 = the kill feed fades.
+pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
 pub fn take(s: &Settings) -> String {
     let (w, h) = s.record_size();
-    format!("_{}3_{w}x{h}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blur { "b" } else { "" }, if s.focus { "f" } else { "" }, s.sky, crate::skins::tag(s))
+    format!("_{}4_{w}x{h}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blur { "b" } else { "" }, if s.focus { "f" } else { "" }, s.sky, crate::skins::tag(s))
 }
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
@@ -38,7 +39,7 @@ const WEAPONS: &[(&str, &str)] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Me, Victim, Match, Short }
+pub enum Kind { Me, Victim, Match, Short, Replay }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Job {
@@ -60,7 +61,10 @@ pub struct Job {
     pub score: f64, // how good the moment is (multikill, clutch, style)
     pub impact: f64, // of its whole round
     pub slow: bool, // ends in the last kill of a 4K, ACE or clutch: shown in slow motion
-    pub cine: bool, // opens the video: until just before its first kill a camera flies from the victim into my eyes
+    pub cine: Option<Big>, // its camera: until just before its first kill it flies into my eyes; in a replay, all the time
+    pub split: bool, // its last kill shares the screen with the victim's view
+    pub freeze: Option<String>, // the picture stops at its last kill, under this text
+    pub nth: usize, // kills of the round before the ones of this clip
     pub card: Option<(i32, i32)>, // (tick, enemies): a clutch begins, "1x3" comes in over a slow moment
 }
 
@@ -70,7 +74,11 @@ impl Job {
     }
     /// Seconds it takes in the video.
     pub fn shown(&self) -> f64 {
-        (self.cut.1.min(self.end) - self.cut.0) as f64 / TICKRATE as f64
+        (self.cut.1.min(self.end) - self.cut.0) as f64 / TICKRATE as f64 * self.rate() as f64
+    }
+    /// How many times slower a replay is shown.
+    pub fn rate(&self) -> u32 {
+        self.cine.filter(|_| self.kind == Kind::Replay).map_or(1, Big::rate)
     }
     /// Which of the joined matches it is of.
     pub fn of(&self) -> usize {
@@ -88,11 +96,18 @@ impl Job {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Plan { pub me: Vec<Job>, pub victim: Vec<Job>, pub whole: Vec<Job> }
+pub struct Plan {
+    pub me: Vec<Job>, pub victim: Vec<Job>, pub whole: Vec<Job>,
+    pub replay: Vec<Job>, // a kill again, after its round, from another camera
+    pub beside: Vec<Job>, // the victims' side of the split screens: never shown alone
+    pub short: Vec<Job>, // clips only the Shorts use: a clutch again, now with a camera before it
+    pub rounds: Vec<i32>, // in the order of the video
+    pub big: crate::effects::Used, // the places are of `rounds`
+}
 
 impl Plan {
     pub fn all(&self) -> impl Iterator<Item = &Job> {
-        self.me.iter().chain(&self.victim).chain(&self.whole)
+        self.me.iter().chain(&self.victim).chain(&self.replay).chain(&self.whole)
     }
 }
 
@@ -209,7 +224,9 @@ pub fn finish(info: &Info, j: &mut Job) {
     if j.stop < j.end {
         j.end = j.end.min(j.stop + 48);
     }
-    j.lead = lead(info, j.start, j.slot);
+    // a free camera takes some frames to get hold of the picture, and the HUD to fade
+    let settle = if j.cine.is_some_and(|b| b == Big::Path || b.shot().is_some()) { 8 } else { 0 };
+    j.lead = lead(info, j.start, j.slot) - settle;
 }
 
 /// Plans the clips. With a song each has the most it may show: `pipeline::plan` cuts them to it. `skip`: kill ticks the user unchecked (their moments and victim POVs are left out).
@@ -228,7 +245,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             let mut job = Job {
                 name: format!("R{:02}_partida{hud}", rd.num % ROUNDS), kind: Kind::Match, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: rd.start,
                 end: rd.end + 2 * TICKRATE, slot, switches: vec![], title: title(info, rd, &rd.label()), badge: rd.label(),
-                kills: rd.kills.clone(), score: score(&rd.kills, rd.clutch), impact: impact(rd), slow: false, cine: false, card: None,
+                kills: rd.kills.clone(), score: score(&rd.kills, rd.clutch), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, nth: 0, card: None,
             };
             if let Some(death) = rd.my_death {
                 match rd.fallback_slot.filter(|_| s.match_spectate_when_dead) {
@@ -261,6 +278,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
         let mut before = i32::MIN; // the end of the clip before it
         for g in merge(&windows[..alone], gap).into_iter().chain(calm.iter().cloned()) {
             let opens = g.start == alone && alone < ks.len();
+            let nth = g.start;
             let group = ks[g].to_vec();
             let (first, end) = (&group[0], &group[group.len() - 1]);
             let climax = Some(end.tick) == last; // this clip ends the round's multikill/clutch
@@ -283,7 +301,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                 name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + &hud,
                 kind: Kind::Me, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start, end: before, slot: first.my_slot,
                 switches: vec![], title: title(info, rd, &badge), badge,
-                slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: false, card: card.map(|c| (c, rd.clutch)),
+                slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: None, split: false, freeze: None, nth, card: card.map(|c| (c, rd.clutch)),
                 score: score(&group, if climax { rd.clutch } else { 0 }), impact: impact(rd), kills: group.clone(),
             });
         }
@@ -294,7 +312,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                     name: safe(&format!("R{:02}_{}_{}", rd.num % ROUNDS, k.weapon, k.victim)) + &hud,
                     kind: Kind::Victim, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: k.tick - pre, end: k.tick + post, slot: k.victim_slot,
                     switches: vec![], title: String::new(), badge: String::new(),
-                    score: score(std::slice::from_ref(&k), 0), impact: impact(rd), slow: false, cine: false, card: None, kills: vec![k],
+                    score: score(std::slice::from_ref(&k), 0), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, nth: 0, card: None, kills: vec![k],
                 });
             }
         }
@@ -427,7 +445,7 @@ pub mod tests {
         let me = build(&info, &s, &none).me;
         assert_eq!(me.iter().map(|j| j.kills.len()).collect::<Vec<_>>(), [2, 1, 1]); // third kill > pre+post+gap away
         assert_eq!((me[0].title.as_str(), me[1].title.as_str()), ("ROUND 1", "ROUND 1  ·  3K · CLUTCH 1v2"));
-        assert_eq!(names(&me), ["R01_ak47_a+b_limpo3_1440x1080b", "R01_ak47_c_limpo3_1440x1080b", "R02_m4a1_silencer_d_limpo3_1440x1080b"]);
+        assert_eq!(names(&me), ["R01_ak47_a+b_limpo4_1440x1080b", "R01_ak47_c_limpo4_1440x1080b", "R02_m4a1_silencer_d_limpo4_1440x1080b"]);
         assert_eq!(me.iter().map(Job::seconds).collect::<Vec<_>>(), [7.0, 6.0, 4.0]); // the lone kill is shorter
         assert_eq!(me.iter().map(|j| j.slow).collect::<Vec<_>>(), [false, true, false]); // only the clutch's last kill
         assert!(me[1].score > me[0].score && me[0].score > me[2].score);
@@ -438,7 +456,7 @@ pub mod tests {
         // Turning the HUD on must re-record, never reuse a clip recorded without it.
         for mode in ["kills", "match"] {
             let p = |clean_hud| build(&info, &Settings { mode: mode.into(), clean_hud, ..s.clone() }, &none).all().map(|j| j.name.clone()).collect::<Vec<_>>();
-            assert!(p(false).iter().all(|n| n.ends_with("_hud3_1440x1080b")) && p(true).iter().all(|n| n.ends_with("_limpo3_1440x1080b")));
+            assert!(p(false).iter().all(|n| n.ends_with("_hud4_1440x1080b")) && p(true).iter().all(|n| n.ends_with("_limpo4_1440x1080b")));
         }
     }
 
@@ -446,7 +464,7 @@ pub mod tests {
     fn skip_and_filters() {
         let info = synthetic();
         let p = build(&info, &Settings::default(), &HashSet::from([640, 704]));
-        assert_eq!(names(&p.victim), ["R01_ak47_c_limpo3_1440x1080b"]); // not the unchecked moment, nor the round with a lone kill
+        assert_eq!(names(&p.victim), ["R01_ak47_c_limpo4_1440x1080b"]); // not the unchecked moment, nor the round with a lone kill
         assert!((p.victim[0].seconds() - 1.4).abs() < 0.02);
         assert_eq!(p.me.len(), 2);
         let only = Settings { only_highlights: true, include_victims: false, ..Default::default() };
