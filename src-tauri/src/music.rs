@@ -4,7 +4,7 @@
 //! and sections from how much the sound changes around each beat (Foote's novelty), drops from the sections that get
 //! louder. The fit: dynamic programming over every beat of the song a clip could start on.
 use crate::config::{err, Res};
-use crate::post::{command, slow_part, Clip};
+use crate::post::{command, freeze_part, slow_part, Clip, FREEZE};
 use std::f64::consts::{LN_2, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -353,18 +353,19 @@ impl<'a> Score<'a> {
         let kills = anchors(c);
         let (first, last) = (kills[0], kills[kills.len() - 1]);
         let wait = if c.slow == Some(first) { SLOW_BEFORE } else { 0.0 } + if c.card.is_some() { crate::post::CARD } else { 0.0 }; // longer in the video
-        let (most, tail) = (first - c.from - fade / 2.0, c.to - last - FADE / 2.0);
+        let pace = c.pace();
+        let (most, tail) = ((first - c.from) * pace - fade / 2.0, (c.to - last) * pace - FADE / 2.0);
         let least = (c.least.0.min(most), c.least.1.min(tail).max(0.05));
-        let extra = if c.slow == Some(last) { SLOW_AFTER } else { 0.0 };
+        let extra = extra(c, last);
         let hurry = if c.enemy { 1.0 } else { 0.3 }; // the view of one victim after another must not stop the pace
-        let worth = if c.enemy { 0.3 } else { 0.5 + 0.5 * c.weight };
+        let worth = if c.enemy || c.rate > 1 { 0.3 } else { 0.5 + 0.5 * c.weight };
         // After the first kill is placed nothing depends on where the clip started.
         let after: Vec<(f64, Vec<(usize, f64)>)> = (0..self.hits.len()).map(|h| {
             let t = self.hits[h].0;
             let level = self.level(t - 0.1, t + 1.5);
             let (next, good) = self.follow(c, &kills, h);
             let at = next.last().map_or(t, |n| n.0) + extra;
-            let want = if c.enemy { 0.35 } else { 1.4 - 0.5 * level }.clamp(least.1, tail.max(least.1));
+            let want = if c.rate > 1 { tail } else if c.enemy { 0.35 } else { 1.4 - 0.5 * level }.clamp(least.1, tail.max(least.1));
             let first = self.grid.partition_point(|g| g.0 < at + least.1);
             let cut = |e: usize| [0.0, 0.15, 0.4, 0.5][self.grid[e].1 as usize] - hurry * (self.grid[e].0 - at - want).abs();
             let mut ends: Vec<(usize, f64)> = (first..self.grid.len()).take_while(|e| self.grid[*e].0 <= at + tail)
@@ -377,7 +378,7 @@ impl<'a> Score<'a> {
         }).collect();
         (0..self.grid.len()).map(|g| {
             let start = self.grid[g].0;
-            let want = if opens { most } else if c.enemy { 0.8 } else { 3.2 - 1.6 * self.level(start, start + 2.0) }.clamp(least.0, most.max(least.0));
+            let want = if opens || c.rate > 1 { most } else if c.enemy { 0.8 } else { 3.2 - 1.6 * self.level(start, start + 2.0) }.clamp(least.0, most.max(least.0));
             let mut out: Vec<Way> = vec![];
             for h in self.hits(start + least.0 + wait, start + most + wait) {
                 let lead = self.hits[h].0 - start - wait;
@@ -444,6 +445,11 @@ fn anchors(c: &Clip) -> Vec<f64> {
     if c.kills.is_empty() { vec![c.from + 1.0] } else { c.kills.clone() }
 }
 
+/// What the video adds after the last kill.
+fn extra(c: &Clip, last: f64) -> f64 {
+    if c.freeze { FREEZE } else if c.slow == Some(last) { SLOW_AFTER } else { 0.0 }
+}
+
 /// What may be stretched before kill `p`: away from the shots, and from slow motion.
 fn free(c: &Clip, kills: &[f64], p: usize) -> (f64, f64) {
     (kills[p - 1] + 0.3, kills[p] - if c.slow == Some(kills[p]) { SLOW_BEFORE } else { 0.15 })
@@ -485,13 +491,13 @@ pub fn arrange(clips: &mut [Clip], m: &Music, fades: &[f64], from_start: bool) -
             let (a, b) = free(c, &kills, p + 1);
             if (factor - 1.0).abs() > 1e-6 { c.bends.push((a, b, *factor)) }
         }
-        c.from = (first - (s.hits[way.hit].0 - s.grid[*start].0 - wait) - fades[i] / 2.0).max(0.0);
-        let extra = if c.slow == Some(last) { SLOW_AFTER } else { 0.0 };
+        c.from = (first - (s.hits[way.hit].0 - s.grid[*start].0 - wait + fades[i] / 2.0) / c.pace()).max(0.0);
+        let extra = extra(c, last);
         let shown = s.grid[way.end].0 - next.last().map_or(s.hits[way.hit].0, |n| n.0) - extra + fades.get(i + 1).map_or(0.0, |f| f / 2.0);
-        c.to = (last + shown).min(limit);
-        if last + shown > limit {
-            let a = if extra > 0.0 { c.from + slow_part(c, last).1 } else { last + 0.05 };
-            if limit - a > 0.02 { c.bends.push((a, limit, (last + shown - a) / (limit - a))) }
+        c.to = (last + shown / c.pace()).min(limit);
+        if last + shown / c.pace() > limit {
+            let a = if let Some((_, b)) = freeze_part(c) { c.from + b } else if extra > 0.0 { c.from + slow_part(c, last).1 } else { last + 0.05 };
+            if limit - a > 0.02 { c.bends.push((a, limit, (shown - (a - last) * c.pace()) / (limit - a))) }
         }
         at += s.grid[way.end].0 - s.grid[*start].0;
         song = way.end;
@@ -576,8 +582,15 @@ impl Music {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    impl Music {
+        /// Seconds from `t` to the closest hit.
+        pub fn near(&self, t: f64) -> f64 { self.hits.iter().map(|h| (h.0 - t).abs()).fold(9.0, f64::min) }
+    }
+
+    pub fn drums() -> Music { song(128.0, 120.0, 16).0 }
 
     /// A song made here: drums at `bpm` with the first beat at 0.5 s, in bars of four, quiet from `drop` - 8 bars to it.
     fn song(bpm: f64, seconds: f64, drop_bar: usize) -> (Music, f64) {
@@ -601,7 +614,7 @@ mod tests {
     }
 
     fn clip(kills: &[f64], slow: Option<f64>) -> Clip {
-        Clip { path: "x".into(), title: String::new(), enemy: false, from: 0.0, to: kills.last().unwrap() + 2.2, kills: kills.to_vec(), slow, bends: vec![], card: None, least: (1.0, 0.6), round: 1, weight: 0.5 }
+        Clip { path: "x".into(), to: kills.last().unwrap() + 2.2, kills: kills.to_vec(), slow, least: (1.0, 0.6), round: 1, weight: 0.5, ..Default::default() }
     }
 
     #[test]
@@ -613,16 +626,18 @@ mod tests {
             assert!(m.drops.iter().any(|d| (d - drop).abs() < 0.06), "{bpm}: {:?} {drop}", m.drops);
 
             let enemy = Clip { enemy: true, least: (0.6, 0.2), to: 3.0, ..clip(&[2.0], None) };
-            let mut clips = [clip(&[5.0], None), clip(&[4.0, 8.7, 13.1], Some(13.1)), enemy.clone(), enemy, clip(&[4.0, 9.37], None), clip(&[3.0], None)];
+            let replay = Clip { rate: 8, least: (0.6, 0.6), to: 0.375, ..clip(&[0.1875], None) };
+            let mut clips = [clip(&[5.0], None), clip(&[4.0, 8.7, 13.1], Some(13.1)), enemy.clone(), enemy, clip(&[4.0, 9.37], None), clip(&[3.0], None), replay];
             clips[0].least.0 = 2.5;
-            let fades = [0.0, 0.3, 0.04, 0.04, 0.3, 0.3];
+            clips[4].freeze = true;
+            let fades = [0.0, 0.3, 0.04, 0.04, 0.3, 0.3, 0.04];
             let cues = arrange(&mut clips, &m, &fades, false);
             let song = |t: f64| { let c = cues.iter().rev().find(|c| c.0 <= t + 1e-6).unwrap(); c.1 + t - c.0 };
             let half = 30.0 / bpm;
             let off = |t: f64| { let d = (t % m.length - 0.5).rem_euclid(half); d.min(half - d) };
             let mut at = 0.0;
             for (i, c) in clips.iter().enumerate() {
-                assert!(c.from >= 0.0 && c.kills[0] - c.from > 0.55, "{bpm} clip {i}: {}", c.from);
+                assert!(c.from >= 0.0 && c.shown(c.kills[0]) > 0.55, "{bpm} clip {i}: {}", c.from);
                 for k in &c.kills {
                     let t = song(at + c.shown(*k));
                     assert!(off(t) < 0.045, "{bpm} clip {i} kill {k}: {:.3}", off(t));
