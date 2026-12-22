@@ -1,5 +1,5 @@
-"""The sounds of a saved clip -> src-tauri/sounds/*.wav, made from scratch (nobody's copyright).
-Each one imitates an instrument, in stereo and in the same small room.   python assets/make_sounds.py (needs numpy)"""
+"""The sounds of a saved clip, and the whoosh of the videos -> src-tauri/sounds/*.wav, made from scratch (nobody's
+copyright). Each of the clips' imitates an instrument, in stereo and in the same small room.   python assets/make_sounds.py (needs numpy)"""
 import wave
 from pathlib import Path
 
@@ -42,6 +42,20 @@ def piano(hz, seconds=1.5):
     return (x + 0.18 * felt / np.abs(felt).max()) * np.minimum(1, t / 0.004)
 
 
+def whoosh(seconds=0.75, peak=0.35):
+    """Air rushing past: noise whose pitch climbs to the peak and falls after it."""
+    t = time(seconds)
+    f = np.fft.rfftfreq(len(t), 1 / RATE)
+    air = np.fft.rfft(np.random.default_rng(8).standard_normal(len(t)))
+    near = np.exp(-(((t - peak) / np.where(t < peak, 0.14, 0.12)) ** 2))
+    out = np.zeros(len(t))
+    for hz in np.geomspace(150, 3500, 24):
+        band = np.fft.irfft(air * np.exp(-((np.log(np.maximum(f, 1) / hz) / 0.18) ** 2)), len(t))
+        center = np.log(200) + (np.log(2200) - np.log(200)) * near
+        out += band / band.std() * np.exp(-(((np.log(hz) - center) / 0.5) ** 2))
+    return out * near
+
+
 WOOD = ((1, 1.0, 0.3), (3.93, 0.22, 0.07), (9.2, 0.06, 0.025))
 TINE = ((1, 1.0, 0.36), (2.0, 0.1, 0.12), (5.6, 0.13, 0.05), (9.1, 0.04, 0.02))
 GLASS = ((1, 1.0, 0.42), (1.003, 0.5, 0.42), (2.0, 0.22, 0.2), (2.76, 0.12, 0.12), (5.4, 0.035, 0.06))
@@ -51,6 +65,7 @@ SOUNDS = {
     "kalimba": [(i * 0.085, pan, level, struck(hz, TINE, 0.12)) for i, (hz, pan, level) in enumerate(((D5, -0.3, 0.8), (FS5, 0, 0.8), (A5, 0.3, 1)))],
     "cristal": [(0, -0.3, 0.8, struck(D5, GLASS)), (0.075, 0.3, 0.8, struck(A5, GLASS)), (0.075, 0, 0.35, struck(D4, GLASS))],
     "piano": [(0, -0.2, 0.8, piano(D4)), (0, 0.1, 0.7, piano(A4)), (0.13, 0.2, 1, piano(FS5))],
+    "whoosh": [(0, 0, 1, whoosh())],
 }
 
 
