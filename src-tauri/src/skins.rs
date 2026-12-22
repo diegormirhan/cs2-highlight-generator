@@ -51,11 +51,11 @@ pub struct Catalog {
 // ---------- the game's files ----------
 
 /// pak01: an index (`_dir`) and numbered files with the contents.
-struct Pak {
+pub(crate) struct Pak {
     base: PathBuf,
     index: Vec<u8>,
-    files: HashMap<String, (u16, usize, usize, usize, usize)>, // archive, offset, length, preload offset and length
-    data: usize, // where the contents kept in the index itself start
+    pub(crate) files: HashMap<String, (u16, usize, usize, usize, usize)>, // archive, offset, length, preload offset and length
+    pub(crate) data: usize, // where the contents kept in the index itself start
 }
 
 impl Pak {
@@ -65,7 +65,7 @@ impl Pak {
         Self::index(base, b).ok_or(tr!("Could not understand the files of this version of CS2.", "Não entendi os arquivos desta versão do CS2.").into())
     }
 
-    fn index(base: PathBuf, b: Vec<u8>) -> Option<Self> {
+    pub(crate) fn index(base: PathBuf, b: Vec<u8>) -> Option<Self> {
         let mut at = 28; // header, version 2
         let data = at + u32(&b, 8)?;
         let mut files = HashMap::new();
@@ -107,11 +107,11 @@ impl Pak {
     }
 }
 
-fn u16(b: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn u16(b: &[u8], at: usize) -> Option<usize> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
 }
 
-fn u32(b: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn u32(b: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
