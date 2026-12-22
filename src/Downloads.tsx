@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Music, X } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { api, type Download, type Media, mmss, type Settings, type Tool } from "./api";
-import { Button, Group, PathRow, Row, Segmented, Select, useNotify, useTry } from "./ui";
+import { Button, Group, Options, PathRow, Row, Segmented, Select, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const KBPS: [string, string][] = [["320", "320 kbps, a melhor"], ["256", "256 kbps"], ["192", "192 kbps"], ["128", "128 kbps, arquivo menor"]];
@@ -49,7 +49,12 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
 
   return (
     <div className="page download-page">
-      <header className="page-head"><h1>{tr("Download music", "Baixar música")}</h1></header>
+      <header className="page-head">
+        <h1>{tr("Download music", "Baixar música")}</h1>
+        <Options title={tr("Download settings", "Ajustes dos downloads")}>
+          <Group><PathRow label={tr("Folder of the downloads", "Pasta dos downloads")} value={settings.download_dir} set={(download_dir) => change({ download_dir })} empty="" /></Group>
+        </Options>
+      </header>
 
       {missing.length > 0 && (
         <Group>
