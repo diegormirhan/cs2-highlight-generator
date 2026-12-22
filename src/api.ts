@@ -1,18 +1,36 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { locale, tr } from "./i18n";
 
 export type Settings = {
   sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; include_victims: boolean;
-  match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last";
+  match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
+  /** Order of the rounds of this video, with order "custom"; never saved. */
+  rounds?: number[]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
+  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; counter: boolean; whoosh: boolean; tall: number;
   intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
+  replay: ReplayOptions;
+  optimize: OptimizeOptions;
   clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; tray: boolean; netcon_port: number; load_timeout: number;
 };
 export type ClipOptions = {
   on: boolean; auto: string[]; before: number; after: number; key: string; chime: string; length: number; height: number; fps: number; mbps: number;
   sound: "game" | "all" | "none"; dir: string; at_end: boolean; disk: boolean; discord: boolean;
 };
+export type ReplayOptions = { on: boolean; app: string; voice: boolean; minutes: number; height: number; fps: number; mbps: number; key: string; dir: string };
+export type AppWindow = { exe: string; title: string };
+export type Replay = { path: string; app: string; date: number; size: number; seconds: number };
+export type ReplayData = { list: Replay[]; folder: string; status: { state: "" | "off" | "waiting" | "recording"; problem: string; saving: boolean; ready: boolean } };
+/** What happens by itself when CS2 opens. */
+export type OptimizeOptions = { clean_ram: boolean; calm_others: boolean; overclock: boolean };
+/** The PC in this second. Null: this PC does not tell it. `peak`: the highest numbers of the last match. */
+export type Load = {
+  cpu: number; gpu: number | null; ram_used: number; ram_total: number; gpu_temp: number | null;
+  peak: { cpu: number; gpu: number | null; ram_used: number; gpu_temp: number | null } | null;
+};
+export type OldFile = { path: string; name: string; kind: "clip" | "replay" | "take"; bytes: number; date: number };
+export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
 export type WeaponStats = { kills: number; headshots: number; damage: number; shots: number; hits: number };
 export type MatchStats = { rating?: number | null; swing: number;
   name: string; map: string; date: number; score: [number, number]; premier: [number, number] | null;
@@ -44,7 +62,10 @@ export type Summary = { map: string; score: string; duration: number; rounds: nu
 export type Players = { players: [string, string][]; own: string; me: string | null };
 export type Kill = { tick: number; weapon: string; victim: string; tags: string[] };
 export type Moment = { match: number; round: number; badge: string; kills: Kill[]; seconds: number; best: boolean };
-export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; victims: number; seconds: number; shorts: number };
+export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
+/** A round of the video, in its place. `big`: its effect. */
+export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
+export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: number };
 /** A program the app needs. `bundled`: comes with the app, which cannot download it. */
 export type Tool = { id: string; name: string; why: string; path: string | null; bundled: boolean };
 export type Media = { title: string; author: string; seconds: number; heights: number[] };
@@ -91,6 +112,16 @@ export const api = {
   clips: () => invoke<ClipData>("clips"),
   moveClips: (from: string) => invoke<number>("move_clips", { from }),
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
+  replayState: () => invoke<ReplayData>("replay_state"),
+  replayWindows: () => invoke<AppWindow[]>("replay_windows"),
+  replayPreview: (each: (jpeg: ArrayBuffer) => void) => {
+    const to = new Channel<ArrayBuffer>();
+    to.onmessage = each;
+    return invoke<void>("replay_preview", { to });
+  },
+  replayPreviewStop: () => invoke<void>("replay_preview_stop"),
+  replaySave: () => invoke<string>("replay_save"),
+  replayDelete: (path: string) => invoke<void>("replay_delete", { path }),
   videos: () => invoke<Entry[]>("videos"),
   saveVideo: (entry: Entry) => invoke<Entry>("save_video", { entry }),
   setPublished: (video: string, on: boolean) => invoke<void>("set_published", { video, on }),
@@ -117,6 +148,15 @@ export const api = {
   downloads: () => invoke<Download[]>("downloads"),
   download: (url: string, title: string, video: boolean, quality: number) => invoke<void>("download", { url, title, video, quality }),
   dropDownload: (id: number) => invoke<void>("drop_download", { id }),
+  watchLoad: (on: boolean) => invoke<void>("watch_load", { on }),
+  cleanRam: () => invoke<{ freed: number }>("clean_ram"),
+  cleanTemp: () => invoke<{ freed: number; skipped: number }>("clean_temp"),
+  binSize: () => invoke<{ bytes: number; count: number }>("bin_size"),
+  emptyBin: () => invoke<void>("empty_bin"),
+  oldFiles: () => invoke<OldFile[]>("old_files"),
+  deleteOld: (paths: string[]) => invoke<{ freed: number }>("delete_old", { paths }),
+  windowsStatus: () => invoke<WindowsStatus>("windows_status"),
+  openWindowsPage: (page: "game_mode" | "graphics" | "power" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
 };
 
 export const mmss = (s: number) => `${Math.floor(Math.round(s) / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;
