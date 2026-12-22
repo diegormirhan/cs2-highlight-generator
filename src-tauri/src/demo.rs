@@ -173,6 +173,7 @@ pub struct Query<'a> {
     pub player: &'a [&'a str],
     pub other: &'a [&'a str],
     pub ticks: Vec<i32>,
+    pub flights: bool, // at `ticks`, the grenades in the air (x, y, z) instead of the players
 }
 
 /// One pass over the demo. The parser may panic on damaged files: that becomes an error, not a crash.
@@ -196,7 +197,7 @@ pub fn scan(path: &Path, q: Query) -> Res<DemoOutput> {
         wanted_events: own(q.events),
         parse_ents: !(q.events.is_empty() && q.ticks.is_empty()),
         wanted_ticks: q.ticks,
-        parse_projectiles: false,
+        parse_projectiles: q.flights,
         parse_grenades: false,
         parse_weapons: false,
         vector_props_as_lists: false,
