@@ -53,6 +53,9 @@
 And also:
 
 - **Synced music:** the app listens to the song before recording. The best round lands on the drop, and the kills and cuts fall on the beat.
+- **Replay Buffer:** records the window of Discord, or of another app, while it is open. F9 saves the last minutes, with your voice if you want.
+- **Optimization:** shows how busy the PC is and frees memory and disk before you play. It never touches CS2.
+- **Cameras of a movie:** dives, orbits, the path of the bullet, split screen and more, in most rounds by themselves or in as many as you ask.
 - **Music downloads:** paste a link and get an MP3 or MP4 in the quality you want, with [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - **Favorite matches:** star the ones you want to find quickly.
 - **Victim's view:** after a multikill, the camera of the players you killed.
