@@ -59,7 +59,7 @@ src/                   interface
   ui.tsx                 controls; thumbs.ts draws the thumbnails on a canvas
 src-tauri/src/         engine
   steam.rs   Steam, CS2 folders, replays and share code
-  songs.rs   NCS music: panel with the site (ncs.css adapts it), downloaded file and credit
+  songs.rs   YouTube Music and NCS: panel with the site (ncs.css adapts NCS), the chosen song and the credit
   matches.rs history of matches (Steam) and download of the demos
   demo.rs    reads the demo: kills, rounds, clutches
   plan.rs    kills/rounds + options -> clips to record
@@ -188,9 +188,13 @@ DemoTools2 comes with the app, and it is how `base()` finds the app's folder.
 
 **Favorites:** the star of a downloaded match keeps the file name of the demo in `favorites` (`settings.json`).
 
-**NCS music** (inside the match) shows the lists of NCS in a panel of the app. You listen and click **Use**; the song goes
-into the video and the credit NCS asks for goes to the description by itself. The files are in
-`%APPDATA%\CS2HighlightGenerator\musicas`. The NCS terms do not let a program download by itself.
+**YouTube Music** (inside the match, `songs.rs`) opens the site in a panel of the app. You play a song and click **Use this song**: the app asks the site's player which one it is (`playing`),
+and `downloads.rs` brings it by yt-dlp as an MP3 of 320 kbps, in the same queue and folder of the Download music tab. It works without an account; the one of Settings > Accounts is valid there.
+The name of the file, `Artist - Song`, is the credit in the description. YouTube sometimes refuses yt-dlp for a while (`not a bot`): the app says so and does not try to get around it.
+When testing, few downloads and no scripts over its pages: that is what makes it refuse.
+
+**NCS** (same panel) shows the lists of NCS. You listen and click **Use**; the song goes into the video and the credit NCS asks for goes to the description by itself.
+The files are in `%APPDATA%\CS2HighlightGenerator\musicas`, each with its credit in a `.txt`. The NCS terms do not let a program download by itself: the button is the one of the site.
 Without an account, NCS allows 3 songs a day; with **Sign in to NCS**, 20. The sign-in stays in the app.
 
 **Picture:** CS2 records in 4:3 as tall as the video (1920x1440 for 1440p) and the video is stretched to 16:9, with 150% saturation. Both are in the settings.
