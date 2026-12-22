@@ -1,6 +1,6 @@
 [package]
 name = "cs2-highlights"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 
 [lib]
@@ -24,6 +24,7 @@ bzip2 = "0.6"
 base64 = "0.22"
 png = "0.18"
 sha2 = "0.11"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] } # the maps of CS2 (walls.rs)
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 winreg = "0.55"
 tempfile = "3"
@@ -35,7 +36,8 @@ windows = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Threading", "Win32_System_StationsAndDesktops",
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints",
     "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
-    "Win32_System_Performance", "Win32_System_Diagnostics_Debug",
+    "Win32_System_Performance", "Win32_System_Diagnostics_Debug", "Win32_Graphics_Dwm",
+    "Win32_System_Registry", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation",
 ] }
 
 [profile.dev.package."*"]
