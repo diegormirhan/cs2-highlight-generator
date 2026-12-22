@@ -56,6 +56,7 @@ And also:
 - **Replay Buffer:** records the window of Discord, or of another app, while it is open. F9 saves the last minutes, with your voice if you want.
 - **Optimization:** shows how busy the PC is and frees memory and disk before you play. It never touches CS2.
 - **Cameras of a movie:** dives, orbits, the path of the bullet, split screen and more, in most rounds by themselves or in as many as you ask.
+- **Music inside the app:** listen on YouTube Music or NCS and put the song in the video with one click.
 - **Music downloads:** paste a link and get an MP3 or MP4 in the quality you want, with [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - **Favorite matches:** star the ones you want to find quickly.
 - **Victim's view:** after a multikill, the camera of the players you killed.
@@ -138,4 +139,4 @@ An update of the game can break HLAE until a new version comes out. Download the
 ## License
 
 The code is [GPL v3](LICENSE). The licenses of what it uses are in [CREDITS.txt](CREDITS.txt).
-The images of the game belong to Valve. This project is not affiliated with Valve, HLTV or NCS.
+The images of the game belong to Valve. This project is not affiliated with Valve, HLTV, YouTube or NCS.
