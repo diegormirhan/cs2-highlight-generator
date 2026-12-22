@@ -4,7 +4,8 @@ import { ArrowDownToLine, Check, ChevronRight, FolderOpen, RotateCw, Search, Sta
 import { useEffect, useRef, useState } from "react";
 import { api, type Demo, mmss, type Settings, type Summary, when } from "./api";
 import { Ring } from "./Run";
-import { Button, Segmented, useNotify, useTry } from "./ui";
+import { VideoSettings } from "./SettingsPage";
+import { Button, Options, Segmented, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const summaries = new Map<string, Summary | "bad">(); // each takes ~1 s: kept while the app is open
@@ -118,6 +119,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
               placeholder={tr("Share code of the match", "Share code da partida")} aria-label={tr("Share code of the match", "Share code da partida")} spellCheck={false} />
           </label>
           <Button look="plain" aria-label={tr("Look for new matches", "Buscar partidas novas")} title={tr("Look for new matches", "Buscar partidas novas")} disabled={steam.busy} onClick={ask} icon={<RotateCw size={15} className={steam.busy ? "spin" : ""} />} />
+          <Options title={tr("Video settings", "Ajustes dos vídeos")}><VideoSettings settings={settings} change={change} /></Options>
           <Button onClick={browse} icon={<FolderOpen size={15} />}>{tr("Open file…", "Abrir arquivo…")}</Button>
         </div>
       </header>
