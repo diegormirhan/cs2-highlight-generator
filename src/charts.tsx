@@ -58,21 +58,23 @@ function useWidth() {
 
 const path = (points: [number, number][]) => points.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join("");
 
-/** The shape of a trend. Under the pointer it hands over the place, so that the big number above can follow. */
-export function Spark({ values, at, setAt }: { values: number[]; at: number | null; setAt: (i: number | null) => void }) {
+/** The shape of a trend. Under the pointer it hands over the place, so that the big number above can follow.
+    `range`: fixed limits instead of the ones of the values. `room`: how many values fill the width; fewer stay at the right end. */
+export function Spark({ values, at = null, setAt, range, room = values.length }: { values: number[]; at?: number | null; setAt?: (i: number | null) => void; range?: [number, number]; room?: number }) {
   const id = useId();
   if (values.length < 2) return null;
-  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
-  const x = (i: number) => (i / (values.length - 1)) * 400, y = (v: number) => 84 - ((v - lo) / span) * 70;
+  const [lo, hi] = range ?? [Math.min(...values), Math.max(...values)], span = hi - lo || 1;
+  const x = (i: number) => ((i + room - values.length) / (room - 1)) * 400, y = (v: number) => 84 - ((v - lo) / span) * 70;
   const line = path(values.map((v, i) => [x(i), y(v)]));
   return (
-    <div className="spark" aria-hidden onPointerLeave={() => setAt(null)} onPointerMove={(e) => {
+    <div className="spark" aria-hidden onPointerLeave={() => setAt?.(null)} onPointerMove={(e) => {
+      if (!setAt) return;
       const b = e.currentTarget.getBoundingClientRect();
       setAt(Math.min(values.length - 1, Math.max(0, Math.round(((e.clientX - b.left) / b.width) * (values.length - 1)))));
     }}>
       <svg viewBox="0 0 400 96" preserveAspectRatio="none">
         <defs><linearGradient id={id} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="var(--chart)" stopOpacity=".26" /><stop offset="1" stopColor="var(--chart)" stopOpacity="0" /></linearGradient></defs>
-        <path d={`${line}L400 96L0 96Z`} fill={`url(#${id})`} />
+        <path d={`${line}L400 96L${x(0)} 96Z`} fill={`url(#${id})`} />
         <path d={line} fill="none" stroke="var(--chart)" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
       </svg>
       {at !== null && at < values.length && <><i style={{ left: `${x(at) / 4}%` }} /><b style={{ left: `${x(at) / 4}%`, top: `${y(values[at]) / 0.96}%` }} /></>}
