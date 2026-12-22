@@ -6,7 +6,7 @@ Read this before touching the code. `README.md` is the front page for people; th
 
 A free, local Windows app that turns CS2 matches into videos. It reads the demo (`.dem`), chooses the best plays,
 opens CS2 hidden, records, edits to the beat of the music and gives back the video, Shorts, thumbnails and texts for YouTube.
-It also records clips while the person plays and shows the statistics of the account.
+It also records clips while the person plays, keeps the last minutes of the window of another app (Replay Buffer) and shows the statistics of the account.
 
 **Tauri 2** (Rust) with **React**, **Motion** and **Radix UI**.
 
@@ -68,7 +68,10 @@ src-tauri/src/         engine
   skins.rs   skins: reads the files of CS2 (pak01) and writes DemoTools2.cfg
   post.rs    FFmpeg: intro, slow motion, music, text, transitions, volume, final video and Short
   card.rs    text of the clutch ("1x3"): lands with impact and sends out waves of its outline, frame by frame, in a transparent video
-  cine.rs    camera of the intro: from in front of the victim to my eyes, as a HLAE campath
+  cine.rs    camera path: from in front of the victim to my eyes, as a HLAE campath
+  cams.rs    cameras of the other big effects (dive, travelling, dolly zoom, x-ray, orbit, bullet, other angle), only through space the demo or the map proves free
+  walls.rs   the walls of a map, read from the installed CS2 (`world_physics` in its .vpk), and the way of the dive through what is empty
+  effects.rs which rounds get a big effect, and what the last videos had
   music.rs   listens to the song (beats, sections, drops, hits) and decides the order, the cuts and the time of the clips
   downloads.rs  Download music tab: yt-dlp, one queue, MP3 or MP4
   tools.rs   dependencies: which programs the PC has and how to install the others
@@ -76,8 +79,8 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `clips.rs` and `live.rs` (clips during the game), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins),
-`discord.rs` and `presence.rs` (status), `update.rs` (update of the app), `audio.rs` (beats of the music).
+Other modules: `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins),
+`discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
 
@@ -88,7 +91,9 @@ Everything is in `%APPDATA%\CS2HighlightGenerator`, created the first time the a
 | `settings.json` | Settings. A bad key goes back to its default without losing the others (`Settings::parse`). |
 | `videos_salvos.json` | List of videos with title, description and tags. |
 | `partidas_<steamid>.json`, `historico\`, `stats\` | History and numbers of the matches. |
+| `efeitos_usados.json` | The effects of the last videos and Shorts, for the next one to differ. |
 | `musicas\`, `clips\`, `app.log` | Downloaded songs, clips still to be saved and the log. |
+| `replay\` | The last minutes of the Replay Buffer. Emptied when the app opens and when the buffer is turned off. |
 | `capas\` | A small frame of each Short and clip, for the lists. Never put a `<video>` in a list: it opens each whole file and freezes the app. |
 
 `.env` is only for developers (`STEAMID` and `DEMO`, for the tests with real demos). The build creates it from `.env.example`.
@@ -114,22 +119,47 @@ Canceling loses nothing: the finished clips are used next time. Making the same 
 `meus_highlights_2.mp4`, `_3`… without deleting the previous one.
 
 Each match becomes a folder in `Videos\CS2 Highlights\<date>_<map>\`, with the final video, the separate clips
-(`meu_pov\`, `pov_vitimas\`, `partida\`), `short.mp4`, `short_2.mp4`…, `thumbnails\` and `console.log`.
+(`meu_pov\`, `pov_vitimas\`, `replay\`, `partida\`), `short.mp4`, `short_2.mp4`…, `thumbnails\` and `console.log`.
 
 **Editing:** the unit is the round: a selected round goes in whole, and its parts stay together, with straight cuts between them. The video opens
 with your name and the numbers on top until the first kill; there is no text on the clips. With music, the best round comes on the main drop (without
-music, it opens the video). Until shortly before its first kill, a camera (`cine.rs`) stays in front
-of the victim, close, for about 1 s, and flies along the line of the shot to my eyes, in the same take. It only goes in if the victim
-walks forward and there is no smoke on the way nor a kill through a wall or smoke; otherwise, the intro is the usual one. The Short starts already in my eyes. The last kill of a 4K, ACE or clutch is in slow motion.
+music, it opens the video). The last kill of a 4K, ACE or clutch is in slow motion.
 A won clutch is a single take, without the victims' view in that round (it splits only if 12 s pass between two kills): when it becomes
 1 against N (up to 6 s before the first kill), the game darkens in slow motion for 1.7 s, with "1xN" and a deep impact on top.
 The text always shows: if the clip starts after that (the camera of the intro), it comes in with the clip; in the first clip of the video, right after the title.
-A single kill takes up to 4 s. Each victim's view lasts 1.4 s (1 to 1.5 s with music), only in multikills and clutches. The number of kills
+A single kill takes up to 4 s. Each victim's view lasts 1.4 s (1 to 1.5 s with music), only in multikills that are not a clutch. The number of kills
 (title, intro, thumbnail) is the one of the whole match; only the Short of one round has the name of the play. **Order** (`order`): `auto` puts the best round on the main drop, the second at the end, and lets the music choose the
 place of the others; `match` follows the match; `best_last` opens with the second and ends with the best.
 
+**Big effects** (`effects.rs`): by default the app chooses them (`auto_effects`, `effects::fill`): at least 4 of each 5 rounds get one, always the ones with 3 kills or more
+or a clutch, and as many different kinds as the rounds take, never the same twice in a row; only single kills and simple rounds stay without. `real_cover` measures it with the local demos.
+Turned off, each kind has its count: the victims' views (`death_screens`, 2), the camera path (`camera_paths`, 2) and the freeze frame (`freezes`, 0), each in as many
+rounds as asked. One for each round at most, a round free between two of them, never the same kind twice in a row, spread over the video. What does not fit
+is left out and the page of the match says so. In the camera path (`cine.rs`) a camera stays in front of the victim, close, for about 1 s, until shortly before the first kill,
+and flies along the line of the shot to my eyes, in the same take. A round takes it only if the victim walks forward and there is no smoke on the way nor a kill
+through a wall or smoke. The freeze frame stops the picture for 1.2 s at the last kill, with "3K", "4K" or "ACE" over it, instead of slow motion.
+Nine more start at 0, under **More cameras** (`effects::Big`, in the order that settles a tie):
+- before the first kill, ending in my eyes, each in the place of the camera path: `dives`, `travels`, `dollies`, `xrays`;
+  The dive is one soft curve of 4 s (`walls::ways`): from the open sky, never through a roof, a wall or up again, by a door or a window when I am inside, slow to leave and to arrive.
+  The way is a rod pulled straight in the empty space of the map, and the best one is the one that turns least. Slow and simple on purpose: fast or with many moves it looks like a robot.
+  Rounds under the open sky come first (`cams::outdoors`); the ones under a roof only when those are not enough;
+- one kill again, right after its round: `orbits` (only the last kill), `bullets` and `angles` in a free camera (`cams.rs`), and `enemy_replays`, as who died saw it, for a flick
+  (25 degrees in 0.2 s) or a kill through a wall, never in a clutch. CS2 records as many times more frames as the replay is slowed (`Big::rate`), so none repeats;
+- `splits`: at the last kill of a round with 2 or more, or a clutch, the victim's view takes half of the screen. It is a second clip with the same ticks as mine (`_lado`), without its sound.
+
+`cine::free` tells whether a round suits a camera (not while I am flashed: the white screen covers it too); a kind that none suits is left out and named in the notice. `pick` adds one effect at a time while they fit: trying every
+combination of 12 kinds would take forever. The name of a clip ends in its camera (`_cena`, `_dive`, `_orbit`…, `Big::tag`), so one is never taken for another. The replays are in `replay\`.
+The script for OBS leaves the free cameras out.
+Which kind comes first, where and the strength of each zoom change from the last videos (`variety_memory`), without chance: the page shows what the video will have.
+There the rounds can be dragged to another order, for that video only (`order` = `custom`).
+
+**Small effects**, off at first: kill counter, camera shake (AWP, Deagle, grenades), whoosh and the black bars of cinema while a camera flies into my eyes (`bars`, not in the Shorts). My kills stay in the kill feed until the round is over (`mirv_deathmsg lifetimeMod`).
+
+**Shorts:** only won clutches with 3 kills or more. The game is 1500 of the 1920 tall (`tall`), the kill feed goes across the top from the first kill, and the last one brings
+"3K", "4K" or "ACE". The rounds take turns between the camera path and the other cameras into my eyes that are on, recorded again for them if needed; with only one, the freeze frame comes in between.
+
 **Impact rounds:** each round gets a score: how many kills and how fast, clutch, how much they changed the chance of
-winning the round, health, weapons of both sides, score and whether the round was won. The highest one (the star in the match) goes to the main drop and becomes the Short and the background of the thumbnail. "Impact rounds only" leaves in the video just the ones that stand out in that match.
+winning the round, health, weapons of both sides, score and whether the round was won. The highest one (the star in the match) goes to the main drop and becomes the background of the thumbnail. "Impact rounds only" leaves in the video just the ones that stand out in that match.
 
 **Sync with the music** (`music.rs`): works for any song and happens **before** recording, so CS2 records only the part the music asks for.
 1. Listen: spectrum every 10 ms in 40 bands, hits (SuperFlux), tempo by autocorrelation, beats by dynamic programming (Ellis),
@@ -182,6 +212,13 @@ game's `cfg` folder and does not touch its process. After turning it on, reopen 
 leaves the app by the clock (to end it, use **Quit** on its icon) or ends it, as set in **Settings > Application**.
 When the folder of the clips changes, the app asks whether the ones already saved come along (`relocate`); to another disk, each original leaves only after its copy is whole.
 
+**Replay Buffer** (`replay.rs`): while on (off by default, and it stays as left), films the window of the chosen app, Discord at first, whenever it is open and
+not minimized; never the screen. The picture is always 16:9, with the window in the middle (`clips::camera`; resized, it starts again to stay there). **Preview** films it apart, in small JPEGs, only while open. The recorder is the one of the clips (`Film` says what changes), with the
+pieces on the disk. The sound goes apart, as 10 s files of PCM, because a window that stands still gives no pictures to FFmpeg, which would then hold the sound too;
+the app's sound and the microphone are mixed only when saving. The button or the shortcut (F9) writes the last minutes filmed (1 to 120; the time without the
+window does not count) to `Replays`, inside the videos folder. The name of the file has the app and the length, and it is how the app knows its own;
+none is deleted by itself. Each shortcut is registered alone: never `unregister_all`.
+
 **Stats:** a single page, with filters of mode, map and period, over all the Premier and Competitive matches of the account. They come from CS2's personal data page on
 Steam, read in a window of the app after you sign in on it (`history.rs` and `history.js`), and are kept in `partidas_<steamid>.json`. The weapons table uses the numbers Steam keeps of the account since CS:GO (`Steam\appcache\stats`).
 The other views come from the downloaded demos, counted on the PC itself and checked against Valve's
@@ -205,6 +242,21 @@ To publish: raise `version` in `src-tauri\Cargo.toml` (the only one that counts)
 from `releases\v<version>` and the text of `notes.txt`. Do not change the name of the installer.
 
 **Accounts:** Settings > Accounts signs in to Steam, NCS and YouTube on the page of each one (`accounts.rs`); the session stays only in the WebView2 of this PC.
+
+**Settings:** the Settings tab has only what is general (application, Discord, accounts, dependencies, programs). What belongs to one tab is in the **Settings** button at its top
+(`Options` in `ui.tsx`, a panel beside the page): `VideoSettings` in Matches, a match and Videos, `ClipSettings` in Clips.
+
+**Optimization** (`optimize.rs`): only what can be undone or was disposable. The person's CS2 is never touched: `trim` skips it by name.
+The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The automatic one, when CS2 opens,
+goes without administrator, because the prompt would come up over the game. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode and GPU scheduling are only shown, with a button to the page of Windows that changes them.
+`clips.rs` tells when CS2 opens: the person's has a window on this desktop, the hidden one does not. The event `load` (every second, with the tab or CS2 open) has the use of CPU, GPU and RAM
+and the temperature of the GPU, from Windows and the driver's own library (ADL or NVML; without them, the Windows counters give only the use). There is no temperature of the CPU: Windows does not give it on most PCs.
+When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), and `overclock` starts AMD's own
+automatic overclock of the graphics card by ADLX, which comes with the driver. Both are undone when CS2 closes. The overclock only starts on a card as from the factory, because undoing it is AMD's reset,
+and the file `overclock` in the data folder has it undone even if the app died. The hidden CS2 turns none of them on.
+The overclock of the processor is a row with the steps and a button that opens AMD Software (`amd_software`), shown only with a Ryzen and that program: AMD gives no API for it, it needs a restart and stays on outside CS2.
+Never write to the processor by the driver of Ryzen Master: it is not documented and can change the BIOS.
+Left out on purpose: priority of CS2, registry, services, shader cache and Prefetch.
 
 **Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the sidebar and the player are always
 dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and those two areas get dark text, only in the built app.
