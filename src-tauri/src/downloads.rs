@@ -56,10 +56,11 @@ fn explain(log: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| log.contains(w));
     let why = if has(&["Unsupported URL"]) { tr!("That site is not supported.", "Esse site não é aceito.") }
         else if has(&["Private video", "Video unavailable", "removed"]) { tr!("That video is private or no longer exists.", "Esse vídeo é privado ou não existe mais.") }
+        else if has(&["not a bot"]) { tr!("YouTube refused this download for now: too many in a row, usually. Wait a while and try again.", "O YouTube recusou este download por enquanto, em geral por muitos seguidos. Espere um pouco e tente de novo.") }
         else if has(&["Sign in", "login", "cookies"]) { tr!("That video only opens when signed in on the site.", "Esse vídeo só abre com login no site.") }
         else if has(&["getaddrinfo", "timed out", "Unable to connect"]) { tr!("Could not open the page. Check your internet.", "Não consegui abrir a página. Confira a internet.") }
         else { tr!("Could not download it. If other videos fail too, update yt-dlp in Settings > Dependencies.", "Não deu para baixar. Se outros vídeos também falham, atualize o yt-dlp em Ajustes > Dependências.") };
-    if line.is_empty() { why.into() } else { format!("{why} ({})", line.chars().take(160).collect::<String>()) }
+    if line.is_empty() || has(&["not a bot"]) { why.into() } else { format!("{why} ({})", line.chars().take(160).collect::<String>()) }
 }
 
 pub fn info(url: &str) -> Res<Media> {
@@ -82,8 +83,9 @@ fn media(v: &Value) -> Res<Media> {
     Ok(Media { title: text(["title", "id", "id"]), author: text(["artist", "uploader", "channel"]), seconds: v["duration"].as_f64().unwrap_or(0.0), heights })
 }
 
+/// `name`: of the MP3, which becomes the credit of the song in the description.
 /// `quality`: kbps of an MP3, or the height of an MP4 (0 = the best there is).
-fn options(video: bool, quality: u32, folder: &Path) -> Vec<String> {
+fn options(video: bool, quality: u32, folder: &Path, name: &str) -> Vec<String> {
     let mut a = args![
         "--windows-filenames", "--no-mtime", "--newline", "--progress", "--progress-template",
         "download:HL %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s",
@@ -94,9 +96,16 @@ fn options(video: bool, quality: u32, folder: &Path) -> Vec<String> {
         // of the same size, what Windows and the editors open without more programs
         args!["-f", "bv*+ba/b", "-S", format!("{size},fps,vcodec:h264,acodec:aac"), "--merge-output-format", "mp4", "--remux-video", "mp4", "-o", "%(title).150B [%(height)sp].%(ext)s"]
     } else {
-        args!["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", format!("{quality}K"), "--embed-metadata", "-o", "%(title).150B.%(ext)s"]
+        args!["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", format!("{quality}K"), "--embed-metadata", "-o", format!("{}.%(ext)s", file_name(name))]
     });
     a
+}
+
+/// `title` as a file, and as text in a template of yt-dlp.
+fn file_name(title: &str) -> String {
+    let name: String = title.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c }).take(120).collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ").replace('%', "%%");
+    if name.trim_matches('.').is_empty() { "%(title).150B".into() } else { name }
 }
 
 /// How much of it came, from one of the lines asked for above.
@@ -106,12 +115,12 @@ fn percent(line: &str) -> Option<f64> {
     Some((100.0 * done / total.max(1.0)).clamp(0.0, 100.0))
 }
 
-pub fn start(handle: &AppHandle, url: String, title: String, video: bool, quality: u32) -> Res<()> {
+pub fn start(handle: &AppHandle, url: String, title: String, video: bool, quality: u32) -> Res<u32> {
     let url = page(&url)?;
     let folder = PathBuf::from(Settings::load().download_dir);
     std::fs::create_dir_all(&folder).map_err(|e| t!("Could not use the folder {}: {e}", "Não consegui usar a pasta {}: {e}", folder.display()))?;
     let mut c = ytdlp()?;
-    c.args(options(video, quality, &folder)).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(options(video, quality, &folder, &title)).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
     let state = handle.state::<Downloads>();
     let id = {
         let mut all = state.all.lock().unwrap();
@@ -139,7 +148,7 @@ pub fn start(handle: &AppHandle, url: String, title: String, video: bool, qualit
             Err(e) => change(&|d| (d.state, d.error, d.pid) = ("error", e.clone(), 0)),
         };
     });
-    Ok(())
+    Ok(id)
 }
 
 /// Runs yt-dlp; returns the file it made. `began(pid)`: whether it should go on.
@@ -196,14 +205,16 @@ mod tests {
     fn pages_formats_and_progress() {
         assert!(page(" https://www.youtube.com/watch?v=x ").is_ok());
         for bad in ["--exec calc", "file:///C:/x", "C:\\x.mp4", "ytsearch:abc", "http://localhost/x", ""] { assert!(page(bad).is_err(), "{bad}") }
-        let a = |video, q| options(video, q, Path::new("C:/m")).join(" ");
+        let a = |video, q| options(video, q, Path::new("C:/m"), "T").join(" ");
         assert!(a(false, 320).contains("--audio-format mp3 --audio-quality 320K") && a(true, 1080).contains("res:1080,fps") && a(true, 0).contains("-S res,fps"));
+        assert_eq!((file_name("AC/DC: 100% \"Live\"").as_str(), file_name("..").as_str()), ("AC DC 100%% Live", "%(title).150B"));
         assert_eq!((percent("HL 50 200"), percent("HL 5 NA"), percent("[x] y")), (Some(25.0), None, None));
         let v = serde_json::json!({ "title": "T", "uploader": "U", "duration": 61, "formats": [{ "vcodec": "none", "height": 1 }, { "vcodec": "av1", "height": 720 }, { "vcodec": "h", "height": 1080 }, { "vcodec": "h", "height": 720 }] });
         let m = media(&v).unwrap();
         assert_eq!((m.title.as_str(), m.author.as_str(), m.heights), ("T", "U", vec![1080, 720]));
         assert!(media(&serde_json::json!({ "_type": "playlist" })).is_err());
         assert!(explain("ERROR: [x] Private video. Sign in").starts_with("That video is private"));
+        assert!(explain("ERROR: [x] Sign in to confirm you're not a bot. Use --cookies").starts_with("YouTube refused"));
     }
 
     /// A real one: URL=<page> OUT=<folder> [VIDEO=360] cargo test real_download -- --ignored --nocapture
@@ -215,7 +226,7 @@ mod tests {
         eprintln!("{} | {} | {} s | {:?}", m.title, m.author, m.seconds, m.heights);
         let mut c = ytdlp().unwrap();
         let height = std::env::var("VIDEO").ok().and_then(|v| v.parse().ok());
-        c.args(options(height.is_some(), height.unwrap_or(320), Path::new(&std::env::var("OUT").unwrap()))).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.args(options(height.is_some(), height.unwrap_or(320), Path::new(&std::env::var("OUT").unwrap()), &m.title)).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
         eprintln!("{}", fetch(c, &|_| true, &|p| eprint!("{p:.0}% ")).unwrap());
     }
 }
