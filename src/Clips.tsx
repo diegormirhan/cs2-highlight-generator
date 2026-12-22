@@ -1,11 +1,12 @@
-// Clips recorded while the user plays: what the recorder is doing now and the files it made. The options are in Settings.
+// Clips recorded while the user plays: what the recorder is doing now and the files it made. Its options are behind the Settings button.
 import { listen } from "@tauri-apps/api/event";
-import { FolderOpen, Play, Power, Settings as Gear, Trash2 } from "lucide-react";
+import { FolderOpen, Play, Power, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type Clip, type ClipData, type Entry, type Settings, when } from "./api";
 import { MapTile } from "./Matches";
 import { Cover, type PlayFn } from "./Player";
-import { Button, Select, useNotify, useTry } from "./ui";
+import { ClipSettings } from "./SettingsPage";
+import { Button, Options, Select, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const LABEL: Record<string, string> = { ACE: "Ace", FACA: tr("Knife", "Faca"), Clipe: tr("Shortcut", "Atalho") };
@@ -15,7 +16,7 @@ const entry = (c: Clip): Entry => ({
 const nice = (map: string) => map.replace(/^\w{2}_/, "").replace(/^./, (c) => c.toUpperCase());
 export const keyName = (key: string) => key.replace(/Key|Digit/, "").replaceAll("+", " + ");
 
-export function Clips({ settings, change, play, options }: { settings: Settings; change: (s: Partial<Settings>) => void; play: PlayFn; options: () => void }) {
+export function Clips({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play: PlayFn }) {
   const [data, setData] = useState<ClipData | null>(null);
   const [shown, setShown] = useState("all");
   const attempt = useTry(), notify = useNotify();
@@ -45,7 +46,7 @@ export function Clips({ settings, change, play, options }: { settings: Settings;
         <div className="actions">
           {kinds.length > 1 && <Select label={tr("Kind of clip", "Tipo de clipe")} value={shown} set={setShown} options={[["all", tr("All", "Todos")], ...kinds.map((k): [string, string] => [k, LABEL[k] ?? k])]} />}
           {!!data?.list.length && <Button icon={<FolderOpen size={15} />} onClick={() => attempt(() => api.open(data.folder))}>{tr("Open folder", "Abrir pasta")}</Button>}
-          <Button icon={<Gear size={15} />} onClick={options}>{tr("Options", "Opções")}</Button>
+          <Options title={tr("Clips settings", "Ajustes dos clipes")}><ClipSettings settings={settings} change={change} /></Options>
         </div>
       </header>
 
