@@ -237,7 +237,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             {!whole && <SwitchRow label={tr("Slow motion", "Câmera lenta")} hint={tr("On the last kill of a 4K, ACE or clutch", "Na última kill de 4K, ACE ou clutch")} on={settings.slowmo} set={(v) => change({ slowmo: v })} />}
           </Group>
           <Group title={tr("Music", "Música")} note={settings.music ? tr("The app listens to the song before recording: the best play lands on the drop, and the other kills and the cuts fall on the beat.", "O app ouve a música antes de gravar: a melhor jogada entra no drop, e as outras kills e os cortes caem na batida.") : undefined}>
-            <Row label={tr("NCS music", "Músicas da NCS")} hint={tr("Phonk, trap, gaming and more", "Phonk, trap, gaming e mais")}>
+            <Row label={tr("Find a song", "Procurar música")} hint={tr("On YouTube Music or NCS", "No YouTube Music ou na NCS")}>
               <Button onClick={() => setSongs(true)}>{tr("Browse songs…", "Ver músicas…")}</Button>
             </Row>
             <PathRow label={tr("Background music", "Música de fundo")} value={settings.music} set={(music) => change({ music })} empty={tr("Game sound only", "Só o som do jogo")} clear={tr("Remove", "Tirar")}
