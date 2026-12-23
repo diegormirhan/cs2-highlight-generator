@@ -5,7 +5,7 @@ import { ArrowDownToLine, RefreshCw, X } from "lucide-react";
 import { api, type Career, type MatchStats, type Past, type WeaponStats } from "./api";
 import { Bubbles, Columns, Evolution, Meter, Num, Ring, Spark } from "./charts";
 import { MapTile } from "./Matches";
-import { Button, Segmented, Select, useTry } from "./ui";
+import { Button, Segmented, Select, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
 
 type Sum = Omit<MatchStats, "name" | "map" | "date" | "score" | "premier" | "rating" | "swing">;
@@ -284,6 +284,9 @@ function List({ list }: { list: Past[] }) {
   );
 }
 
+/** Steam's page, and the last matches it does not list yet. */
+const listed = (k: Awaited<ReturnType<typeof api.stats>> | null) => [...(k?.history ?? []), ...(k?.recent ?? []).filter((r) => !k!.history.some((m) => m.date === r.date))];
+
 /** The demo of a match: Steam and the demo may disagree on when it started. */
 type Played = { date: number; map: string; score: [number, number]; deaths: number };
 const same = (a: Played, b: Played) => a.map === b.map && a.score.join() === b.score.join() && a.deaths === b.deaths && Math.abs(a.date - b.date) < 3 * 3600e3;
@@ -300,16 +303,23 @@ export function Stats({ matches }: { matches: () => void }) {
   const [mode, setMode] = useState("all");
   const [map, setMap] = useState("all");
   const [span, setSpan] = useState("all");
-  const here = useRef(true);
-  const attempt = useTry();
+  const here = useRef(true), counting = useRef(false);
+  const attempt = useTry(), notify = useNotify();
 
   /** Counts the demos that are new. A damaged one is skipped. */
   const load = async () => {
     const first = await api.stats();
     if (here.current) setKnown(first);
-    for (const [i, path] of first.missing.entries()) {
+    if (!counting.current) {
+      counting.current = true;
+      void count(first.missing).catch((e) => { if (here.current) { setWork(""); setProblem(String(e)); } }).finally(() => { counting.current = false; });
+    }
+    return first;
+  };
+  const count = async (missing: string[]) => {
+    for (const [i, path] of missing.entries()) {
       if (!here.current) return;
-      setWork(tr(`Reading demo ${i + 1} of ${first.missing.length}…`, `Lendo a demo ${i + 1} de ${first.missing.length}…`));
+      setWork(tr(`Reading demo ${i + 1} of ${missing.length}…`, `Lendo a demo ${i + 1} de ${missing.length}…`));
       if (await api.addStats(path).then(() => true, () => false)) {
         const now = await api.stats();
         if (here.current) setKnown(now);
@@ -320,7 +330,7 @@ export function Stats({ matches }: { matches: () => void }) {
   };
   useEffect(() => {
     here.current = true;
-    load().catch((e) => { setProblem(String(e)); setKnown((k) => k ?? { career: null, premier: null, history: [], matches: [], missing: [] }); setWork(""); });
+    load().catch((e) => { setProblem(String(e)); setKnown((k) => k ?? { career: null, premier: null, history: [], recent: [], matches: [], missing: [] }); setWork(""); });
     return () => { here.current = false; };
   }, []);
 
@@ -336,22 +346,24 @@ export function Stats({ matches }: { matches: () => void }) {
     }
   });
 
-  /** Reads Steam's list, which asks for the sign-in the first time. */
+  /** Steam's page, which asks for the sign-in the first time, and Valve's service: the last matches, their demos and the rating. */
   const sync = () => attempt(async () => {
     setReading(tr("Opening Steam…", "Abrindo a Steam…"));
     const off = listen<number>("history", ({ payload }) => setReading(tr(`Reading your matches… ${num(payload)}`, `Lendo suas partidas… ${num(payload)}`)));
-    try {
-      await api.refreshHistory();
-      const now = await api.stats();
-      if (here.current) setKnown(now);
-    } finally {
-      void off.then((f) => f());
-      if (here.current) setReading("");
-    }
+    const before = listed(known).length;
+    const done = await Promise.allSettled([api.refreshHistory(), api.refreshMatches()]);
+    void off.then((f) => f());
+    if (!here.current) return;
+    setReading("");
+    const more = listed(await load()).length - before;
+    const found = more ? tr(`${many(more)} added.`, `${many(more)} a mais.`) : "";
+    const problems = done.flatMap((d) => (d.status === "rejected" ? [String(d.reason)] : []));
+    if (problems.length) notify({ text: [found, ...problems].filter(Boolean).join(" "), kind: "error" });
+    else notify(found || tr("No new match: everything is up to date.", "Nenhuma partida nova: está tudo em dia."));
   });
 
-  const demos = known?.matches ?? [], history = known?.history ?? [];
-  const every = [...history.map((m) => ({ ...m, rating: demos.find((d) => same(m, d))?.rating })), ...demos.filter((d) => !history.some((m) => same(m, d))).map(fromDemo)].sort((a, b) => a.date - b.date);
+  const demos = known?.matches ?? [], history = known?.history ?? [], all = listed(known);
+  const every = [...all.map((m) => ({ ...m, rating: demos.find((d) => same(m, d))?.rating })), ...demos.filter((d) => !all.some((m) => same(m, d))).map(fromDemo)].sort((a, b) => a.date - b.date);
   const inMode = every.filter((m) => mode === "all" || m.premier === (mode === "premier"));
   const since = Date.now() - Number(span) * 864e5;
   const inSpan = (l: Past[]) => (span === "all" ? l : span === "20m" ? l.slice(-20) : l.filter((m) => m.date >= since));
