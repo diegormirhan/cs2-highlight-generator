@@ -23,14 +23,16 @@ export type AppWindow = { exe: string; title: string };
 export type Replay = { path: string; app: string; date: number; size: number; seconds: number };
 export type ReplayData = { list: Replay[]; folder: string; status: { state: "" | "off" | "waiting" | "recording"; problem: string; saving: boolean; ready: boolean } };
 /** What happens by itself when CS2 opens. */
-export type OptimizeOptions = { clean_ram: boolean; calm_others: boolean; overclock: boolean };
+export type OptimizeOptions = { calm_others: boolean; overclock: boolean };
 /** The PC in this second. Null: this PC does not tell it. `peak`: the highest numbers of the last match. */
 export type Load = {
-  cpu: number; gpu: number | null; ram_used: number; ram_total: number; gpu_temp: number | null;
-  peak: { cpu: number; gpu: number | null; ram_used: number; gpu_temp: number | null } | null;
+  cpu: number; ghz: number | null; gpu: number | null; vram_used: number | null; vram_total: number | null; ram_used: number; ram_total: number; gpu_temp: number | null;
+  peak: { cpu: number; gpu: number | null; ram_used: number; vram_used: number | null; gpu_temp: number | null; seconds: number; gpu_mean: number } | null;
 };
 export type OldFile = { path: string; name: string; kind: "clip" | "replay" | "take"; bytes: number; date: number };
-export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
+/** What holds the fps back. `video`: the setting, its level and the % of fps it costs. */
+export type Fps = { cpu: string; ram: { sticks: number; speed: number; slow: boolean } | null; video: ["vsync" | "msaa" | "shadows" | "particles" | "textures", number, number][] | null };
+export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; memory_integrity: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
 export type WeaponStats = { kills: number; headshots: number; damage: number; shots: number; hits: number };
 export type MatchStats = { rating?: number | null; swing: number;
   name: string; map: string; date: number; score: [number, number]; premier: [number, number] | null;
@@ -56,7 +58,7 @@ export type ClipData = {
 };
 export type Demo = {
   path: string; name: string; date: number; ready: boolean;
-  info: { map: string; score: [number, number]; kills: number; deaths: number; seconds: number } | null;
+  info: Past | null;
 };
 export type Summary = { map: string; score: string; duration: number; rounds: number };
 export type Players = { players: [string, string][]; own: string; me: string | null };
@@ -105,7 +107,7 @@ export const api = {
   quit: () => invoke<void>("quit"),
   checkUpdate: () => invoke<string | null>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
-  stats: () => invoke<{ career: Career | null; premier: { rating: number; wins: number } | null; history: Past[]; matches: MatchStats[]; missing: string[] }>("stats"),
+  stats: () => invoke<{ career: Career | null; premier: { rating: number; wins: number } | null; history: Past[]; recent: Past[]; matches: MatchStats[]; missing: string[] }>("stats"),
   playChime: (name: string) => invoke<void>("play_chime", { name }),
   refreshHistory: () => invoke<void>("refresh_history"),
   addStats: (path: string) => invoke<void>("add_stats", { path }),
@@ -150,6 +152,7 @@ export const api = {
   download: (url: string, title: string, video: boolean, quality: number) => invoke<number>("download", { url, title, video, quality }),
   dropDownload: (id: number) => invoke<void>("drop_download", { id }),
   watchLoad: (on: boolean) => invoke<void>("watch_load", { on }),
+  fpsFacts: () => invoke<Fps>("fps_facts"),
   cleanRam: () => invoke<{ freed: number }>("clean_ram"),
   cleanTemp: () => invoke<{ freed: number; skipped: number }>("clean_temp"),
   binSize: () => invoke<{ bytes: number; count: number }>("bin_size"),
@@ -157,7 +160,7 @@ export const api = {
   oldFiles: () => invoke<OldFile[]>("old_files"),
   deleteOld: (paths: string[]) => invoke<{ freed: number }>("delete_old", { paths }),
   windowsStatus: () => invoke<WindowsStatus>("windows_status"),
-  openWindowsPage: (page: "game_mode" | "graphics" | "power" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
+  openWindowsPage: (page: "game_mode" | "graphics" | "power" | "memory_integrity" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
 };
 
 export const mmss = (s: number) => `${Math.floor(Math.round(s) / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;
