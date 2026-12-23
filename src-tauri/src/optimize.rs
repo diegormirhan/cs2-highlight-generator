@@ -1,7 +1,7 @@
 //! "Optimization" tab: makes the PC lighter before a match, only with what can be undone or was disposable, and shows
 //! how busy it is. The process of the CS2 the person opened is never opened, trimmed or changed.
 use crate::config::{app_dir, base, err, Res, Settings};
-use crate::{clips, win};
+use crate::{cams, clips, win};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
-use windows::core::{s, w, GUID, PCSTR, PCWSTR};
+use windows::core::{s, w, Interface, GUID, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::Threading::*;
@@ -26,7 +26,6 @@ extern "system" {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptimizeOptions {
-    pub clean_ram: bool,
     pub calm_others: bool,
     pub overclock: bool,
 }
@@ -59,7 +58,7 @@ pub fn leave() {
 
 pub fn run(handle: AppHandle, log: fn(&str)) {
     std::thread::spawn(move || {
-        let (mut was, mut sensors, mut peak, mut said) = (0, None::<Sensors>, None::<Peak>, false);
+        let (mut was, mut sensors, mut peak, mut said, mut seen) = (0, None::<Sensors>, None::<Peak>, false, true);
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let now = GAME.load(Relaxed);
@@ -70,11 +69,8 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
                 was = now;
                 if now != 0 {
                     peak = None;
+                    cams::forget();
                     let o = Settings::load().optimize;
-                    if o.clean_ram {
-                        // Without administrator, so only the person's own programs: the prompt of Windows would come up over the game.
-                        std::thread::spawn(trim);
-                    }
                     if o.calm_others { calm(true) }
                     if o.overclock {
                         log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
@@ -89,8 +85,9 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
                 if let Some(e) = done.as_ref().err().filter(|_| !said) { log(e) }
                 said = done.is_err();
             }
-            let shown = || handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
-            if now == 0 && !(WATCHED.load(Relaxed) && shown()) {
+            let shown = handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+            if std::mem::replace(&mut seen, shown) != shown { rest(&handle, !shown) }
+            if now == 0 && !(WATCHED.load(Relaxed) && shown) {
                 sensors = None;
                 continue;
             }
@@ -101,6 +98,17 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             load.peak = peak.clone();
             let _ = handle.emit("load", load);
         }
+    });
+}
+
+/// Nobody sees the window: its page goes on working, and gives back the memory it can.
+fn rest(handle: &AppHandle, on: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    let Some(w) = handle.get_webview("main") else { return };
+    let _ = w.with_webview(move |w| {
+        let page = unsafe { w.controller().CoreWebView2() }.and_then(|p| p.cast::<ICoreWebView2_19>());
+        let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+        if let Ok(p) = page { let _ = unsafe { p.SetMemoryUsageTargetLevel(level) }; }
     });
 }
 
@@ -442,7 +450,7 @@ pub fn delete_old(s: &Settings, recording: bool, paths: &[PathBuf]) -> Res<Freed
 // ---------- Windows ----------
 
 #[derive(Debug, Serialize)]
-pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, overclock: Option<bool>, cpu_overclock: bool }
+pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, memory_integrity: Option<bool>, overclock: Option<bool>, cpu_overclock: bool }
 
 /// Only reads. None: Windows keeps nothing about it.
 pub fn windows_status() -> Status {
@@ -452,6 +460,7 @@ pub fn windows_status() -> Status {
         game_mode: read(HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled").map(|v| v != 0),
         gpu_scheduling: read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode").map(|v| v == 2),
         high_power: power_plan().map(|p| [0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c, 0xe9a42b02_d5df_448d_aa00_03f14749eb61].contains(&p)), // High and Ultimate performance
+        memory_integrity: Some(read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled") == Some(1)),
         overclock: tuner().map(|c| unsafe { asks(c.auto, 7, None) }),
         cpu_overclock: amd_software().is_some(),
     }
@@ -488,6 +497,7 @@ pub fn open_windows_page(page: &str) -> Res<()> {
     let address = match page {
         "game_mode" => "ms-settings:gaming-gamemode",
         "graphics" => "ms-settings:display-advancedgraphics",
+        "memory_integrity" => "windowsdefender://coreisolation/",
         _ => return Err(format!("unknown page: {page}")),
     };
     std::process::Command::new("explorer").arg(address).spawn().map(drop).map_err(err)
@@ -496,17 +506,18 @@ pub fn open_windows_page(page: &str) -> Res<()> {
 // ---------- how busy the PC is ----------
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct Peak { cpu: f64, gpu: Option<f64>, ram_used: u64, gpu_temp: Option<f64> }
+pub struct Peak { cpu: f64, gpu: Option<f64>, ram_used: u64, vram_used: Option<f64>, gpu_temp: Option<f64>, seconds: f64, gpu_mean: f64 }
 
 impl Peak {
     fn with(self, l: &Load) -> Self {
         let top = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).reduce(f64::max);
-        Self { cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
+        let seconds = self.seconds + 1.0;
+        Self { seconds, gpu_mean: self.gpu_mean + (l.gpu.unwrap_or(0.0) - self.gpu_mean) / seconds, vram_used: top(self.vram_used, l.vram_used), cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct Load { cpu: f64, gpu: Option<f64>, ram_used: u64, ram_total: u64, gpu_temp: Option<f64>, peak: Option<Peak> }
+pub struct Load { cpu: f64, ghz: Option<f64>, gpu: Option<f64>, vram_used: Option<f64>, vram_total: Option<f64>, ram_used: u64, ram_total: u64, gpu_temp: Option<f64>, peak: Option<Peak> }
 
 type Card = Box<dyn Fn() -> (Option<f64>, Option<f64>)>; // use and temperature
 
@@ -514,12 +525,21 @@ struct Sensors {
     times: Option<(u64, u64)>, // idle and total, of all the cores
     card: Option<Card>,
     counters: Option<Counters>,
+    mhz: Option<u32>,          // of the processor, without the boost
+    vram_total: Option<f64>, // bytes
 }
 
 impl Sensors {
     fn new() -> Self {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let key = |path: &str| RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path).ok();
+        let cards = key(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
         let card = nvidia().or_else(amd);
-        Self { times: None, counters: if card.is_none() { Counters::new() } else { None }, card }
+        Self {
+            times: None, counters: Counters::new(card.is_none()), card,
+            mhz: key(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").and_then(|k| k.get_value("~MHz").ok()),
+            vram_total: cards.and_then(|c| c.enum_keys().flatten().filter_map(|k| c.open_subkey(k).ok()?.get_value::<u64, _>("HardwareInformation.qwMemorySize").ok()).max()).map(|b| b as f64),
+        }
     }
 
     /// None the first time: the use of the CPU is the difference between two readings.
@@ -528,13 +548,14 @@ impl Sensors {
         unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
         let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
         let now = (n(idle), n(kernel) + n(user)); // the kernel time counts the idle one
-        let counted = self.counters.as_ref().and_then(Counters::read);
+        let (counted, vram_used, boost) = self.counters.as_ref().map(Counters::read).unwrap_or_default();
         let old = self.times.replace(now)?;
         let total = now.1.saturating_sub(old.1).max(1) as f64;
         let (gpu, gpu_temp) = self.card.as_ref().map(|c| c()).unwrap_or_default();
         let (ram_used, ram_total) = ram();
         let cpu = (100.0 * (1.0 - now.0.saturating_sub(old.0) as f64 / total)).clamp(0.0, 100.0).round();
-        Some(Load { cpu, gpu: gpu.or(counted), ram_used, ram_total, gpu_temp, peak: None })
+        let ghz = boost.zip(self.mhz).map(|(b, m)| b / 100.0 * f64::from(m) / 1000.0);
+        Some(Load { cpu, ghz, gpu: gpu.or(counted), vram_used, vram_total: self.vram_total, ram_used, ram_total, gpu_temp, peak: None })
     }
 }
 
@@ -601,22 +622,24 @@ fn amd() -> Option<Card> {
     }
 }
 
-/// Windows' own counter of the use of the GPU, for when the driver does not tell.
-struct Counters { query: PDH_HQUERY, gpu: PDH_HCOUNTER }
+/// Windows' own counters: the memory of the GPU, the clock of the processor (% of the one without the boost) and, for when
+/// the driver does not tell, the use of the GPU.
+struct Counters { query: PDH_HQUERY, gpu: Option<PDH_HCOUNTER>, vram: PDH_HCOUNTER, boost: PDH_HCOUNTER }
 
 impl Counters {
-    fn new() -> Option<Self> {
+    fn new(gpu: bool) -> Option<Self> {
         let mut query = Default::default();
         if unsafe { PdhOpenQueryW(None, 0, &mut query) } != 0 {
             return None;
         }
-        let mut me = Self { query, gpu: Default::default() };
-        (unsafe { PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut me.gpu) } == 0).then_some(me)
+        let add = |path| { let mut c = Default::default(); unsafe { PdhAddEnglishCounterW(query, path, 0, &mut c) }; c }; // one that fails reads as nothing
+        Some(Self { query, gpu: gpu.then(|| add(w!(r"\GPU Engine(*)\Utilization Percentage"))), vram: add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage")), boost: add(w!(r"\Processor Information(_Total)\% Processor Performance")) })
     }
 
-    fn read(&self) -> Option<f64> {
+    fn read(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         unsafe { PdhCollectQueryData(self.query) };
-        busiest(values(self.gpu))
+        let top = |c| values(c).into_iter().map(|v| v.1).reduce(f64::max);
+        (self.gpu.and_then(|c| busiest(values(c))), top(self.vram), top(self.boost))
     }
 }
 
@@ -737,7 +760,7 @@ mod tests {
         let part = |n: &str, v: f64| (n.to_string(), v);
         assert_eq!(busiest(vec![part("pid_1_luid_a_eng_0", 30.0), part("pid_2_luid_a_eng_0", 25.0), part("pid_1_luid_a_eng_1", 40.0)]), Some(55.0));
         let p = Peak::default().with(&Load { cpu: 50.0, gpu: Some(90.0), ..Default::default() }).with(&Load { cpu: 20.0, gpu: None, ram_used: 5, ..Default::default() });
-        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp), (50.0, Some(90.0), 5, None));
+        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp, p.gpu_mean), (50.0, Some(90.0), 5, None, 45.0));
     }
 
     /// Only reads what this PC says: cargo test real_sensors -- --ignored --nocapture
@@ -750,7 +773,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
             eprintln!("{:?}", sensors.read().unwrap());
         }
-        let c = Counters::new().unwrap();
+        let c = Counters::new(true).unwrap();
         c.read();
         std::thread::sleep(Duration::from_secs(1));
         eprintln!("only Windows: {:?}", c.read());
