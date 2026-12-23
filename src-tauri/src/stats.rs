@@ -109,7 +109,7 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
         headshots: info.kills.iter().filter(|k| k.headshot).count() as i32,
         wallbangs: info.kills.iter().filter(|k| k.wallbang).count() as i32,
         smokes: info.kills.iter().filter(|k| k.thrusmoke).count() as i32,
-        clutches: played.iter().filter(|r| r.clutch > 0).count() as i32,
+        clutches: played.iter().filter(|r| r.alone > 0 && r.won).count() as i32,
         clutches_lost: played.iter().filter(|r| r.alone > 0 && !r.won).count() as i32,
         ..Default::default()
     };
@@ -273,7 +273,8 @@ fn career() -> Option<Career> {
 pub struct Known {
     career: Option<Career>,
     premier: Option<matches::Premier>,
-    history: Vec<history::Past>,
+    history: Vec<history::Past>, // from Steam's page
+    recent: Vec<history::Past>,  // from Valve's match service
     matches: Vec<Stats>,   // oldest first
     missing: Vec<PathBuf>, // demos not counted yet
 }
@@ -297,7 +298,7 @@ pub fn known() -> Res<Known> {
     matches.sort_by_key(|s| s.date);
     let demos = steam::find_cs2(&Settings::load().cs2_dir).map(|c| steam::list_demos(&steam::replays_dir(&c))).unwrap_or_default();
     let missing = demos.into_iter().filter(|d| !done.contains(&file(d).file_name().unwrap().to_os_string())).collect();
-    Ok(Known { career: career(), premier: matches::premier(steam::my_account()), history: history::known(&me), matches, missing })
+    Ok(Known { career: career(), premier: matches::premier(steam::my_account()), history: history::known(&me), recent: matches::recent(steam::my_account()), matches, missing })
 }
 
 fn file(demo: &Path) -> PathBuf {
