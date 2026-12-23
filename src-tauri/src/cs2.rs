@@ -24,6 +24,7 @@ const CVARS: &[(&str, &str)] = &[
     ("engine_no_focus_sleep", "0"),
     ("r_show_build_info", "0"),
     ("cl_trueview_show_status", "0"),
+    ("demo_ui_mode", "0"), // no playback bar in the next demos
     ("spec_show_xray", "0"), // players outlined through walls look like a wallhack
     ("snd_mute_losefocus", "1"), // silent on the speakers; HLAE still records the game's sound
 ];
@@ -37,15 +38,17 @@ const FEED: &str = "mirv_deathmsg lifetimeMod 100";
 const BLUR: u32 = 8;
 const SHUTTER: u32 = 3;
 const CLEAN_HUD: &[(&str, &str)] = &[("cl_draw_only_deathnotices", "1")];
-/// The whole HUD without what only a spectator sees: playback bar, key hints, full radar.
+/// The whole HUD without what only a spectator sees: key hints, full radar.
 const FULL_HUD: &[(&str, &str)] = &[
     ("cl_draw_only_deathnotices", "0"),
-    ("demo_ui_mode", "0"),
     ("cl_spec_show_bindings", "0"),
     ("cl_radar_show_all_players_when_spectating", "0"),
     ("cl_radar_square_when_spectating", "0"), // round, as when playing
     ("cl_radar_square_always", "0"),
 ];
+
+/// The console says it when a demo is on the screen.
+const PLAYING: &str = "Host activate: Playing Demo";
 
 fn steam_not_ready() -> &'static str {
     tr!("Steam is not signed in. Sign in to your account in Steam and try again.", "A Steam não está conectada. Entre na sua conta na Steam e tente de novo.")
@@ -69,6 +72,15 @@ fn camera(job: &Job, arrive: i32, pov: bool) -> (Vec<String>, Vec<(i32, String)>
 }
 
 pub type Say<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// `demo` for `playdemo`: relative to game/csgo when possible, which avoids quoting a path with spaces.
+fn address(cs2: &Path, demo: &Path) -> String {
+    demo.strip_prefix(cs2.join("game").join("csgo")).unwrap_or(demo).to_string_lossy().replace('\\', "/")
+}
+
+fn log_file(path: &Path) -> Res<fs::File> {
+    fs::File::options().create(true).append(true).open(path).map_err(err)
+}
 
 fn sleep(s: f64) {
     std::thread::sleep(Duration::from_secs_f64(s));
@@ -186,8 +198,7 @@ impl Netcon {
             }
             sleep(0.5);
         };
-        let log = fs::File::options().create(true).append(true).open(log).map_err(err)?;
-        let me = Self { sock, lines: Default::default(), closed: Default::default(), log: Arc::new(Mutex::new(log)), cancel };
+        let me = Self { sock, lines: Default::default(), closed: Default::default(), log: Arc::new(Mutex::new(log_file(log)?)), cancel };
         let mut rd = me.sock.try_clone().map_err(err)?;
         let (lines, closed, log) = (me.lines.clone(), me.closed.clone(), me.log.clone());
         std::thread::spawn(move || {
@@ -262,7 +273,7 @@ impl Drop for Netcon {
     }
 }
 
-/// One CS2 instance playing one demo; records many jobs in sequence.
+/// One CS2 instance, playing one demo at a time; records many jobs in sequence.
 pub struct Session<'a> {
     con: Netcon,
     _game: win::Contained, // after `con`: dropped last, ends CS2 if it is still running
@@ -305,8 +316,7 @@ impl<'a> Session<'a> {
         ensure_hlae_ffmpeg(&hlae, &ffmpeg)?;
         let (w, h) = s.record_size();
         let config = recording_config(w, h)?;
-        // Relative to game/csgo when possible: avoids quoting a path with spaces.
-        let dem = demo.strip_prefix(cs2.join("game").join("csgo")).unwrap_or(demo).to_string_lossy().replace('\\', "/");
+        let dem = address(&cs2, demo);
         let game = args![
             "-steam", "-insecure", "-windowed", "-noborder", "-w", w, "-h", h, "-novid", "-netconport", s.netcon_port,
             "+playdemo", dem
@@ -330,33 +340,19 @@ impl<'a> Session<'a> {
         say(tr!("Loading the match in CS2…", "Carregando a partida no CS2…"));
         // +playdemo waits for the main menu; if it hasn't even started after 90 s, ask again through the console
         // (never twice: a second load mid-way would break the seeks).
-        let playing = "Host activate: Playing Demo";
         let mut mark = 0;
-        if !con.wait_for(playing, 90.0, 0)? && !con.wait_for("Executing deferred playdemo", 0.1, 0)? {
+        if !con.wait_for(PLAYING, 90.0, 0)? && !con.wait_for("Executing deferred playdemo", 0.1, 0)? {
             mark = con.mark(); // only a load started by this request counts
             con.send(&format!("playdemo \"{dem}\""));
         }
-        if !con.wait_for(playing, s.load_timeout as f64, mark)? {
-            return Err(t!("The match did not load in {} seconds.", "A partida não carregou em {} segundos.", s.load_timeout));
-        }
-        let loaded = dll.is_some() && con.wait_for("LoadLibraryA OK", 5.0, 0)?;
-        if dll.is_some() && !loaded {
+        loaded(&con, s, mark)?;
+        let skins = dll.is_some() && con.wait_for("LoadLibraryA OK", 5.0, 0)?;
+        if dll.is_some() && !skins {
             say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
         }
-        let pov_hud = loaded && !s.clean_hud;
+        let pov_hud = skins && !s.clean_hud;
         let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blur, focus: s.focus, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
-        sleep(5.0);
-        me.con.send("demo_pause");
-        me.con.send("demoui"); // toggle: hides the playback bar, which is shown on load
-        for (k, v) in CVARS.iter().chain(if s.clean_hud { CLEAN_HUD } else { FULL_HUD }) {
-            if let Some(old) = me.con.get(k)? {
-                me.restore.push((k.to_string(), old));
-            }
-            me.con.send(&format!("{k} {v}"));
-        }
-        if let Some((_, sky)) = SKIES.iter().find(|k| k.0 == s.sky) {
-            me.con.send(&format!("mirv_sky material \"materials/skybox/{sky}.vmat_c\""));
-        }
+        me.dress(s)?;
         if let Some(old) = me.con.get("volume")? {
             me.volume = old.clone();
             me.restore.push(("volume".into(), old));
@@ -375,6 +371,55 @@ impl<'a> Session<'a> {
         me.con.send("mirv_streams record screen settings hl");
         me.con.send("mirv_streams record startMovieWav 1");
         Ok(me)
+    }
+
+    /// `demo` in the CS2 the match before left open (`idle`), or in a new one.
+    pub fn next(
+        idle: Option<Self>, s: &Settings, encoder: &str, demo: &Path, log: &Path, cancel: &Arc<AtomicBool>, say: Say<'a>,
+    ) -> Res<Self> {
+        if let Some(mut open) = idle {
+            match open.play(s, demo, log) {
+                Ok(()) => return Ok(open),
+                Err(e) if e == cancelled() => return Err(e),
+                Err(e) => say(&t!("CS2 did not change to the next match, so it will be opened again. {e}", "O CS2 não trocou de partida, então vai ser aberto de novo. {e}")),
+            }
+        }
+        Self::open(s, encoder, demo, log, cancel, say)
+    }
+
+    /// Changes to `demo` without closing CS2.
+    fn play(&mut self, s: &Settings, demo: &Path, log: &Path) -> Res<()> {
+        (self.say)(tr!("Loading the match in CS2…", "Carregando a partida no CS2…"));
+        *self.con.log.lock().unwrap() = log_file(log)?;
+        if std::mem::replace(&mut self.pov_on, false) {
+            self.con.send("dt2_pov 0");
+            sleep(3.0);
+        }
+        self.con.send("mirv_cmd clear"); // ticks of the other demo
+        let mark = self.con.mark();
+        self.con.send(&format!("playdemo \"{}\"", address(&steam::find_cs2(&s.cs2_dir)?, demo)));
+        loaded(&self.con, s, mark)?;
+        self.dirty = false;
+        self.dress(s)
+    }
+
+    /// Leaves a demo that has just loaded paused and ready to record.
+    fn dress(&mut self, s: &Settings) -> Res<()> {
+        sleep(5.0);
+        self.con.send("demo_pause");
+        if self.restore.is_empty() {
+            self.con.send("demoui"); // toggle: hides the playback bar of the first demo; in the next ones it would show it
+        }
+        for (k, v) in CVARS.iter().chain(if s.clean_hud { CLEAN_HUD } else { FULL_HUD }) {
+            if !self.restore.iter().any(|r| r.0 == *k) {
+                if let Some(old) = self.con.get(k)? { self.restore.push((k.to_string(), old)) }
+            }
+            self.con.send(&format!("{k} {v}"));
+        }
+        if let Some((_, sky)) = SKIES.iter().find(|k| k.0 == s.sky) {
+            self.con.send(&format!("mirv_sky material \"materials/skybox/{sky}.vmat_c\""));
+        }
+        Ok(())
     }
 
     fn seek(&mut self, tick: i32, slot: i32) -> Res<()> {
@@ -617,6 +662,12 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Waits for the demo asked for after line `mark` of the console.
+fn loaded(con: &Netcon, s: &Settings, mark: usize) -> Res<()> {
+    if con.wait_for(PLAYING, s.load_timeout as f64, mark)? { return Ok(()) }
+    Err(t!("The match did not load in {} seconds.", "A partida não carregou em {} segundos.", s.load_timeout))
+}
+
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         for (k, v) in &self.restore {
@@ -654,6 +705,36 @@ mod tests {
             k.iter().zip(v).map(|(k, v)| format!("\t\"setting.{k}\"\t\t\"{v}\"\n")).collect::<String>()
         };
         assert_eq!(borderless(&file([1, 1920, 1080, 0, 1, 2]), 1280, 960), file([0, 1280, 960, 1, 0, 2]));
+    }
+
+    /// Another match in the same CS2, after the one before went past its end; then the same match again.
+    /// A clip of each is left in OUT, to look at: DEMO=a,b OUT=<folder> cargo test --release real_switch -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_switch() {
+        let demos = crate::steam::list_demos(&crate::steam::replays_dir(&crate::steam::find_cs2("").unwrap()));
+        let demos: Vec<PathBuf> = crate::tests::local("DEMO").unwrap().split(',').map(|c| demos.iter().find(|d| d.to_string_lossy().contains(c)).unwrap().clone()).collect();
+        let (s, out, t) = (Settings::load(), PathBuf::from(std::env::var("OUT").unwrap()), Instant::now());
+        let say = |m: &str| eprintln!("[{:6.1}] {m}", t.elapsed().as_secs_f64());
+        let infos: Vec<_> = demos.iter().map(|d| crate::demo::parse(d, &crate::tests::me().unwrap()).unwrap()).collect();
+        let encoder = crate::post::pick_encoder(&s.ffmpeg_path().unwrap(), &s.encoder);
+        let mut cs2 = Session::open(&s, &encoder, &demos[0], &out.join("a.log"), &Default::default(), &say).unwrap();
+        say("open");
+        for (n, (before, now)) in [(0, 1), (1, 1)].into_iter().enumerate() {
+            let last = infos[before].rounds.values().last().unwrap().end;
+            cs2.seek(last - 64, infos[before].kills[0].my_slot).unwrap();
+            cs2.con.send("demo_resume");
+            sleep(6.0); // the winners are on the screen
+            say("the match is over");
+            cs2.play(&s, &demos[now], &out.join(format!("{n}.log"))).unwrap();
+            say("changed");
+            let job = crate::plan::build(&infos[now], &s, &Default::default()).me.remove(0);
+            let start = job.kills[0].tick - 128;
+            let job = Job { lead: start, start, end: start + 192, stop: start + 192, slow: false, cine: None, ..job };
+            assert!(cs2.record(&job, &out.join(format!("{n}.mp4")), None).unwrap());
+            assert!(cs2.con.last(0, |l| l.starts_with("TrueView active for slot ") || l.contains("TrueView is DISABLED")).is_some());
+            say(&format!("clip of round {} on {}", job.round, infos[now].maps[0]));
+        }
     }
 
     #[test]
