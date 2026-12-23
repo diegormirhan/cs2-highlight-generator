@@ -256,8 +256,8 @@ mod tests {
         assert_eq!((s.pre, s.fps, s.post, s.recorder.as_str()), (3.0, 60, 1.5, "hlae"));
         assert_eq!(s.order, "auto");
         assert_eq!(s.optimize, Default::default()); // a file from before the Optimization tab
-        let s = Settings::parse(r#"{"pre": 3, "optimize": {"clean_ram": true, "gone": 1}}"#);
-        assert!(s.pre == 3.0 && s.optimize.clean_ram);
+        let s = Settings::parse(r#"{"pre": 3, "optimize": {"calm_others": true, "gone": 1}}"#);
+        assert!(s.pre == 3.0 && s.optimize.calm_others);
         let s = Settings::parse(r#"{"pre": 3, "fps": 60, "optimize": 1}"#);
         assert_eq!((s.pre, s.optimize.clone()), (3.0, Default::default()));
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());
