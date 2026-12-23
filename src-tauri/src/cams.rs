@@ -140,10 +140,18 @@ impl Space {
     }
 }
 
+static SPACES: Mutex<Vec<(PathBuf, Arc<Space>)>> = Mutex::new(vec![]);
+static WALLS: Mutex<Vec<(String, Option<Arc<Walls>>)>> = Mutex::new(vec![]);
+
+/// Gives back the hundreds of MB kept from the last matches: they are read again when needed.
+pub fn forget() {
+    SPACES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Reading it takes seconds: kept for the last matches, like the tracks of `cine`.
 fn space(demo: &Path) -> Res<Arc<Space>> {
-    static LAST: Mutex<Vec<(PathBuf, Arc<Space>)>> = Mutex::new(vec![]);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = SPACES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = last.iter().find(|k| k.0 == demo) { return Ok(k.1.clone()) }
     let new = Arc::new(read(demo)?);
     if last.len() > 9 { last.remove(0); }
@@ -171,8 +179,7 @@ fn read(demo: &Path) -> Res<Space> {
 
 /// The walls of a map, kept for the next match in it. None: a map that is not in this CS2.
 fn walls_of(map: &str) -> Option<Arc<Walls>> {
-    static LAST: Mutex<Vec<(String, Option<Arc<Walls>>)>> = Mutex::new(vec![]);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = WALLS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = last.iter().find(|k| k.0 == map) { return k.1.clone() }
     let new = steam::find_cs2(&Settings::load().cs2_dir).and_then(|cs2| Walls::read(&cs2, map));
     if let Err(e) = &new { crate::log(&format!("No dive in {map}: {e}")) }
@@ -450,7 +457,7 @@ fn angle(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
                 let clear = seen(&a, other).min(seen(&b, other));
                 if clear < 0.8 || sc.sight_foggy(&a, &eye, kill) || sc.sight_foggy(&a, &dead, kill) { continue }
                 let score = clear + (apart(ticks.len() / 2) / 60.0).min(0.6) + if *of == eye { 0.1 } else { 0.0 };
-                if best.as_ref().is_none_or(|b| score > b.0) { best = Some((score, a, b)) }
+                if best.as_ref().is_none_or(|b| score > b.0) && sp.walls.as_ref().is_none_or(|w| [&a, &b].iter().all(|c| w.clear(c, &eye) && w.clear(c, &dead))) { best = Some((score, a, b)) }
             }
         }
     }
@@ -610,6 +617,18 @@ mod tests {
         let sc = scene(&k, 600.0, &[]);
         for (t, c, [_, yaw], fov) in fly(Shot::Angle, &sc, &square(), 0).unwrap() {
             for who in [sc.eye(t), sc.enemy(t)] { assert!((near(look(&c, &who)[1], yaw) - yaw).abs() < fov / 2.0) }
+        }
+    }
+
+    #[test]
+    fn angle_sees_both_past_the_walls() {
+        let k = kill("ak47");
+        let sc = scene(&k, 600.0, &[]);
+        let x = sc.eye(KILL)[0]; // the enemy stands at the same x
+        let sp = |at: &[f64]| Space { walls: Some(Arc::new(Walls(at.iter().flat_map(|x| wall([*x, -900.0, 0.0], [*x, 300.0, 0.0], [*x, 300.0, 300.0], [*x, -900.0, 300.0])).collect()))), ..square() };
+        assert!(fly(Shot::Angle, &sc, &sp(&[x - 20.0, x + 20.0]), 0).is_none());
+        for side in [30.0, -30.0] {
+            assert!(fly(Shot::Angle, &sc, &sp(&[x + side]), 0).unwrap().iter().all(|p| (p.1[0] - x) * side < side * side));
         }
     }
 
