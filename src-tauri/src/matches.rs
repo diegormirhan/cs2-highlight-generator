@@ -4,6 +4,7 @@
 //! through the steam_api64.dll of the installed game, asks for the list and leaves: CS2 itself is not opened.
 //! Each match is kept as a `<demo>.info` file, the same format CS2 leaves next to the demos it downloads.
 use crate::config::{app_dir, err, Res};
+use crate::history::Past;
 use crate::{plan, steam, win};
 use csgoproto::*;
 use prost::Message;
@@ -17,16 +18,6 @@ use std::time::{Duration, Instant};
 
 /// Valve deletes the demos after about 30 days.
 pub const KEPT_DAYS: i64 = 30;
-
-#[derive(Serialize, Debug, PartialEq)]
-pub struct Match {
-    pub date: i64, // ms
-    pub map: String,
-    pub score: (i32, i32), // the user's team first
-    pub kills: i32,
-    pub deaths: i32,
-    pub seconds: i32,
-}
 
 /// The Premier rating of `account` now, as Valve last told it.
 #[derive(Serialize, Deserialize, Debug)]
@@ -67,27 +58,39 @@ fn map_of(game_type: u32) -> String {
     plan::map_name(map)
 }
 
-fn read(bytes: &[u8], account: u32) -> Option<Match> {
+/// A match, and whether it is Premier or Competitive (not Wingman).
+fn read(bytes: &[u8], account: u32) -> Option<(Past, bool)> {
     let m = CDataGccStrike15V2MatchInfo::decode(bytes).ok()?;
     let end = m.roundstatsall.last().or(m.roundstats_legacy.as_ref())?;
     let reservation = end.reservation.as_ref()?;
     let i = reservation.account_ids.iter().position(|a| *a == account)?;
     let team = |t: usize| end.team_scores.get(t).copied().unwrap_or(0);
     let mine = usize::from(i >= reservation.account_ids.len() / 2);
-    Some(Match {
+    let kills = *end.kills.get(i)?;
+    let of = |numbers: &[i32]| numbers.get(i).copied().unwrap_or(0);
+    Some((Past {
         date: m.matchtime() as i64 * 1000,
+        premier: end.b_switched_teams.is_some(), // only Premier says it: so it was in 33 of 33 matches, against Steam's page
         map: map_of(reservation.game_type()),
         score: (team(mine), team(1 - mine)),
-        kills: *end.kills.get(i)?,
+        kills,
+        assists: of(&end.assists),
         deaths: *end.deaths.get(i)?,
+        mvps: of(&end.mvps),
+        hs: 100 * of(&end.enemy_headshots) / kills.max(1),
         seconds: end.match_duration(),
-    })
+    }, reservation.game_type() & 0xff == 8))
 }
 
 /// What is known about `demo`, from CS2's own file next to it or from the history.
-pub fn info(demo: &Path, account: u32) -> Option<Match> {
+pub fn info(demo: &Path, account: u32) -> Option<Past> {
     let name = format!("{}.info", demo.file_name()?.to_string_lossy());
-    [demo.with_file_name(&name), folder().join(&name)].iter().find_map(|p| read(&std::fs::read(p).ok()?, account))
+    [demo.with_file_name(&name), folder().join(&name)].iter().find_map(|p| read(&std::fs::read(p).ok()?, account)).map(|m| m.0)
+}
+
+/// The Premier and Competitive matches of the history: Steam's page takes a while to list the last ones.
+pub fn recent(account: u32) -> Vec<Past> {
+    std::fs::read_dir(folder()).into_iter().flatten().flatten().filter_map(|e| read(&std::fs::read(e.path()).ok()?, account)).filter(|m| m.1).map(|m| m.0).collect()
 }
 
 /// File name CS2 gives to the demo of a match.
@@ -109,7 +112,7 @@ pub fn refresh(cs2: &Path) -> Res<()> {
         return Err(tr!("Open Steam to see your last matches.", "Abra a Steam para ver suas últimas partidas.").into());
     }
     if win::is_running("cs2.exe") {
-        return Err(tr!("The history updates when CS2 is closed.", "O histórico atualiza quando o CS2 estiver fechado.").into());
+        return Err(tr!("Close CS2 to update the last matches and the Premier rating.", "Feche o CS2 para atualizar as últimas partidas e o rating do Premier.").into());
     }
     let out = std::process::Command::new(std::env::current_exe().map_err(err)?).arg("--matches").arg(cs2)
         .env("SteamAppId", "730").env("SteamGameId", "730").output().map_err(err)?;
@@ -342,6 +345,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0); // nothing left behind
         get(reply("200 OK", &packed)).unwrap();
         assert!(std::fs::read(&to).unwrap() == demo);
+    }
+
+    #[test]
+    fn premier_and_wingman_are_told_apart() {
+        let file = |game_type, b_switched_teams| {
+            let reservation = Some(CMsgGccStrike15V2MatchmakingGc2ServerReserve { account_ids: vec![5, 6], game_type: Some(game_type), ..Default::default() });
+            let end = CMsgGccStrike15V2MatchmakingServerRoundStats { reservation, b_switched_teams, team_scores: vec![7, 13], kills: vec![1, 20], deaths: vec![2, 10], assists: vec![3, 4], enemy_headshots: vec![0, 13], ..Default::default() };
+            CDataGccStrike15V2MatchInfo { matchtime: Some(9), roundstatsall: vec![end], ..Default::default() }.encode_to_vec()
+        };
+        let m = Past { date: 9000, premier: true, map: "Mirage".into(), score: (13, 7), kills: 20, assists: 4, deaths: 10, mvps: 0, hs: 65, seconds: 0 };
+        assert_eq!(read(&file(32776, Some(false)), 6), Some((m.clone(), true)));
+        assert_eq!(read(&file(32776, None), 6), Some((Past { premier: false, ..m }, true)));
+        assert!(!read(&file(0x100a, None), 6).unwrap().1);
     }
 
     #[test]
