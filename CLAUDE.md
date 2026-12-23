@@ -156,8 +156,9 @@ There the rounds can be dragged to another order, for that video only (`order` =
 
 **Small effects**, off at first: kill counter, camera shake (AWP, Deagle, grenades), whoosh and the black bars of cinema while a camera flies into my eyes (`bars`, not in the Shorts). My kills stay in the kill feed until the round is over (`mirv_deathmsg lifetimeMod`).
 
-**Shorts:** only won clutches with 3 kills or more. The game is 1500 of the 1920 tall (`tall`), the kill feed goes across the top from the first kill, and the last one brings
-"3K", "4K" or "ACE". The rounds take turns between the camera path and the other cameras into my eyes that are on, recorded again for them if needed; with only one, the freeze frame comes in between.
+**Shorts:** any round of the video, and never music: only the sound of the game and of the effects, so no song in the description. By default the best rounds are dealt to as many Shorts as asked (`shorts`),
+each until it has a minute, up to 90 s. In **Choose…** the person says which rounds go and which ones share a Short (`short_rounds`, for that video only), with no limit of rounds nor of length. The game is 1500 of the 1920 tall (`tall`), the kill feed goes across the top from the first kill, and the last one brings
+"2K", "3K", "4K" or "ACE"; a lone kill has no text. CS2 records a little more of these rounds, as the cut for the song may be too short for the text. The rounds take turns between the camera path and the other cameras into my eyes that are on, recorded again for them if needed; with only one, the freeze frame comes in between.
 
 **Impact rounds:** each round gets a score: how many kills and how fast, clutch, how much they changed the chance of
 winning the round, health, weapons of both sides, score and whether the round was won. The highest one (the star in the match) goes to the main drop and becomes the background of the thumbnail. "Impact rounds only" leaves in the video just the ones that stand out in that match.
@@ -169,7 +170,7 @@ winning the round, health, weapons of both sides, score and whether the round wa
 2. Arrange (`arrange`): the song plays once, from the start, without skipping or repeating (a part that comes back sounds like a loop). For each clip, from
    which beat to which it can go, with each kill on a hit. The best path comes from dynamic programming: energy at the kills, cuts at the start
    of a bar, the first kill of the best round on the main drop (the first of the strongest, not the entry of the beat) and the end at a change of
-   part, where the music fades. The time between two kills speeds up or stretches by up to 15%, never the shots. The Short can start at any point.
+   part, where the music fades. The time between two kills speeds up or stretches by up to 15%, never the shots.
 3. Order (`order`): starts with rounds that fill the introduction up to the drop and tries swapping places. If the plays do not fit the song, the
    weakest rounds leave.
 
@@ -181,6 +182,8 @@ with another song, it is used again if it covers the new part. To check with rea
 **Download music** (`downloads.rs`): the address has to be an http(s) page, never an option of yt-dlp nor a file of the PC. MP3 from 128 to 320 kbps or
 MP4 at the chosen height; between videos of the same size, it prefers H.264 with AAC, which opens anywhere. The folder is `download_dir`
 (`Music\CS2 Highlights`). A finished MP3 becomes the music of the video with **Use in the video**. On YouTube, yt-dlp needs Deno.
+A link of one song of Spotify works too: the app reads only the name, the artist and the length on its page, looks for them on YouTube by yt-dlp and takes the first of 5 videos with that length. Nothing is downloaded
+from Spotify. Playlists and albums are refused on purpose: many downloads in a row make YouTube refuse yt-dlp.
 
 **Dependencies** (Settings, `tools.rs`): looks for FFmpeg, HLAE, DemoTools2, yt-dlp and Deno. **Install all** downloads the missing ones from the last
 release of each project on GitHub, checks the published SHA-256 and puts them in `%APPDATA%\CS2HighlightGenerator\tools`. With nothing missing, the same
@@ -235,6 +238,7 @@ Rating 3.0 (`rating.rs`) follows what HLTV explains, with the weights measured b
 
 **Compilation of several matches:** in Matches > Downloaded, **Select several** joins the best plays in a single video. Inside, the
 matches become one (`demo::join`: rounds and ticks of each one shifted). The clips stay in the folder of their match and serve any video.
+The selection ends when the video starts. A match with clips in the videos folder has the tag **In a video** (`pipeline::made`), even if the video was deleted; two matches of the same map downloaded in the same minute share the folder, and the tag.
 
 **Discord status:** shows menu, lobby, mode, map (and whether it is from the Workshop), score, kills, deaths and assists, live. The GSI gives the match, at once.
 The lobby, and whether the match is Premier or Competitive, come from the public card of the Steam profile (`presence.rs`), read every 15 s only with CS2 open and the status on.
@@ -250,6 +254,8 @@ To publish: raise `version` in `src-tauri\Cargo.toml` (the only one that counts)
 from `releases\v<version>` and the text of `notes.txt`. Do not change the name of the installer.
 
 **Accounts:** Settings > Accounts signs in to Steam, NCS and YouTube on the page of each one (`accounts.rs`); the session stays only in the WebView2 of this PC.
+The exception is yt-dlp, which only takes a session from a file: **YouTube for yt-dlp** signs in to another account in a private window, so the first one stays as it is, and keeps its cookies in `youtube_cookies.txt`.
+Without it, the session of the YouTube account is lent for each download (`youtube_cookies_conta.txt`). Signing out deletes the file. Never read cookies on the main thread (a command without `async`): the app freezes.
 
 **Settings:** the Settings tab has only what is general (application, Discord, accounts, dependencies, programs). What belongs to one tab is in the **Settings** button at its top
 (`Options` in `ui.tsx`, a panel beside the page): `VideoSettings` in Matches, a match and Videos, `ClipSettings` in Clips.
@@ -270,8 +276,8 @@ Left out on purpose: priority of CS2, registry, services, shader cache and Prefe
 **Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the sidebar and the player are always
 dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and those two areas get dark text, only in the built app.
 
-**Videos:** Videos and Shorts sub-tabs. Deleting, one or several, sends them to the Recycle Bin and leaves the separate clips. **Make Shorts** (`more_shorts`) uses the clips already
-recorded and the music of the video, without opening CS2. It needs the demo: the `.json` beside the video tells which one; in older ones, the date and map of the folder.
+**Videos:** Videos and Shorts sub-tabs. Deleting, one or several, sends them to the Recycle Bin and leaves the separate clips. **Make Shorts** (`pipeline::reel`) lists the rounds that still
+have clips, for the person to choose, and uses them without opening CS2. It needs the demo: the `.json` beside the video tells which one; in older ones, the date and map of the folder.
 The description is the name of the song, with the credit NCS asks for, and the hashtags.
 
 **Fonts in the title:** select a part and choose it in **Font**. They are Unicode letters: they stay the same when pasted on YouTube, and
@@ -302,7 +308,9 @@ With `fullscreen_min_on_focus_loss 1` in the player's configuration, CS2 minimiz
 - CS2 uses a **copy** of the player's configuration (`USRLOCALCSGO`), with a borderless window that never minimizes;
   the original files are not touched;
 - it runs on another Windows desktop (`CreateDesktopW`), where neither the game nor the DemoTools2 menu shows up;
-- it is tied to the app by a Job Object: if the app closes, the hidden CS2 closes with it.
+- it is tied to the app by a Job Object: if the app closes, the hidden CS2 closes with it;
+- in a compilation the same CS2 goes from one match to the next by `playdemo` (`Session::next`), in 13 s instead of the 36 s of opening it; it opens again only if that fails.
+  The playback bar is shown only in the first demo: `demoui` is a toggle, and sent again it would bring the bar into the clips.
 
 ### Verified behavior of CS2
 
@@ -314,7 +322,7 @@ With `fullscreen_min_on_focus_loss 1` in the player's configuration, CS2 minimiz
 | `spec_player_by_accountid` | Does not exist. The app uses `spec_player <slot+1>` and confirms by "TrueView active for slot N". |
 | Demo from before the last CS2 update | The console says "TrueView is DISABLED" and does not confirm the camera; it is right anyway, and the app does not wait. |
 | HUD in a demo | CS2 shows the spectator one. `dt2_pov 1` changes to the player's, but locks on who is on camera: it turns on after `spec_player` and off before each seek. |
-| End of the match | The victory screen opens at the tick of the last kill: the app hides it (`mirv_panorama panelStyle panelId=EndOfMatch`). About 0.5 s later the camera goes to the winners; the app stops before that and holds the frame for 0.75 s. After that the camera does not come back even with a seek, so CS2 is reopened if a clip is still missing. |
+| End of the match | The victory screen opens at the tick of the last kill: the app hides it (`mirv_panorama panelStyle panelId=EndOfMatch`). About 0.5 s later the camera goes to the winners; the app stops before that and holds the frame for 0.75 s. After that the camera does not come back even with a seek, so the demo is loaded again if a clip is still missing. |
 | Seek with the player blind | The flash becomes a pink checkerboard; the app starts playing the demo before it. |
 | Saved cvars (`r_show_build_info`…) | CS2 sends part of them to the Steam cloud; the session restores the original values before closing. |
 

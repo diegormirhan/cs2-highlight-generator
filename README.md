@@ -34,7 +34,7 @@
     <td width="50%"><img src="assets/readme/clips.webp" alt="Records while you play"></td>
   </tr>
   <tr>
-    <td valign="top"><strong>Gives you everything to post</strong><br>Thumbnails in many styles, title, description and tags. And up to 5 vertical Shorts per match.</td>
+    <td valign="top"><strong>Gives you everything to post</strong><br>Thumbnails in many styles, title, description and tags. And vertical Shorts of the rounds you choose.</td>
     <td valign="top"><strong>Records while you play</strong><br>Multikills become clips by themselves in Competitive and Premier. F8 saves any play.</td>
   </tr>
 </table>
