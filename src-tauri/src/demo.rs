@@ -46,8 +46,8 @@ pub struct Round {
     pub my_slot: Option<i32>,
     pub my_death: Option<i32>,
     pub fallback_slot: Option<i32>, // teammate alive longest, to spectate after I die
-    pub clutch: i32, // enemies left when I was the last one alive, if we won; else 0
-    pub alone: i32, // the same, won or lost
+    pub clutch: i32, // `alone`, if I killed them all and we won; else 0
+    pub alone: i32, // enemies left when I was the last one alive
     pub alone_at: i32, // when my last teammate died and it became 1 against `alone`
     pub won: bool,
     pub tight: bool, // decides the match, or is late in a close one
@@ -55,6 +55,11 @@ pub struct Round {
 }
 
 impl Round {
+    /// The enemies of a clutch, only if none was left: one that the bomb won, with an enemy alive, is no play to show.
+    fn finished(&self) -> i32 {
+        let mine = self.kills.iter().filter(|k| k.tick >= self.alone_at).count() as i32;
+        if self.won && mine >= self.alone { self.alone } else { 0 }
+    }
     /// "ACE", "4K", "3K", "2K" or "".
     pub fn multi(&self) -> &'static str {
         ["", "", "2K", "3K", "4K", "ACE"][self.kills.len().min(5)]
@@ -339,7 +344,6 @@ pub fn parse(path: &Path, me: &str) -> Res<Info> {
         }
         rd.alone = clutch;
         if side.is_some_and(|s| team(s) == rd.winner) {
-            rd.clutch = clutch;
             rd.won = true;
         }
         let close = |(a, b): (i32, i32)| (a - b).abs() <= 2 && a + b >= 16;
@@ -377,10 +381,23 @@ pub fn parse(path: &Path, me: &str) -> Res<Info> {
             r.kills.push(k.clone());
         }
     }
+    for r in rounds.values_mut() { r.clutch = r.finished() }
     // It opens the moment the last round ends, before its event.
     let over = named("cs_win_panel_match").last().and(rounds.values().last()).map(|r| r.end).into_iter().collect();
     let blinds = named("player_blind").iter().map(|e| {
         (e.0.tick, e.0.tick + (e.float("blind_duration") * TICKRATE as f64) as i32, e.int("user_user_id") as i32)
     }).collect();
     Ok(Info { maps: vec![header(&out, "map_name")], me_id: me.into(), me_name, kills, rounds, over, blinds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clutch_kills_everybody_left() {
+        let round = |won, ticks: &[i32]| Round { won, alone: 2, alone_at: 100, kills: ticks.iter().map(|t| Kill { tick: *t, ..Default::default() }).collect(), ..Default::default() }.finished();
+        assert_eq!((round(true, &[50, 110, 120]), round(true, &[50, 110]), round(false, &[110, 120])), (2, 0, 0)); // the second one was won by the bomb
+        assert_eq!(Round { won: true, ..Default::default() }.finished(), 0);
+    }
 }
