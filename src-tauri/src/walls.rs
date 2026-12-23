@@ -172,6 +172,20 @@ fn triangles(b: &[u8]) -> Option<Vec<[V3; 3]>> {
 pub struct Walls(pub Vec<[V3; 3]>);
 
 impl Walls {
+    /// Whether nothing is between two points.
+    pub fn clear(&self, from: &V3, to: &V3) -> bool {
+        let way = sub(to, from);
+        !self.0.iter().any(|[a, b, c]| { // Möller and Trumbore
+            let (u, v) = (sub(b, a), sub(c, a));
+            let p = cross(&way, &v);
+            let det = dot(&u, &p);
+            if det.abs() < 1e-9 { return false }
+            let s = sub(from, a);
+            let q = cross(&s, &u);
+            let (x, y, t) = (dot(&s, &p) / det, dot(&way, &q) / det, dot(&v, &q) / det);
+            x >= 0.0 && y >= 0.0 && x + y <= 1.0 && (0.0..=1.0).contains(&t)
+        })
+    }
     pub fn read(cs2: &Path, map: &str) -> Res<Walls> {
         let base = cs2.join(r"game\csgo\maps");
         let mut f = std::fs::File::open(base.join(format!("{map}.vpk"))).map_err(err)?;
