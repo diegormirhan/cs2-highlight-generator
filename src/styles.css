@@ -391,14 +391,14 @@ main { position: relative; min-width: 0; background: var(--pane); border-radius:
 @media (max-width: 1080px) { .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } .pair { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 
 /* ---------- optimization ---------- */
-.loads { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.load { --cool: light-dark(#248a3d, #30d158); --mild: light-dark(#c98f00, #ffd60a); --warm: light-dark(#d96c00, #ff9f0a); --hot: light-dark(#d70015, #ff453a); align-content: start; min-height: 278px; padding: 16px 10px 72px; }
+.loads { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.load { --cool: light-dark(#248a3d, #30d158); --mild: light-dark(#c98f00, #ffd60a); --warm: light-dark(#d96c00, #ff9f0a); --hot: light-dark(#d70015, #ff453a); align-content: start; padding: 16px 10px 58px; }
 .load .dial { width: min(118px, 100%); height: auto; aspect-ratio: 1; }
 .load .dial circle { transition: stroke .7s; }
 .load .dial strong { font-size: 24px; }
 .load p { display: grid; font-size: 12px; }
 .load p b { font-weight: 600; color: var(--text); }
-.load .spark { height: 60px; pointer-events: none; }
+.load .spark { height: 46px; pointer-events: none; }
 .load h2 { display: flex; justify-content: center; gap: 6px; }
 .load .badge { height: 22px; margin: -2px 0; padding: 2px 7px; font-variant-numeric: tabular-nums; }
 .group-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 18px; align-items: start; margin-top: 26px; }
