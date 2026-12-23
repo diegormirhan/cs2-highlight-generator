@@ -50,14 +50,14 @@ fn impact() {
 
 /// Records clips with the real CS2, hidden: nothing may take the focus, show a window or play on the speakers.
 /// Several matches: DEMO=a,b ROUNDS=3,1005 (round 5 of the second one).
-/// [SET='{"counter": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
+/// [SET='{"counter": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5 or SHORT_ROUNDS=[[3],[5,1005]]] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_cs2() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let paths: Vec<PathBuf> = local("DEMO").expect("fill in DEMO in .env").split(',').map(|d| local_demo(d).unwrap()).collect();
     let out = PathBuf::from(std::env::var("OUT").unwrap());
-    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
+    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), short_rounds: std::env::var("SHORT_ROUNDS").map_or(vec![], |r| serde_json::from_str(&r).unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
     let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
     let play = info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
     let rounds: Vec<i32> = std::env::var("ROUNDS").map_or(vec![info.kills[0].round, play], |r| r.split(',').map(|n| n.parse().unwrap()).collect());

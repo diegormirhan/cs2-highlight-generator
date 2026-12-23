@@ -5,7 +5,7 @@ import { api, type Download, type Media, mmss, type Settings, type Tool } from "
 import { Button, Group, Options, PathRow, Row, Segmented, Select, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
-const KBPS: [string, string][] = [["320", "320 kbps, a melhor"], ["256", "256 kbps"], ["192", "192 kbps"], ["128", "128 kbps, arquivo menor"]];
+const kbpsOptions = (): [string, string][] => [["320", tr("320 kbps, the best", "320 kbps, a melhor")], ["256", "256 kbps"], ["192", "192 kbps"], ["128", tr("128 kbps, smaller file", "128 kbps, arquivo menor")]];
 const SIZES: Record<number, string> = { 2160: " (4K)", 1440: " (2K)", 1080: " (Full HD)", 720: " (HD)" };
 // kept when the user looks at another page
 let last: { url: string; media: Media | null; format: "mp3" | "mp4"; kbps: string; height: string } = { url: "", media: null, format: "mp3", kbps: "320", height: "0" };
@@ -44,7 +44,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
     }
   };
   const video = format === "mp4";
-  const get = () => attempt(() => api.download(url, media!.title, video, Number(video ? height : kbps)));
+  const get = () => attempt(() => api.download(media!.url, media!.title, video, Number(video ? height : kbps)));
   const heights: [string, string][] = [["0", tr("The best there is", "A melhor que houver")], ...(media?.heights ?? []).map((h) => [`${h}`, `${h}p${SIZES[h] ?? ""}`] as [string, string])];
 
   return (
@@ -66,7 +66,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
 
       <form onSubmit={find}>
         <div className="paste">
-          <input value={url} onChange={(e) => set({ url: e.target.value, media: null })} placeholder={tr("Paste a link from YouTube, SoundCloud or another site", "Cole o link do YouTube, SoundCloud ou outro site")} aria-label={tr("Address of the video or song", "Endereço do vídeo ou da música")} spellCheck={false} />
+          <input value={url} onChange={(e) => set({ url: e.target.value, media: null })} placeholder={tr("Paste a link from YouTube, Spotify, SoundCloud or another site", "Cole o link do YouTube, Spotify, SoundCloud ou outro site")} aria-label={tr("Address of the video or song", "Endereço do vídeo ou da música")} spellCheck={false} />
           <Button type="submit" look={media ? undefined : "primary"} disabled={!url.trim() || busy}>{busy ? tr("Searching…", "Buscando…") : tr("Search", "Buscar")}</Button>
         </div>
         {problem && <p className="problem" role="alert">{problem}</p>}
@@ -79,7 +79,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
             <Segmented label={tr("Format", "Formato")} value={format} set={(v) => set({ format: v })} options={media.heights.length ? [["mp3", tr("MP3, sound only", "MP3, só o som")], ["mp4", tr("MP4, with video", "MP4, com vídeo")]] : [["mp3", tr("MP3, sound only", "MP3, só o som")]]} />
           </Row>
           <Row label={tr("Quality", "Qualidade")}>
-            {video ? <Select label={tr("Video quality", "Qualidade do vídeo")} value={height} set={(v) => set({ height: v })} options={heights} /> : <Select label={tr("Sound quality", "Qualidade do som")} value={kbps} set={(v) => set({ kbps: v })} options={KBPS} />}
+            {video ? <Select label={tr("Video quality", "Qualidade do vídeo")} value={height} set={(v) => set({ height: v })} options={heights} /> : <Select label={tr("Sound quality", "Qualidade do som")} value={kbps} set={(v) => set({ kbps: v })} options={kbpsOptions()} />}
           </Row>
           <Row label=""><Button look="primary" onClick={get}>{tr("Download", "Baixar")} {format.toUpperCase()}</Button></Row>
         </Group>

@@ -5,6 +5,7 @@ import { api, type Big, type Card, type Demo, mmss, type Players, type Preview, 
 import { MapTile } from "./Matches";
 import { Songs } from "./Songs";
 import { VideoSettings } from "./SettingsPage";
+import { ShortsPicker } from "./Shorts";
 import { Button, Fold, Group, Options, PathRow, Row, Segmented, Select, Stepper, SwitchRow, useNotify } from "./ui";
 import { tr } from "./i18n";
 
@@ -76,7 +77,9 @@ function Strip({ cards, demos, set }: { cards: Card[]; demos: Demo[]; set: (roun
 export function Match({ demos, summary, settings: saved, change, busy, start, back }: Props) {
   const demo = demos[0], several = demos.length > 1, paths = demos.map((d) => d.path);
   const [dragged, setDragged] = useState<number[] | null>(null); // the order of this video only
-  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }) }), [several, saved, dragged]);
+  const [chosen, setShorts] = useState<number[][] | null>(null); // the rounds of each Short of this video only
+  const [choosing, setChoosing] = useState(false);
+  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }), ...(chosen && { short_rounds: chosen }) }), [several, saved, dragged, chosen]);
   const [players, setPlayers] = useState<Players | null>(null);
   const [player, setPlayer] = useState("");
   const [songs, setSongs] = useState(false);
@@ -104,6 +107,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
     setProblem("");
     setSkip(new Set());
     setDragged(null);
+    setShorts(null);
     api.analyze(paths, player).then(() => live && setReady((n) => n + 1), (e) => live && setProblem(String(e)));
     return () => { live = false; };
   }, [player]);
@@ -128,6 +132,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
   const all = view?.moments.flatMap((m) => m.kills.map((k) => k.tick)) ?? [];
   const none = all.length > 0 && all.every((t) => skip.has(t));
   const count = view?.count ?? 0;
+  const shorts = chosen?.map((g) => g.filter((id) => !view || view.shorts.some((r) => r.id === id))).filter((g) => g.length); // one of them may have left the video
 
   return (
     <div className="page match-page">
@@ -243,10 +248,17 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <PathRow label={tr("Background music", "Música de fundo")} value={settings.music} set={(music) => change({ music })} empty={tr("Game sound only", "Só o som do jogo")} clear={tr("Remove", "Tirar")}
               file={{ name: tr("Song", "Música"), extensions: ["mp3", "m4a", "wav", "flac", "ogg", "opus", "aac"] }} />
           </Group>
+          {choosing && view && <ShortsPicker rounds={view.shorts} first={shorts} action={tr("Use these", "Usar estes")} done={setShorts} close={() => setChoosing(false)} />}
           <Songs open={songs} close={() => setSongs(false)} choose={(music) => change({ music })} />
           {!whole && (
-            <Group title={tr("For phones", "Para o celular")} note={view && settings.shorts > view.shorts ? view.shorts ? tr(`These rounds are enough for ${view.shorts}.`, `Com estes rounds dá para fazer ${view.shorts}.`) : tr("There is no won clutch with 3 kills or more here, so there will be no Short.", "Não há clutch vencido com 3 kills ou mais aqui, então não vai ter Short.") : undefined}>
-              <Row label="Shorts" hint={tr("Vertical, up to 90 s, only won clutches with 3 kills or more", "Verticais, de até 90 s, só clutches vencidos com 3 kills ou mais")}><Stepper label={tr("Number of Shorts", "Quantidade de Shorts")} value={settings.shorts} set={(shorts) => change({ shorts })} min={0} max={5} /></Row>
+            <Group title={tr("For phones", "Para o celular")}>
+              <Row label="Shorts" hint={shorts ? tr("Chosen by you", "Escolhidos por você") : tr("Vertical, up to 90 s, with the best rounds and without music", "Verticais, de até 90 s, com os melhores rounds e sem música")}>
+                {shorts ? <Button look="plain" onClick={() => setShorts(null)}>{tr("Back to automatic", "Voltar ao automático")}</Button>
+                  : <Stepper label={tr("Number of Shorts", "Quantidade de Shorts")} value={settings.shorts} set={(n) => change({ shorts: n })} min={0} max={Math.max(settings.shorts, view?.shorts.length ?? 0)} />}
+              </Row>
+              <Row label={tr("Rounds of the Shorts", "Rounds dos Shorts")} hint={shorts ? (shorts.map((g) => g.length).join(" + ") || "0") + (shorts.flat().length === 1 ? " round" : " rounds") : tr("The app chooses them", "O app escolhe")}>
+                <Button disabled={!view?.shorts.length} onClick={() => setChoosing(true)}>{tr("Choose…", "Escolher…")}</Button>
+              </Row>
             </Group>
           )}
         </aside>

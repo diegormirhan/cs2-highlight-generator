@@ -5,7 +5,9 @@ export type Settings = {
   sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; include_victims: boolean;
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
   /** Order of the rounds of this video, with order "custom"; never saved. */
-  rounds?: number[]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
+  rounds?: number[];
+  /** The rounds of each Short of this video, instead of the best ones; never saved. */
+  short_rounds?: number[][]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
   enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; counter: boolean; whoosh: boolean; tall: number;
   intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
@@ -47,7 +49,7 @@ export type Past = { rating?: number | null;
 /** Steam's numbers of the whole career: `numbers` has its names (total_kills…). */
 export type Career = { numbers: Record<string, number>; weapons: Record<string, WeaponStats> };
 /** Where the user is signed in. */
-export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean };
+export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean; youtube_dl: boolean };
 export type Clip = { path: string; map: string; label: string; date: number };
 export type ClipData = {
   list: Clip[]; folder: string;
@@ -59,6 +61,8 @@ export type ClipData = {
 export type Demo = {
   path: string; name: string; date: number; ready: boolean;
   info: Past | null;
+  /** Maps of the matches downloaded in the same minute that already have clips recorded. */
+  used: string[];
 };
 export type Summary = { map: string; score: string; duration: number; rounds: number };
 export type Players = { players: [string, string][]; own: string; me: string | null };
@@ -67,10 +71,13 @@ export type Moment = { match: number; round: number; badge: string; kills: Kill[
 export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
 /** A round of the video, in its place. `big`: its effect. */
 export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
-export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: number };
+export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
+/** A round Shorts can be made of, and the seconds it takes there. */
+export type Choice = { id: number; match: number; map: string; round: number; badge: string; kills: string[]; seconds: number };
 /** A program the app needs. `bundled`: comes with the app, which cannot download it. */
 export type Tool = { id: string; name: string; why: string; path: string | null; bundled: boolean };
-export type Media = { title: string; author: string; seconds: number; heights: number[] };
+/** `url`: of what is downloaded, which for a link of Spotify is a video of YouTube. */
+export type Media = { url: string; title: string; author: string; seconds: number; heights: number[] };
 export type Download = { id: number; title: string; format: string; state: "waiting" | "running" | "done" | "error"; percent: number; path: string; error: string };
 export type Outcome = { folder: string; videos: string[]; script: string | null; failed: string[] };
 export type Entry = {
@@ -127,7 +134,8 @@ export const api = {
   videos: () => invoke<Entry[]>("videos"),
   saveVideo: (entry: Entry) => invoke<Entry>("save_video", { entry }),
   setPublished: (video: string, on: boolean) => invoke<void>("set_published", { video, on }),
-  makeShorts: (video: string, count: number) => invoke<void>("make_shorts", { video, count }),
+  shortRounds: (video: string) => invoke<Choice[]>("short_rounds", { video }),
+  makeShorts: (video: string, rounds: number[][]) => invoke<void>("make_shorts", { video, rounds }),
   deleteVideo: (video: string) => invoke<void>("delete_video", { video }),
   setHidden: (video: string, on: boolean) => invoke<void>("set_hidden", { video, on }),
   texts: (video: string) => invoke<Texts>("texts", { video }),

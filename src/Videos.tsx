@@ -2,11 +2,12 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, ChevronLeft, EyeOff, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
-import { api, baseName, type Entry, isHighlights, isShort, parentName, type Settings, type ThumbSource, type Texts, when } from "./api";
+import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type ThumbSource, type Texts, when } from "./api";
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
 import { choosePlaces, chosenPlaces, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
 import { VideoSettings } from "./SettingsPage";
+import { ShortsPicker } from "./Shorts";
 import { Button, Confirm, CopyButton, Options, Picture, Segmented, Select, Switch, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
@@ -85,7 +86,7 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
   );
 }
 
-type Props = { entry: Entry; settings: Settings; changeSettings: (s: Partial<Settings>) => void; refresh: () => void; back: () => void; play: PlayFn; busy: boolean; makeShorts: (video: string, count: number) => void };
+type Props = { entry: Entry; settings: Settings; changeSettings: (s: Partial<Settings>) => void; refresh: () => void; back: () => void; play: PlayFn; busy: boolean; makeShorts: (video: string, rounds: number[][]) => void };
 
 /** Changes the font of what is selected in the title, or of all of it. The selection stays, to try the next one. */
 function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputElement | null>; title: string; set: (t: string) => void }) {
@@ -135,6 +136,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
   const [version, setVersion] = useState(0); // bumped when thumbnails are redrawn under the same names
   const [deleting, setDeleting] = useState(false);
   const [drawing, setDrawing] = useState(false);
+  const [rounds, setRounds] = useState<{ list: Choice[] | null; problem?: string } | null>(null); // to choose for the Shorts
   const [picked, setPicked] = useState(styleOf(entry.thumbnail));
   const short = isShort(entry.video); // YouTube takes no thumbnail for a Short
   const notify = useNotify(), attempt = useTry();
@@ -209,6 +211,10 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
   });
   // None yet, or only those of an older version.
   useEffect(() => { if (source?.frames.frame && !files.every((f) => styleOf(f) in STYLES)) redraw("0", palette); }, [source]);
+  const chooseShorts = () => {
+    setRounds({ list: null });
+    api.shortRounds(entry.video).then((list) => setRounds((r) => r && { list }), (x) => setRounds((r) => r && { list: null, problem: String(x) }));
+  };
   const post = () => attempt(async () => {
     await navigator.clipboard.writeText(entry.video);
     await api.openYoutube();
@@ -242,14 +248,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           <Button look="plain" icon={<EyeOff size={15} />} onClick={remove}>{tr("Remove from the list", "Tirar da lista")}</Button>
           <Button look="danger" icon={<Trash2 size={15} />} onClick={() => setDeleting(true)}>{tr("Delete", "Excluir")}</Button>
           {isHighlights(entry.video) && (
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button icon={<Smartphone size={15} />} disabled={busy} title={busy ? tr("Wait for the current recording to finish", "Espere a gravação atual terminar") : tr("With the clips this video already recorded", "Com os clipes que este vídeo já gravou")}>{tr("Make Shorts", "Gerar Shorts")}<ChevronDown size={14} /></Button></DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content className="menu" align="end" sideOffset={6}>
-                  {[1, 2, 3, 4, 5].map((n) => <DropdownMenu.Item key={n} className="item" onSelect={() => makeShorts(entry.video, n)}>{n === 1 ? "1 Short" : tr(`Up to ${n} Shorts`, `Até ${n} Shorts`)}</DropdownMenu.Item>)}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
+            <Button icon={<Smartphone size={15} />} disabled={busy} title={busy ? tr("Wait for the current recording to finish", "Espere a gravação atual terminar") : tr("With the clips this video already recorded", "Com os clipes que este vídeo já gravou")} onClick={chooseShorts}>{tr("Make Shorts", "Gerar Shorts")}</Button>
           )}
           <Button icon={<FolderOpen size={15} />} onClick={() => attempt(() => api.reveal(entry.video))}>{tr("Show in folder", "Mostrar na pasta")}</Button>
           <Button look="primary" icon={<Upload size={15} />} onClick={post}>{tr("Post to YouTube", "Postar no YouTube")}</Button>
@@ -340,6 +339,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           <p className="file-name">{parentName(entry.video)} · {baseName(entry.video)}</p>
         </section>
       </div>
+      {rounds && <ShortsPicker rounds={rounds.list} problem={rounds.problem} action={tr("Make Shorts", "Gerar Shorts")} done={(groups) => makeShorts(entry.video, groups)} close={() => setRounds(null)} />}
       <Confirm open={deleting} close={() => setDeleting(false)} title={short ? tr("Delete this Short?", "Excluir este Short?") : tr("Delete this video?", "Excluir este vídeo?")}
         text={tr("It goes to the Windows Recycle Bin, with the title and description. The separate clips stay in the folder.", "Ele vai para a Lixeira do Windows, com o título e a descrição. Os clipes separados continuam na pasta.")} action={tr("Delete", "Excluir")} cancel={tr("Cancel", "Cancelar")} run={erase} />
     </div>

@@ -49,7 +49,9 @@ pub struct Settings {
     pub counter: bool, // 1K, 2K… in the corner
     pub whoosh: bool,  // between rounds and with the camera path
     pub tall: u32, // height of the game in a Short, of its 1920
-    pub shorts: usize, // also makes up to 5 vertical videos with the best rounds
+    pub shorts: usize, // also makes this many vertical videos with the best rounds
+    #[serde(skip_serializing, default)]
+    pub short_rounds: Vec<Vec<i32>>, // instead of the best ones, the rounds of each Short of this video
     pub music: String, // empty = game sound only
     pub width: u32,
     pub height: u32,
@@ -122,6 +124,7 @@ impl Default for Settings {
             whoosh: false,
             tall: 1500,
             shorts: 1,
+            short_rounds: vec![],
             music: String::new(),
             width: 1920,
             height: 1080,

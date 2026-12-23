@@ -53,6 +53,7 @@ use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 struct App {
     analysis: Mutex<Option<(Vec<PathBuf>, demo::Info)>>, // the matches chosen, joined
     last: Mutex<Option<pipeline::Outcome>>,
+    reel: Mutex<Option<(PathBuf, pipeline::Reel)>>, // the video whose rounds are being chosen for Shorts
     downloads: Mutex<HashSet<PathBuf>>,
     busy: AtomicBool, // a generation is using CS2
     cancel: Arc<AtomicBool>,
@@ -66,12 +67,13 @@ struct Demo {
     date: i64,   // ms
     ready: bool, // false: in the history only, not downloaded
     info: Option<history::Past>,
+    used: Vec<String>, // maps of the matches downloaded in the same minute that already have clips recorded
 }
 
 fn demo_item(path: PathBuf) -> Demo {
     let info = matches::info(&path, steam::my_account());
     let modified = path.metadata().and_then(|m| m.modified()).map(|t| DateTime::<Local>::from(t).timestamp_millis()).unwrap_or(0);
-    Demo { name: path.file_name().unwrap_or_default().to_string_lossy().into(), date: info.as_ref().map_or(modified, |i| i.date), ready: path.exists(), info, path }
+    Demo { name: path.file_name().unwrap_or_default().to_string_lossy().into(), date: info.as_ref().map_or(modified, |i| i.date), ready: path.exists(), info, used: vec![], path }
 }
 
 #[tauri::command]
@@ -101,8 +103,11 @@ fn language() -> &'static str {
 /// Downloaded demos and the matches Valve still has the demo of, newest first.
 #[tauri::command(async)]
 fn demos() -> Res<Vec<Demo>> {
-    let dir = steam::replays_dir(&steam::find_cs2(&Settings::load().cs2_dir)?);
+    let s = Settings::load();
+    let dir = steam::replays_dir(&steam::find_cs2(&s.cs2_dir)?);
+    let made = pipeline::made(Path::new(&s.output_dir));
     let mut out: Vec<Demo> = steam::list_demos(&dir).into_iter().map(demo_item).collect();
+    for d in &mut out { d.used = pipeline::minute(&d.path).map(|t| made.iter().filter(|m| m.0 == t).map(|m| m.1.clone()).collect()).unwrap_or_default() }
     let oldest = (Local::now() - chrono::Duration::days(matches::KEPT_DAYS)).timestamp_millis();
     for name in matches::names() {
         let d = demo_item(dir.join(name));
@@ -229,7 +234,7 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     Ok(json!({
         "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
         "notice": effects::notice(&effects::wanted(&settings), &used.big, used.rounds.len()),
-        "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::shorts(&used.me.iter().collect::<Vec<_>>(), 5, info).len(),
+        "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
     }))
 }
 
@@ -290,13 +295,28 @@ fn show_progress(handle: &AppHandle, done: usize, total: usize) {
     }
 }
 
-/// `count` more Shorts of a video already made. Ends as `start` does.
+fn reel(video: &Path) -> Res<pipeline::Reel> {
+    let s = Settings::load();
+    let replays = steam::find_cs2(&s.cs2_dir).map(|d| steam::list_demos(&steam::replays_dir(&d))).unwrap_or_default();
+    pipeline::reel(&s, video, &replays)
+}
+
+/// The rounds of a video already made that Shorts can be made of.
+#[tauri::command(async)]
+fn short_rounds(app: State<App>, video: PathBuf) -> Res<Vec<pipeline::Choice>> {
+    let reel = reel(&video)?;
+    let choices = reel.choices();
+    *app.reel.lock().unwrap() = Some((video, reel));
+    Ok(choices)
+}
+
+/// More Shorts of a video already made. `rounds`: of each one. Ends as `start` does.
 #[tauri::command]
-fn make_shorts(handle: AppHandle, video: PathBuf, count: usize) -> Res<()> {
+fn make_shorts(handle: AppHandle, video: PathBuf, rounds: Vec<Vec<i32>>) -> Res<()> {
     with_cs2(&handle, move |handle, say| {
-        let s = Settings { shorts: count, ..Settings::load() };
-        let replays = steam::find_cs2(&s.cs2_dir).map(|d| steam::list_demos(&steam::replays_dir(&d))).unwrap_or_default();
-        let videos = pipeline::more_shorts(&s, &video, &replays, say, &|done, total| show_progress(handle, done, total), &handle.state::<App>().cancel)?;
+        say(tr!("Reading the match…", "Lendo a partida…"));
+        let read = handle.state::<App>().reel.lock().unwrap().take().filter(|r| r.0 == video); // when the rounds were listed
+        let videos = read.map_or_else(|| reel(&video), |r| Ok(r.1))?.shorts(&video, rounds, say, &|done, total| show_progress(handle, done, total), &handle.state::<App>().cancel)?;
         Ok(json!({ "folder": video.parent(), "videos": videos, "script": null, "failed": [] }))
     })
 }
@@ -583,8 +603,9 @@ fn install_tools(handle: AppHandle, ids: Vec<String>) -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn media_info(url: String) -> Res<downloads::Media> {
-    downloads::info(&url)
+fn media_info(handle: AppHandle, url: String) -> Res<downloads::Media> {
+    let cookies = accounts::youtube_cookies_file(&handle);
+    downloads::info(&url, cookies.as_deref())
 }
 
 #[tauri::command(async)]
@@ -592,7 +613,7 @@ fn downloads(state: State<downloads::Downloads>) -> Vec<downloads::Download> {
     state.list()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn download(handle: AppHandle, url: String, title: String, video: bool, quality: u32) -> Res<u32> {
     downloads::start(&handle, url, title, video, quality)
 }
@@ -738,7 +759,7 @@ pub fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, reveal,
             watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])

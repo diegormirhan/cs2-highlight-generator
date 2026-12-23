@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
-import { ArrowDownToLine, Check, ChevronRight, FolderOpen, RotateCw, Search, Star } from "lucide-react";
+import { ArrowDownToLine, Check, ChevronRight, Film, FolderOpen, RotateCw, Search, Star } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type Demo, mmss, type Settings, type Summary, when } from "./api";
 import { Ring } from "./Run";
@@ -13,6 +13,8 @@ const downloads = new Map<string, number>(); // percent of each one going on, ke
 type Tab = "ready" | "favorites" | "history";
 let lastTab: Tab = "ready"; // kept when the user looks at another page
 let lastPicked: string[] | null = null; // matches marked for a compilation; null = not choosing
+/** The video started: the next one begins with nothing marked. */
+export const unpick = () => { lastPicked = null; };
 let asked = false; // Steam is asked once when the app opens, then by the button
 
 const EMPTY: Record<Tab, [string, string]> = {
@@ -58,7 +60,12 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
     setSteam({ busy: false, problem });
     await load();
   };
-  useEffect(() => { void load(); if (!asked) void ask(); }, []);
+  useEffect(() => {
+    void load();
+    if (!asked) void ask();
+    const on = listen("finished", () => void load()); // the matches of that video are marked
+    return () => void on.then((off) => off());
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -162,6 +169,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
                   <strong>{bad ? tr("Unreadable match", "Partida ilegível") : map || (d.ready && !info ? tr("Reading…", "Lendo…") : tr("Match", "Partida"))}</strong>
                   <small>{when(d.date)}</small>
                 </span>
+                {!!map && d.used.includes(map) && <span className="badge used" title={tr("It already went into a video", "Já entrou em um vídeo")}><Film size={12} aria-hidden />{tr("In a video", "Em vídeo")}</span>}
                 {i && <span className="kd" title={tr("Kills and deaths", "Kills e mortes")}><strong>{i.kills}</strong> / {i.deaths}</span>}
                 {i ? <span className="score" title={tr("Your team : opponents", "Seu time : adversário")}>{i.score.join(" : ")}</span>
                   : info && <span className="score" title={tr("CT : T", "CT : TR")}>{info.score.replace(" x ", " : ")}</span>}

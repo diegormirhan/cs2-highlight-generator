@@ -123,12 +123,6 @@ pub fn credit(music: &str) -> String {
     asked.unwrap_or_else(|| format!("Song: {}", name.to_string_lossy()))
 }
 
-/// The song of NCS with this credit, if it is still here.
-pub fn by_credit(credit: &str) -> Option<PathBuf> {
-    let songs = std::fs::read_dir(folder()).ok()?.flatten().map(|e| e.path()).filter(|p| target(p).is_some());
-    songs.into_iter().find(|p| std::fs::read_to_string(p.with_extension("txt")).is_ok_and(|t| t == credit))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

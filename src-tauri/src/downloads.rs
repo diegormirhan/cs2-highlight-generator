@@ -1,7 +1,10 @@
-//! "Download music": songs and videos from the sites yt-dlp knows, as MP3 or MP4.
+//! "Download music": songs and videos from the sites yt-dlp knows, as MP3 or MP4. Of a song of Spotify only the name is
+//! read, and the sound is the one of YouTube.
+use crate::accounts;
 use crate::config::{err, Res, Settings};
 use crate::post::{args, command};
 use crate::tools;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
@@ -11,7 +14,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize)]
-pub struct Media { title: String, author: String, seconds: f64, heights: Vec<u32> }
+pub struct Media { url: String, title: String, author: String, seconds: f64, heights: Vec<u32> }
 
 #[derive(Clone, Default, Serialize)]
 pub struct Download {
@@ -42,11 +45,12 @@ fn page(url: &str) -> Res<String> {
     if ok { Ok(url.into()) } else { Err(tr!("Paste the full address of the page, starting with https://", "Cole o endereço completo da página, começando com https://").into()) }
 }
 
-fn ytdlp() -> Res<Command> {
+fn ytdlp(cookies: Option<&Path>) -> Res<Command> {
     let exe = tools::program("ytdlp", "yt-dlp.exe").ok_or(tr!("yt-dlp is not installed. Install it in Settings > Dependencies.", "O yt-dlp não está instalado. Instale em Ajustes > Dependências."))?;
     let mut c = command(&exe);
     tools::path_for(&mut c);
     c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--no-colors"]);
+    if let Some(path) = cookies { c.args(["--cookies", &path.to_string_lossy()]); }
     Ok(c)
 }
 
@@ -56,22 +60,58 @@ fn explain(log: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| log.contains(w));
     let why = if has(&["Unsupported URL"]) { tr!("That site is not supported.", "Esse site não é aceito.") }
         else if has(&["Private video", "Video unavailable", "removed"]) { tr!("That video is private or no longer exists.", "Esse vídeo é privado ou não existe mais.") }
-        else if has(&["not a bot"]) { tr!("YouTube refused this download for now: too many in a row, usually. Wait a while and try again.", "O YouTube recusou este download por enquanto, em geral por muitos seguidos. Espere um pouco e tente de novo.") }
+        else if has(&["not a bot"]) { tr!("YouTube refused this download for now: too many in a row, usually. Sign in to YouTube for yt-dlp in Settings > Accounts, or wait a while and try again.", "O YouTube recusou este download por enquanto, em geral por muitos seguidos. Entre no YouTube para yt-dlp em Ajustes > Contas, ou espere um pouco e tente de novo.") }
         else if has(&["Sign in", "login", "cookies"]) { tr!("That video only opens when signed in on the site.", "Esse vídeo só abre com login no site.") }
         else if has(&["getaddrinfo", "timed out", "Unable to connect"]) { tr!("Could not open the page. Check your internet.", "Não consegui abrir a página. Confira a internet.") }
         else { tr!("Could not download it. If other videos fail too, update yt-dlp in Settings > Dependencies.", "Não deu para baixar. Se outros vídeos também falham, atualize o yt-dlp em Ajustes > Dependências.") };
     if line.is_empty() || has(&["not a bot"]) { why.into() } else { format!("{why} ({})", line.chars().take(160).collect::<String>()) }
 }
 
-pub fn info(url: &str) -> Res<Media> {
-    let o = ytdlp()?.args(["-J", "--", &page(url)?]).output().map_err(err)?;
+fn ask(args: &[&str], what: &str, cookies: Option<&Path>) -> Res<Value> {
+    let o = ytdlp(cookies)?.args(args).args(["--", what]).output().map_err(err)?;
     if !o.status.success() {
         return Err(explain(&String::from_utf8_lossy(&o.stderr)));
     }
-    media(&serde_json::from_slice(&o.stdout).map_err(err)?)
+    serde_json::from_slice(&o.stdout).map_err(err)
 }
 
-fn media(v: &Value) -> Res<Media> {
+pub fn info(url: &str, cookies: Option<&Path>) -> Res<Media> {
+    let url = page(url)?;
+    let Some(track) = track(&url)? else { return media(&ask(&["-J"], &url, cookies)?, url) };
+    let html = tools::curl(&["--max-time", "20", &format!("https://open.spotify.com/track/{track}")])?;
+    let (song, seconds) = song(&String::from_utf8_lossy(&html)).ok_or(tr!("Spotify did not say the name of that song.", "O Spotify não disse o nome dessa música."))?;
+    let url = closest(&ask(&["-J", "--flat-playlist"], &format!("ytsearch5:{song}"), cookies)?, seconds).ok_or(t!("YouTube does not have {song}.", "O YouTube não tem {song}."))?;
+    let url = page(&url)?;
+    let m = media(&ask(&["-J"], &url, cookies)?, url)?;
+    Ok(Media { author: format!("YouTube: {} · {}", m.title, m.author), title: song, ..m })
+}
+
+/// The id of the song in a link of Spotify; None: a link of another site.
+fn track(url: &str) -> Res<Option<String>> {
+    let host = tauri::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    if !["spotify.com", "spotify.link"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))) { return Ok(None) }
+    let id = Regex::new(r"/track/([A-Za-z0-9]{22})\b").unwrap().captures(url).map(|c| c[1].to_string());
+    id.map(Some).ok_or(tr!("Paste the link of one song of Spotify, the one with /track/. Playlists and albums are not accepted.", "Cole o link de uma música do Spotify, o que tem /track/. Playlist e álbum não são aceitos.").into())
+}
+
+/// "Artist - Song" and the seconds, from what the page of a song of Spotify tells the sites that show its link.
+fn song(html: &str) -> Option<(String, f64)> {
+    let meta = |name: &str| {
+        let c = Regex::new(&format!(r#"<meta (?:property|name)="{name}" content="([^"]*)""#)).unwrap().captures(html)?;
+        let text = [("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")].iter().fold(c[1].to_string(), |t, (a, b)| t.replace(a, b));
+        Some(text).filter(|t| !t.is_empty())
+    };
+    Some((format!("{} - {}", meta("music:musician_description")?, meta("og:title")?), meta("music:duration").and_then(|s| s.parse().ok()).unwrap_or(0.0)))
+}
+
+/// The first video of a search as long as the song, which one with an intro or of a show is not; else the first of all.
+fn closest(found: &Value, seconds: f64) -> Option<String> {
+    let all: Vec<&Value> = found["entries"].as_array()?.iter().filter(|v| v["url"].is_string()).collect();
+    let same = all.iter().find(|v| v["duration"].as_f64().is_some_and(|d| (d - seconds).abs() < 4.0));
+    Some(same.or(all.first())?["url"].as_str()?.into())
+}
+
+fn media(v: &Value, url: String) -> Res<Media> {
     if v["_type"] == "playlist" {
         return Err(tr!("That address is of a list. Open one of its videos and paste that address.", "Esse endereço é de uma lista. Abra um vídeo dela e cole o endereço dele.").into());
     }
@@ -80,7 +120,7 @@ fn media(v: &Value) -> Res<Media> {
         .filter(|f| f["vcodec"].as_str().is_some_and(|c| c != "none")).filter_map(|f| f["height"].as_u64()).map(|h| h as u32).filter(|h| *h >= 144).collect();
     heights.sort_by(|a, b| b.cmp(a));
     heights.dedup();
-    Ok(Media { title: text(["title", "id", "id"]), author: text(["artist", "uploader", "channel"]), seconds: v["duration"].as_f64().unwrap_or(0.0), heights })
+    Ok(Media { url, title: text(["title", "id", "id"]), author: text(["artist", "uploader", "channel"]), seconds: v["duration"].as_f64().unwrap_or(0.0), heights })
 }
 
 /// `name`: of the MP3, which becomes the credit of the song in the description.
@@ -119,7 +159,8 @@ pub fn start(handle: &AppHandle, url: String, title: String, video: bool, qualit
     let url = page(&url)?;
     let folder = PathBuf::from(Settings::load().download_dir);
     std::fs::create_dir_all(&folder).map_err(|e| t!("Could not use the folder {}: {e}", "Não consegui usar a pasta {}: {e}", folder.display()))?;
-    let mut c = ytdlp()?;
+    let cookies = accounts::youtube_cookies_file(handle);
+    let mut c = ytdlp(cookies.as_deref())?;
     c.args(options(video, quality, &folder, &title)).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
     let state = handle.state::<Downloads>();
     let id = {
@@ -210,11 +251,32 @@ mod tests {
         assert_eq!((file_name("AC/DC: 100% \"Live\"").as_str(), file_name("..").as_str()), ("AC DC 100%% Live", "%(title).150B"));
         assert_eq!((percent("HL 50 200"), percent("HL 5 NA"), percent("[x] y")), (Some(25.0), None, None));
         let v = serde_json::json!({ "title": "T", "uploader": "U", "duration": 61, "formats": [{ "vcodec": "none", "height": 1 }, { "vcodec": "av1", "height": 720 }, { "vcodec": "h", "height": 1080 }, { "vcodec": "h", "height": 720 }] });
-        let m = media(&v).unwrap();
+        let m = media(&v, String::new()).unwrap();
         assert_eq!((m.title.as_str(), m.author.as_str(), m.heights), ("T", "U", vec![1080, 720]));
-        assert!(media(&serde_json::json!({ "_type": "playlist" })).is_err());
+        assert!(media(&serde_json::json!({ "_type": "playlist" }), String::new()).is_err());
         assert!(explain("ERROR: [x] Private video. Sign in").starts_with("That video is private"));
         assert!(explain("ERROR: [x] Sign in to confirm you're not a bot. Use --cookies").starts_with("YouTube refused"));
+    }
+
+    #[test]
+    fn songs_of_spotify() {
+        let id = "4PTG3Z6ehGkBFwjybzWkR8";
+        for url in [format!("https://open.spotify.com/track/{id}"), format!("https://open.spotify.com/intl-pt/track/{id}?si=0123456789abcdef")] { assert_eq!(track(&url).unwrap().as_deref(), Some(id)) }
+        for url in ["https://www.youtube.com/watch?v=x", "https://notspotify.com/track/4PTG3Z6ehGkBFwjybzWkR8"] { assert_eq!(track(url).unwrap(), None) }
+        for url in ["https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "https://spotify.link/abc"] { assert!(track(url).is_err()) }
+        let html = r#"<meta property="og:title" content="Don&#x27;t Stop &amp; Go"/><meta name="music:duration" content="214"/><meta name="music:musician_description" content="A, B"/>"#;
+        assert_eq!(song(html), Some(("A, B - Don't Stop & Go".into(), 214.0)));
+        assert_eq!(song("<html>"), None);
+        let found = serde_json::json!({ "entries": [{ "url": "clip", "duration": 260.0 }, { "url": "same", "duration": 213.0 }, { "url": "live", "duration": null }] });
+        assert_eq!((closest(&found, 214.0).as_deref(), closest(&found, 0.0).as_deref(), closest(&serde_json::json!({ "entries": [] }), 1.0)), (Some("same"), Some("clip"), None));
+    }
+
+    /// What Spotify says of a song, without going to YouTube: URL=<link> cargo test real_spotify -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_spotify() {
+        let id = track(&std::env::var("URL").unwrap()).unwrap().unwrap();
+        eprintln!("{:?}", song(&String::from_utf8_lossy(&tools::curl(&[&format!("https://open.spotify.com/track/{id}")]).unwrap())));
     }
 
     /// A real one: URL=<page> OUT=<folder> [VIDEO=360] cargo test real_download -- --ignored --nocapture
@@ -222,9 +284,9 @@ mod tests {
     #[ignore]
     fn real_download() {
         let url = std::env::var("URL").unwrap();
-        let m = info(&url).unwrap();
+        let m = info(&url, None).unwrap();
         eprintln!("{} | {} | {} s | {:?}", m.title, m.author, m.seconds, m.heights);
-        let mut c = ytdlp().unwrap();
+        let mut c = ytdlp(None).unwrap();
         let height = std::env::var("VIDEO").ok().and_then(|v| v.parse().ok());
         c.args(options(height.is_some(), height.unwrap_or(320), Path::new(&std::env::var("OUT").unwrap()), &m.title)).args(["--", &url]).stdout(Stdio::piped()).stderr(Stdio::piped());
         eprintln!("{}", fetch(c, &|_| true, &|p| eprint!("{p:.0}% ")).unwrap());

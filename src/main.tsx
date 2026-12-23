@@ -9,7 +9,7 @@ import { Clips } from "./Clips";
 import { Downloads } from "./Downloads";
 import icon from "./icon.svg";
 import { Match } from "./Match";
-import { Matches } from "./Matches";
+import { Matches, unpick } from "./Matches";
 import { Optimize } from "./Optimize";
 import { Player, type PlayFn, type Playing } from "./Player";
 import { Replay } from "./Replay";
@@ -144,7 +144,7 @@ function App({ first }: { first: Settings }) {
     api.installUpdate().catch(fail);
   };
 
-  const start = (skip: number[], options: Settings) => begin(false, () => api.start(options, skip));
+  const start = (skip: number[], options: Settings) => begin(false, () => api.start(options, skip).then(unpick));
   const begin = async (shorts: boolean, job: () => Promise<void>) => {
     if (now.current.run?.active) return notify(tr("Wait for the current recording to finish.", "Espere a gravação atual terminar."));
     const before = now.current.view;
@@ -213,7 +213,7 @@ function App({ first }: { first: Settings }) {
             )}
             {view === "videos" && <Videos settings={settings} change={change} entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
             {view === "video" && video && (
-              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, n) => void begin(true, () => api.makeShorts(v, n))} refresh={() => void refresh().catch(fail)} back={() => go("videos")} />
+              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, rounds) => void begin(true, () => api.makeShorts(v, rounds))} refresh={() => void refresh().catch(fail)} back={() => go("videos")} />
             )}
             {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
             {view === "clips" && <Clips settings={settings} change={change} play={play} />}
