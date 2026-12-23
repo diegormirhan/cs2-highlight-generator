@@ -77,7 +77,9 @@ fn look(w: &WebviewWindow, script: &str) -> Option<Page> {
 pub fn refresh(handle: &AppHandle) -> Res<()> {
     let me = steam::my_steamid64().ok_or(tr!("Open Steam with your account to see your numbers.", "Abra a Steam com a sua conta para ver seus números."))?;
     if let Some(w) = handle.get_webview_window(WINDOW) {
-        return w.set_focus().map_err(err);
+        let _ = w.set_focus();
+        while handle.get_webview_window(WINDOW).is_some() { std::thread::sleep(Duration::from_millis(300)) } // already reading: it ends with that one
+        return Ok(());
     }
     let old = known(&me);
     let site = site();
@@ -85,10 +87,9 @@ pub fn refresh(handle: &AppHandle) -> Res<()> {
     let script = include_str!("history.js").replace("\"PT\"", &crate::lang::pt().to_string()).replace("SITE", &format!("{site:?}")).replace("SINCE", &old.last().map_or(0, |m| m.date).to_string());
     let w = WebviewWindowBuilder::new(handle, WINDOW, WebviewUrl::External(url.clone())).title(tr!("Sign in to Steam", "Entrar na Steam")).inner_size(980.0, 760.0)
         .center().visible(false).build().map_err(err)?;
-    let result = follow(handle, &w, &url, &script, &me);
+    let saved = follow(handle, &w, &url, &script, &me).and_then(|new| write_atomic(&file(&me), &serde_json::to_string(&merge(old, new)).map_err(err)?));
     let _ = w.destroy();
-    let matches = merge(old, result?);
-    write_atomic(&file(&me), &serde_json::to_string(&matches).map_err(err)?)
+    saved
 }
 
 fn follow(handle: &AppHandle, w: &WebviewWindow, url: &tauri::Url, script: &str, me: &str) -> Res<Vec<Past>> {
