@@ -14,6 +14,7 @@ mod demo;
 mod discord;
 mod downloads;
 mod effects;
+mod fps;
 mod history;
 mod library;
 mod live;
@@ -64,7 +65,7 @@ struct Demo {
     name: String,
     date: i64,   // ms
     ready: bool, // false: in the history only, not downloaded
-    info: Option<matches::Match>,
+    info: Option<history::Past>,
 }
 
 fn demo_item(path: PathBuf) -> Demo {
@@ -611,6 +612,11 @@ fn watch_load(on: bool) {
 }
 
 #[tauri::command]
+fn fps_facts() -> fps::Fps {
+    fps::read()
+}
+
+#[tauri::command]
 async fn clean_ram() -> Res<optimize::Freed> {
     tauri::async_runtime::spawn_blocking(optimize::clean_ram).await.map_err(err)? // waits for the prompt of Windows
 }
@@ -733,7 +739,7 @@ pub fn main() {
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, texts, thumb_source, save_thumbs, cover, image, reveal,
-            watch_load, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
+            watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
