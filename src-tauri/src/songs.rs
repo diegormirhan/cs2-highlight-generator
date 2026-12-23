@@ -3,7 +3,7 @@
 use crate::config::{app_dir, err, Res};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{DownloadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl};
@@ -25,7 +25,7 @@ fn target(suggested: &Path) -> Option<PathBuf> {
     AUDIO.contains(&ext.as_str()).then(|| folder().join(format!("{}.{ext}", suggested.file_stem().unwrap_or_default().to_string_lossy())))
 }
 
-/// NCS's own wording. `url` is the download (/api/download/<song>), or the page of the song.
+/// NCS's own wording. `url` is the link of the button (/api/download/<song>).
 fn ncs_credit(file: &Path, url: &str) -> String {
     let name = file.file_stem().unwrap_or_default().to_string_lossy();
     let song = name.split(" [NCS").next().unwrap_or_default().trim();
@@ -58,18 +58,24 @@ pub fn open(handle: &AppHandle, page: &str, area: Area) -> Res<()> {
     let app = handle.clone();
     let say = move |s: Song| drop(app.emit("song", s));
     let style = serde_json::to_string(&include_str!("ncs.css").replace("\"USE\"", tr!("\"Use\"", "\"Usar\"")).replace("\"SIGN IN\"", tr!("\"Sign in to NCS\"", "\"Entrar na NCS\""))).map_err(err)?;
+    // The link of the button names the song, and the file comes from another address.
+    let button = Arc::new(Mutex::new(String::new()));
+    let clicked = button.clone();
     let view = WebviewBuilder::new("music", WebviewUrl::External(url))
+        .on_navigation(move |url| {
+            if url.path().contains("/download/") { *clicked.lock().unwrap() = url.to_string() }
+            true
+        })
         .initialization_script(STYLE)
         .initialization_script(format!("if(location.hostname==='ncs.io'){{const s=new CSSStyleSheet();s.replaceSync({style});document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}}"))
-        .on_download(move |view, event| {
+        .on_download(move |_, event| {
             match event {
-                DownloadEvent::Requested { url, destination } => {
+                DownloadEvent::Requested { destination, .. } => {
                     let Some(file) = target(destination) else {
                         say(Song { problem: Some(t!("The site gave a file that is not music: {}", "O site entregou um arquivo que não é música: {}", destination.display())), ..Default::default() });
                         return false;
                     };
-                    let from = if url.path().contains("/download/") { Some(url) } else { view.url().ok() };
-                    let _ = std::fs::write(file.with_extension("txt"), ncs_credit(&file, from.as_ref().map_or("", |u| u.as_str())));
+                    let _ = std::fs::write(file.with_extension("txt"), ncs_credit(&file, &button.lock().unwrap()));
                     *destination = file;
                     say(Song::default());
                 }
