@@ -2,7 +2,7 @@
 //! are kept, on the disk, and saving them writes one file. The recorder and its pieces are the ones of the clips; the
 //! sound goes apart, because a window that stands still (a call without video) gives no pictures and would hold it.
 use crate::audio::{self, clock, Source, RATE};
-use crate::clips::{camera, fitted, free, pick_encoder, Data, Film, Piece, Recorder};
+use crate::clips::{camera, fitted, free, pick_encoder, Data, Film, Piece, Recorder, Way};
 use crate::config::{app_dir, err, Res, Settings};
 use crate::post::{args, command};
 use crate::{plan, post, win};
@@ -176,7 +176,7 @@ struct Live {
 }
 
 impl Live {
-    fn start(ffmpeg: &Path, o: &ReplayOptions, encoder: &str, w: &win::Window) -> Res<Self> {
+    fn start(ffmpeg: &Path, o: &ReplayOptions, encoder: Way, w: &win::Window) -> Res<Self> {
         let keep = o.seconds() + 10.0;
         let film = Film { height: o.height, fps: o.fps, mbps: o.mbps, fit: "scale_aspect", sound: None, keep, disk: Some(waiting()), only_disk: true };
         let recorder = Recorder::start(ffmpeg, film, encoder, w.window, false)?; // never the screen
@@ -387,7 +387,7 @@ impl Preview {
                 continue;
             };
             let shaped = shape(w.window, 540);
-            let filter = camera(&format!("hwnd={}", w.window), win::inside(w.window), (960, 540), 15, "scale_aspect") + "[v]";
+            let filter = camera(&format!("hwnd={}", w.window), win::inside(w.window), (960, 540), 15, "scale_aspect", false) + "[v]";
             let mut child = command(&Settings::load().ffmpeg_path()?)
                 .args(args!["-loglevel", "error", "-filter_complex", filter, "-map", "[v]", "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", 4, "-pix_fmt", "yuvj420p", "-f", "mjpeg", "-flush_packets", 1, "pipe:1"])
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(err)?;
@@ -459,7 +459,7 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
 fn work(handle: &AppHandle, log: fn(&str)) {
     let shared = handle.state::<Replay>();
     let (mut s, mut checked, mut tried, mut turn) = (Settings::load(), -100.0, -100.0, clock());
-    let (mut encoder, mut trouble) = (None::<String>, String::new());
+    let (mut encoder, mut trouble) = (None::<Way>, String::new());
     let (mut key, mut key_problem) = (String::new(), String::new());
     let (mut picture, mut recipe) = (s.replay.picture(), None);
     let mut shaped = (0, 0); // the shape of the window in the last look
@@ -487,6 +487,7 @@ fn work(handle: &AppHandle, log: fn(&str)) {
             if died && win::showing(live.recorder.window) {
                 trouble = live.recorder.problem.lock().unwrap().trim().to_string();
                 log(&format!("Replay recording stopped: {trouble}"));
+                if !live.recorder.has_picture() { encoder = s.ffmpeg_path().ok().map(|f| pick_encoder(&f, &[])) }
             }
             // Resized: another start puts it back in the middle, once the person has let it go.
             let moved = slow && {
@@ -503,8 +504,9 @@ fn work(handle: &AppHandle, log: fn(&str)) {
             if let Some(w) = win::windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(&o.app) && win::showing(w.window)) {
                 tried = now;
                 let made = fs::create_dir_all(waiting()).map_err(err).and_then(|_| s.ffmpeg_path()).and_then(|f| {
-                    let e = encoder.get_or_insert_with(|| pick_encoder(&f)).clone();
-                    Live::start(&f, o, &e, &w)
+                    // not HEVC: a long replay would take minutes to become H.264
+                    let e = *encoder.get_or_insert_with(|| pick_encoder(&f, &["h264_amf", "h264_nvenc"]));
+                    Live::start(&f, o, e, &w)
                 });
                 match made {
                     Ok(l) => (buffer.live, recipe) = (Some(l), Some((o.minutes, o.voice))),
@@ -577,8 +579,8 @@ mod tests {
         let ff = Settings::default().ffmpeg_path().unwrap();
         let o = ReplayOptions { app: "ffplay.exe".into(), voice: false, minutes: 1, ..Default::default() };
         let t = clock();
-        let encoder = pick_encoder(&ff);
-        eprintln!("{} {encoder} in {:.1} s", ff.display(), clock() - t);
+        let encoder = pick_encoder(&ff, &["h264_amf", "h264_nvenc"]);
+        eprintln!("{} {encoder:?} in {:.1} s", ff.display(), clock() - t);
         fs::create_dir_all(waiting()).unwrap();
         let mut buffer = Buffer::default();
         for turn in 0..2 {
@@ -587,7 +589,7 @@ mod tests {
             let size = [["-x", "640", "-y", "360"], ["-x", "400", "-y", "600"]][turn];
             let mut window = command(&crate::tools::program("ffmpeg", "ffplay.exe").unwrap()).args(["-loglevel", "error", "-volume", "12"]).args(size).args(["-f", "lavfi", "-i", source]).spawn().unwrap();
             let w = (0..50).find_map(|_| { std::thread::sleep(Duration::from_millis(200)); win::windows().into_iter().find(|w| w.pid == window.id()) }).expect("no window");
-            buffer.live = Some(Live::start(&ff, &o, &encoder, &w).unwrap());
+            buffer.live = Some(Live::start(&ff, &o, encoder, &w).unwrap());
             std::thread::sleep(Duration::from_secs(12));
             // never the window of the person: the settings of CS2HL_DATA have to name ffplay
             assert_eq!(Settings::load().replay.app, o.app);
@@ -602,7 +604,7 @@ mod tests {
             eprintln!("preview: {} pictures in 4 s", seen.iter().filter(|j| j.len() > 99).count());
             for (i, jpeg) in seen.iter().enumerate() { fs::write(out.join(format!("preview_{turn}_{i:03}.jpg")), jpeg).unwrap() }
             let live = buffer.live.as_ref().unwrap();
-            eprintln!("turn {turn}: {encoder}, picture {}, problem {:?} {:?}", live.recorder.has_picture(), live.recorder.problem.lock().unwrap(), live.warning.lock().unwrap());
+            eprintln!("turn {turn}: {encoder:?}, picture {}, problem {:?} {:?}", live.recorder.has_picture(), live.recorder.problem.lock().unwrap(), live.warning.lock().unwrap());
             buffer.stop(clock());
             let _ = window.kill();
             let _ = window.wait();
