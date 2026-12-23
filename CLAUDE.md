@@ -79,7 +79,7 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins),
+Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins),
 `discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
@@ -124,6 +124,7 @@ Each match becomes a folder in `Videos\CS2 Highlights\<date>_<map>\`, with the f
 **Editing:** the unit is the round: a selected round goes in whole, and its parts stay together, with straight cuts between them. The video opens
 with your name and the numbers on top until the first kill; there is no text on the clips. With music, the best round comes on the main drop (without
 music, it opens the video). The last kill of a 4K, ACE or clutch is in slow motion.
+A clutch counts as won only if I killed everybody who was left (`Round::finished`): with an enemy alive when the bomb explodes, it is a round like the others.
 A won clutch is a single take, without the victims' view in that round (it splits only if 12 s pass between two kills): when it becomes
 1 against N (up to 6 s before the first kill), the game darkens in slow motion for 1.7 s, with "1xN" and a deep impact on top.
 The text always shows: if the clip starts after that (the camera of the intro), it comes in with the clip; in the first clip of the video, right after the title.
@@ -208,7 +209,9 @@ to `tools\demotools2\DemoTools2.cfg` when the recording starts. Changing a skin 
 A weapon picked up from another player keeps that player's skin.
 
 **Clips:** the Clips tab records your multikills while you play, only in Competitive and Premier. FFmpeg films the CS2 window
-with the encoder of the graphics card, and the last seconds stay in memory (or on the SSD), already compressed. The files are
+with the encoder of the graphics card, and the last seconds stay in memory (or on the SSD), already compressed. `pick_encoder` first looks for an encoder that takes
+the pictures straight from the card, without the trip to the memory: a third of the processor and half of the memory. Newer AMD cards refuse that in H.264 (error 18) and take it in HEVC;
+then it films with 1.25 times the Mbps and the clip becomes H.264 when it is saved, with 1.5 times, to look the same. gfxcapture looks 3 times as often as the fps and one picture of each 3 is kept: asked for 60 it gives 52 to 57. The files are
 written when the match ends, the game closes or the waiting clips pass 1 GB. The shortcut (F8) saves any play. A sound tells when a clip is kept
 (four options in the settings, made by `scripts/make_sounds.py`). The kills
 come from Game State Integration, Valve's official feature: the app only writes `gamestate_integration_cs2highlights.cfg` in the
@@ -218,13 +221,14 @@ When the folder of the clips changes, the app asks whether the ones already save
 
 **Replay Buffer** (`replay.rs`): while on (off by default, and it stays as left), films the window of the chosen app, Discord at first, whenever it is open and
 not minimized; never the screen. The picture is always 16:9, with the window in the middle (`clips::camera`; resized, it starts again to stay there). **Preview** films it apart, in small JPEGs, only while open. The recorder is the one of the clips (`Film` says what changes), with the
-pieces on the disk. The sound goes apart, as 10 s files of PCM, because a window that stands still gives no pictures to FFmpeg, which would then hold the sound too;
+pieces on the disk, and always in H.264: a long replay would take minutes to convert. The sound goes apart, as 10 s files of PCM, because a window that stands still gives no pictures to FFmpeg, which would then hold the sound too;
 the app's sound and the microphone are mixed only when saving. The button or the shortcut (F9) writes the last minutes filmed (1 to 120; the time without the
 window does not count) to `Replays`, inside the videos folder. The name of the file has the app and the length, and it is how the app knows its own;
 none is deleted by itself. Each shortcut is registered alone: never `unregister_all`.
 
 **Stats:** a single page, with filters of mode, map and period, over all the Premier and Competitive matches of the account. They come from CS2's personal data page on
-Steam, read in a window of the app after you sign in on it (`history.rs` and `history.js`), and are kept in `partidas_<steamid>.json`. The weapons table uses the numbers Steam keeps of the account since CS:GO (`Steam\appcache\stats`).
+Steam, read in a window of the app after you sign in on it (`history.rs` and `history.js`), and are kept in `partidas_<steamid>.json`.
+**Look for new matches** also asks Valve's match service (`matches.rs`), which has the last 8 before that page does, and the Premier rating; it needs CS2 closed. The two agree on the date to the second. The weapons table uses the numbers Steam keeps of the account since CS:GO (`Steam\appcache\stats`).
 The other views come from the downloaded demos, counted on the PC itself and checked against Valve's
 score. The result of each match is in `%APPDATA%\CS2HighlightGenerator\stats` and stays valid after the demo is deleted.
 Rating 3.0 (`rating.rs`) follows what HLTV explains, with the weights measured by the [cs2-stats](https://github.com/SamGu-NRX/cs2-stats) project (GPL-3.0). Without a demo, it is estimated from the score.
@@ -251,8 +255,7 @@ from `releases\v<version>` and the text of `notes.txt`. Do not change the name o
 (`Options` in `ui.tsx`, a panel beside the page): `VideoSettings` in Matches, a match and Videos, `ClipSettings` in Clips.
 
 **Optimization** (`optimize.rs`): only what can be undone or was disposable. The person's CS2 is never touched: `trim` skips it by name.
-The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The automatic one, when CS2 opens,
-goes without administrator, because the prompt would come up over the game. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode and GPU scheduling are only shown, with a button to the page of Windows that changes them.
+The first cards show the use of CPU, GPU, RAM and VRAM, with the clock and the GB. The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode, GPU scheduling and memory integrity are only shown, with a button to the page of Windows that changes them.
 `clips.rs` tells when CS2 opens: the person's has a window on this desktop, the hidden one does not. The event `load` (every second, with the tab or CS2 open) has the use of CPU, GPU and RAM
 and the temperature of the GPU, from Windows and the driver's own library (ADL or NVML; without them, the Windows counters give only the use). There is no temperature of the CPU: Windows does not give it on most PCs.
 When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), and `overclock` starts AMD's own
@@ -260,6 +263,8 @@ automatic overclock of the graphics card by ADLX, which comes with the driver. B
 and the file `overclock` in the data folder has it undone even if the app died. The hidden CS2 turns none of them on.
 The overclock of the processor is a row with the steps and a button that opens AMD Software (`amd_software`), shown only with a Ryzen and that program: AMD gives no API for it, it needs a restart and stays on outside CS2.
 Never write to the processor by the driver of Ryzen Master: it is not documented and can change the BIOS.
+**FPS in CS2** (`fps.rs`) only reads: the processor, the RAM modules (SMBIOS), the video settings of CS2 that cost fps (with what 9Erza measured) and, from the use of the GPU in the last match, whether the processor or the graphics card holds the fps.
+When CS2 opens, `cams::forget` drops the maps and tracks kept in memory; with the window minimized or hidden, WebView2 goes to its low memory level (`rest`).
 Left out on purpose: priority of CS2, registry, services, shader cache and Prefetch.
 
 **Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the sidebar and the player are always
