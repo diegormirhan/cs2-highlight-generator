@@ -100,10 +100,14 @@ pub fn my_steamid64() -> Option<String> {
         return Some((STEAMID64_BASE + active_user() as u64).to_string());
     }
     let vdf = std::fs::read(find_steam().ok()?.join("config").join("loginusers.vdf")).ok()?;
-    let vdf = String::from_utf8_lossy(&vdf);
-    let recent = Regex::new(r#""MostRecent"\s+"1""#).unwrap();
-    let stamp = Regex::new(r#""Timestamp"\s+"(\d+)""#).unwrap();
-    Regex::new(r#""(7656\d{13})"\s*\{([^}]*)\}"#).unwrap().captures_iter(&vdf)
+    last_account(&String::from_utf8_lossy(&vdf))
+}
+
+/// Steam already wrote these names as `Timestamp` and as `timestamp`.
+fn last_account(vdf: &str) -> Option<String> {
+    let recent = Regex::new(r#"(?i)"MostRecent"\s+"1""#).unwrap();
+    let stamp = Regex::new(r#"(?i)"Timestamp"\s+"(\d+)""#).unwrap();
+    Regex::new(r#""(7656\d{13})"\s*\{([^}]*)\}"#).unwrap().captures_iter(vdf)
         .max_by_key(|c| {
             let ts = stamp.captures(&c[2]).and_then(|t| t[1].parse::<u64>().ok()).unwrap_or(0);
             (recent.is_match(&c[2]), ts)
@@ -151,6 +155,13 @@ pub fn demo_for_sharecode<'a>(demos: &'a [PathBuf], code: &str) -> Res<Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_account() {
+        let file = |name: &str| format!("\"users\" {{ \"76561190000000001\" {{ \"{name}\" \"900\" }} \"76561190000000002\" {{ \"{name}\" \"800\" }} }}");
+        for name in ["Timestamp", "timestamp"] { assert_eq!(last_account(&file(name)).unwrap(), "76561190000000001") }
+        assert_eq!(last_account(&file("timestamp").replace("\"800\"", "\"800\" \"mostrecent\" \"1\"")).unwrap(), "76561190000000002");
+    }
 
     #[test]
     fn sharecode() {
