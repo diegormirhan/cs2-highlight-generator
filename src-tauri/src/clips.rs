@@ -169,22 +169,24 @@ pub(crate) fn fitted((a, b): (i32, i32), w: u32, h: u32) -> (u32, u32) {
 }
 
 /// What FFmpeg films: a window (`hwnd=`) or a monitor, in the middle of a picture of `w`x`h`. gfxcapture leaves it at the corner.
-pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: u32, fit: &str) -> String {
+/// `direct`: the pictures stay in the video card, if they need no bars.
+pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: u32, fit: &str, direct: bool) -> String {
     let (a, b) = if fit == "scale_aspect" { fitted(inside, w, h) } else { (w, h) };
-    format!("gfxcapture={source}:capture_cursor=0:max_framerate={fps}:width={a}:height={b}:resize_mode={fit},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+    // Asked for exactly `fps`, gfxcapture misses some of them (52 of 60 on a 75 Hz screen): it looks 3 times as often, and one of each 3 is kept.
+    let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'", fps * 3);
+    if direct && (a, b) == (w, h) { film } else { format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2") }
 }
 
 impl Recorder {
-    pub(crate) fn start(ffmpeg: &Path, o: Film, encoder: &str, window: isize, screen: bool) -> Res<Self> {
+    pub(crate) fn start(ffmpeg: &Path, o: Film, (encoder, direct): Way, window: isize, screen: bool) -> Res<Self> {
         let (w, h) = (o.height * 16 / 9 / 2 * 2, o.height);
         let source = if screen { format!("hmonitor={}", win::monitor_of(window)) } else { format!("hwnd={window}") };
         let zero = clock();
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_micros();
-        // The copy to the memory stays: AMD's encoder refuses the frames straight from the card (DirectX error).
         // Frames count from `zero`, like the sound: the first one is stamped with the time that really passed.
         let filter = format!(
             "{},setpts='PTS-STARTPTS+if(eq(N,0),st(0,(RTCTIME-{unix})/1000000/TB),ld(0))'[v]",
-            camera(&source, if screen { (0, 0) } else { win::inside(window) }, (w, h), o.fps, o.fit)
+            camera(&source, if screen { (0, 0) } else { win::inside(window) }, (w, h), o.fps, o.fit, direct)
         );
         let mute = o.sound.is_none();
         let mut a = args!["-hide_banner", "-loglevel", "error"];
@@ -230,13 +232,14 @@ impl Recorder {
         });
         let ring = Arc::new(Mutex::new(VecDeque::new()));
         let cutter = Arc::new(Mutex::new(Cutter::default()));
-        let (mut stdout, to, cut, full) = (child.stdout.take().unwrap(), ring.clone(), cutter.clone(), problem.clone());
+        let (mut stdout, to, cut, full) = (std::io::BufReader::with_capacity(1 << 16, child.stdout.take().unwrap()), ring.clone(), cutter.clone(), problem.clone());
         std::thread::spawn(move || {
             let mut packet = [0; 188];
             NEXT.fetch_add(1, Relaxed); // not a continuation of an earlier recording
             while stdout.read_exact(&mut packet).is_ok() {
                 let mut cutter = cut.lock().unwrap(); // held until the piece is in the ring: `all` misses none
-                let Some((at, bytes)) = cutter.feed(&packet) else { continue };
+                let Some((at, mut bytes)) = cutter.feed(&packet) else { continue };
+                bytes.shrink_to_fit(); // it grew by doubling: up to half of it is empty
                 let n = NEXT.fetch_add(1, Relaxed);
                 let file = o.disk.as_ref().map(|d| d.join(format!("{n}.ts")));
                 let data = match file {
@@ -295,21 +298,31 @@ impl Drop for Recorder {
 fn live_encoder(encoder: &str) -> Vec<String> {
     match encoder {
         "libx264" => args!["-preset", "ultrafast", "-pix_fmt", "yuv420p"],
+        "hevc_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-header_insertion_mode", "idr"], // each piece starts alone
         e if e.ends_with("_amf") => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak"],
         e if e.ends_with("_nvenc") => args!["-preset", "p2", "-rc", "vbr"],
         _ => vec![],
     }
 }
 
-/// The first video card encoder that works here; the processor is the last choice.
-pub(crate) fn pick_encoder(ffmpeg: &Path) -> String {
-    let works = |e: &&str| {
-        let mut a = args!["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra", "-frames:v", 5, "-c:v", e];
+/// How to compress: the encoder, and whether it takes the pictures straight from the video card, without the trip to the memory and back.
+pub(crate) type Way = (&'static str, bool);
+
+/// The first of `direct` that takes the pictures from the card; then the first encoder of the card; the processor is the last choice.
+/// Newer AMD cards only take them in HEVC.
+pub(crate) fn pick_encoder(ffmpeg: &Path, direct: &[&'static str]) -> Way {
+    let works = |e: &str, input: &[&str]| {
+        let mut a = args!["-loglevel", "error"];
+        a.extend(input.iter().map(|i| i.to_string()));
+        a.extend(args!["-frames:v", 5, "-c:v", e]);
         a.extend(live_encoder(e));
         a.extend(args!["-f", "null", "-"]);
         post::run(ffmpeg, &a, &AtomicBool::new(false)).is_ok_and(|r| r.0)
     };
-    ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(works).unwrap_or("libx264").into()
+    // the picture of the screen is only to try the encoder: it goes nowhere
+    let card = direct.iter().find(|e| works(e, &["-filter_complex", "ddagrab=framerate=30:video_size=640x480"])).map(|e| (*e, true));
+    let memory = || ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(|e| works(e, &["-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra"])).unwrap_or("libx264");
+    card.unwrap_or_else(|| (memory(), false))
 }
 
 /// Where the last moments wait when they are kept on the disk.
@@ -406,8 +419,9 @@ pub(crate) fn free(dir: &Path, name: &str) -> PathBuf {
     (2..).map(|n| dir.join(format!("{name} ({n}).mp4"))).find(|p| !p.exists()).unwrap()
 }
 
-/// Joins the pieces into an .mp4 without compressing again. Where pieces are missing, the clip cuts.
-fn write(clip: &Clip, ffmpeg: &Path, dir: &Path) -> Res<PathBuf> {
+/// Joins the pieces into an .mp4. Where pieces are missing, the clip cuts. `again`: what was filmed in HEVC becomes H.264, which
+/// opens anywhere, with these Mbps; else nothing is compressed again.
+fn write(clip: &Clip, ffmpeg: &Path, dir: &Path, again: Option<u32>) -> Res<PathBuf> {
     fs::create_dir_all(dir).map_err(err)?;
     let tmp = tempfile::tempdir().map_err(err)?;
     let mut runs: Vec<Vec<&Piece>> = vec![];
@@ -433,8 +447,23 @@ fn write(clip: &Clip, ffmpeg: &Path, dir: &Path) -> Res<PathBuf> {
     let place = if clip.map.is_empty() { "CS2".into() } else { plan::safe(&clip.map) };
     let name = format!("{}_{place}_{}", clip.when.format("%Y-%m-%d_%H-%M-%S"), clip.label);
     let out = free(dir, &name);
-    let a = args!["-loglevel", "error", "-y", "-f", "concat", "-i", names.display(), "-c", "copy", "-movflags", "+faststart", out.display()];
-    let (ok, log) = post::run(ffmpeg, &a, &AtomicBool::new(false))?;
+    let join = |before: Vec<String>, how: Vec<String>| {
+        let mut a = args!["-loglevel", "error", "-y"];
+        a.extend(before);
+        a.extend(args!["-f", "concat", "-i", names.display(), "-c", "copy"]);
+        a.extend(how);
+        a.extend(args!["-movflags", "+faststart", out.display()]);
+        post::run(ffmpeg, &a, &AtomicBool::new(false))
+    };
+    if let Some(mbps) = again {
+        let peak = format!("{}M", mbps * 3 / 2);
+        let done = join(
+            args!["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-extra_hw_frames", 24],
+            args!["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-bf", 0, "-b:v", format!("{mbps}M"), "-maxrate", peak, "-bufsize", peak],
+        );
+        if done.is_ok_and(|d| d.0) { return Ok(out) } // if not, better in HEVC than lost
+    }
+    let (ok, log) = join(vec![], vec![])?;
     if ok { Ok(out) } else { Err(t!("Could not save a clip: {log}", "Não consegui salvar um clipe: {log}")) }
 }
 
@@ -610,7 +639,7 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
     card.follow();
     let mut game_now = Match::default();
     let (mut s, mut checked, mut pid, mut tried, mut since) = (Settings::load(), -100.0, None::<u32>, -100.0, 0);
-    let (mut recorder, mut made_with, mut encoder, mut blind) = (None::<Recorder>, None, None::<String>, false);
+    let (mut recorder, mut made_with, mut encoder, mut blind) = (None::<Recorder>, None, None::<Way>, false);
     let (mut key, mut key_problem, mut manual, mut installed) = (String::new(), String::new(), Vec::<f64>::new(), None::<bool>);
     let mut own = None::<u32>; // the CS2 the person opened
     let mut moved = false; // the game changed windows: films the new one
@@ -702,6 +731,7 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         let died = recorder.as_mut().is_some_and(|r| r.child.try_wait().is_ok_and(|e| e.is_some()));
         if died {
             log(&format!("Clip recording stopped: {}", recorder.as_ref().unwrap().problem.lock().unwrap().trim()));
+            if !recorder.as_ref().unwrap().filming() { encoder = s.ffmpeg_path().ok().map(|f| pick_encoder(&f, &[])) }
         }
         // No picture although the game is in front: films the whole monitor instead.
         let black = recorder.as_ref().is_some_and(|r| !r.screen && now - r.started > 10.0 && !r.filming() && win::in_front(r.window));
@@ -717,13 +747,13 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
             tried = now;
             if let Some(window) = win::window_of(p) {
                 let made = s.ffmpeg_path().and_then(|f| {
-                    let e = encoder.get_or_insert_with(|| pick_encoder(&f)).clone();
+                    let e = *encoder.get_or_insert_with(|| pick_encoder(&f, &["h264_amf", "h264_nvenc", "hevc_amf"]));
                     let film = Film {
-                        height: o.height, fps: o.fps, mbps: o.mbps, fit: if s.stretched { "scale" } else { "scale_aspect" },
+                        height: o.height, fps: o.fps, mbps: if e.0 == "hevc_amf" { o.mbps * 5 / 4 } else { o.mbps }, fit: if s.stretched { "scale" } else { "scale_aspect" },
                         sound: match o.sound.as_str() { "none" => None, "all" => Some(Source::AllBut(std::process::id())), _ => Some(Source::Program(p)) },
                         keep: o.length.max(o.before + o.after) + 10.0, disk: o.disk.then(waiting), only_disk: false,
                     };
-                    Recorder::start(&f, film, &e, window, blind)
+                    Recorder::start(&f, film, e, window, blind)
                 });
                 match made {
                     Ok(r) => (recorder, made_with) = (Some(r), Some(recipe)),
@@ -760,9 +790,10 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         let over = std::mem::take(&mut game_now.over);
         if !game_now.ready.is_empty() && (!o.at_end || over || full || quit || game_now.live.map.is_empty()) {
             let (clips, s, handle) = (std::mem::take(&mut game_now.ready), s.clone(), handle.clone());
+            let again = encoder.filter(|e| e.0 == "hevc_amf").map(|_| o.mbps * 3 / 2);
             let job = std::thread::spawn(move || {
                 for c in &clips {
-                    if let Err(e) = s.ffmpeg_path().and_then(|f| write(c, &f, &folder(&s))) {
+                    if let Err(e) = s.ffmpeg_path().and_then(|f| write(c, &f, &folder(&s), again)) {
                         log(&e);
                     }
                 }
@@ -810,13 +841,14 @@ mod tests {
         let mut window = command(&crate::tools::program("ffmpeg", "ffplay.exe").unwrap()).args(["-loglevel", "error", "-volume", "12", "-f", "lavfi", "-i", source]).spawn().unwrap();
         let w = (0..50).find_map(|_| { std::thread::sleep(Duration::from_millis(200)); win::windows().into_iter().find(|w| w.pid == window.id()) }).expect("no window");
         let film = Film { height: 1080, fps: 60, mbps: 20, fit: "scale", sound: Some(Source::Program(w.pid)), keep: 30.0, disk: None, only_disk: false };
-        let r = Recorder::start(&ff, film, &pick_encoder(&ff), w.window, false).unwrap();
+        let way = pick_encoder(&ff, &["h264_amf", "h264_nvenc", "hevc_amf"]);
+        let r = Recorder::start(&ff, film, way, w.window, false).unwrap();
         std::thread::sleep(Duration::from_secs(14));
-        let (pieces, problem) = (r.ring.lock().unwrap().iter().map(|p| (p.n, p.clone())).collect(), r.problem.lock().unwrap().clone());
+        let (pieces, problem) = (r.ring.lock().unwrap().iter().skip(3).map(|p| (p.n, p.clone())).collect(), r.problem.lock().unwrap().clone());
         drop(r);
         let _ = window.kill();
-        let made = write(&Clip { label: "4K".into(), map: "Test".into(), when: Local::now(), pieces }, &ff, &PathBuf::from(std::env::var("OUT").unwrap()));
-        eprintln!("{problem:?} {made:?}");
+        let made = write(&Clip { label: "4K".into(), map: "Test".into(), when: Local::now(), pieces }, &ff, &PathBuf::from(std::env::var("OUT").unwrap()), (way.0 == "hevc_amf").then_some(30));
+        eprintln!("{way:?} {problem:?} {made:?}");
         assert!(problem.is_empty() && made.is_ok());
     }
 
@@ -896,7 +928,7 @@ mod tests {
         assert_eq!(pieces.len(), 7); // the last second never ended
         pieces.retain(|n, _| ![3, 4].contains(n));
         let clip = Clip { label: "3K".into(), map: "Dust2".into(), when: Local::now(), pieces };
-        let out = write(&clip, &ffmpeg, dir.path()).unwrap();
+        let out = write(&clip, &ffmpeg, dir.path(), None).unwrap();
         let seconds = post::probe(&ffmpeg, &out).unwrap().0;
         assert!((seconds - 5.0).abs() < 0.15, "{seconds}");
         let s = Settings { clips: Options { dir: dir.path().to_string_lossy().into(), ..Default::default() }, ..Default::default() };
