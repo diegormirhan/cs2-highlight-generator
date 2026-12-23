@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Check, CircleCheck, ExternalLink, FolderOpen, LoaderCircle, Play, Trash2 } from "lucide-react";
 import { motion } from "motion/react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { api, type Entry, type Load, type OldFile, type OptimizeOptions, type Settings, type WindowsStatus, when } from "./api";
+import { api, type Entry, type Fps, type Load, type OldFile, type OptimizeOptions, type Settings, type WindowsStatus, when } from "./api";
 import { Num, Ring, Spark } from "./charts";
 import type { PlayFn } from "./Player";
 import { Button, Confirm, Group, Row, spring, SwitchRow, useNotify, useTry } from "./ui";
@@ -16,6 +16,7 @@ function size(bytes: number) {
   return `${n.toLocaleString(locale, { maximumFractionDigits: unit === "GB" ? 1 : 0 })} ${unit}`;
 }
 const percent = (n: number) => `${Math.round(n)}%`;
+const clock = (n: number) => `${n.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} GHz`;
 const degrees = (n: number) => `${Math.round(n)} °C`;
 const files = (n: number) => (n === 1 ? tr("1 item", "1 item") : tr(`${n.toLocaleString(locale)} items`, `${n.toLocaleString(locale)} itens`));
 
@@ -29,7 +30,7 @@ function heat(value: number, calm: number, hot: number) {
 /** One live number. `value`: from 0 to 100, null when this PC does not tell it. */
 function Live({ title, ready, value, values, format, calm, hot, detail, peak, missing, badge }: {
   title: string; ready: boolean; value: number | null; values: (number | null)[]; format: (n: number) => string; calm: number; hot: number;
-  detail?: string; peak?: string | null; missing?: string; badge?: ReactNode;
+  detail?: string | null; peak?: string | null; missing?: string; badge?: ReactNode;
 }) {
   const none = tr("Unavailable", "Indisponível");
   return (
@@ -47,6 +48,14 @@ function Live({ title, ready, value, values, format, calm, hot, detail, peak, mi
 
 const KIND: Record<OldFile["kind"], string> = { clip: tr("Clip", "Clipe"), replay: "Replay", take: tr("Recorded take", "Take gravado") };
 
+const VIDEO: Record<NonNullable<Fps["video"]>[number][0], [string, string[]]> = {
+  vsync: ["V-Sync", []],
+  msaa: ["MSAA", ["", "", "2x", "", "4x", "", "", "", "8x"]],
+  shadows: [tr("Shadows", "Sombras"), ["", tr("medium", "médias"), tr("high", "altas"), tr("very high", "muito altas")]],
+  particles: [tr("Particles", "Partículas"), ["", tr("medium", "médias"), tr("high", "altas"), tr("very high", "muito altas")]],
+  textures: [tr("Textures", "Texturas"), ["", tr("medium", "médias"), tr("high", "altas")]],
+};
+
 /** What the player asks for. */
 const entry = (f: OldFile): Entry => ({ video: f.path, title: f.name, description: "", tags: [], thumbnail: "", saved: "", published: true, hidden: false, auto: true });
 
@@ -63,6 +72,7 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
   const [old, setOld] = useState<OldFile[] | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [windows, setWindows] = useState<WindowsStatus | null>(null);
+  const [fps, setFps] = useState<Fps | null>(null);
   const attempt = useTry(), notify = useNotify();
 
   useEffect(() => {
@@ -76,7 +86,7 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
   useEffect(() => {
     attempt(lookOld);
     // Again when the person comes back, maybe from the page of Windows that this one opened.
-    const look = () => { attempt(lookBin); attempt(() => api.windowsStatus().then(setWindows)); };
+    const look = () => { attempt(lookBin); attempt(() => api.windowsStatus().then(setWindows)); attempt(() => api.fpsFacts().then(setFps)); };
     look();
     addEventListener("focus", look);
     return () => removeEventListener("focus", look);
@@ -119,10 +129,13 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
   });
   const now = past.at(-1), ready = !!now, peak = now?.peak;
   const share = (l: Load) => (100 * l.ram_used) / (l.ram_total || 1);
+  const vram = (l: Load) => (l.vram_used != null && l.vram_total ? (100 * l.vram_used) / l.vram_total : null);
   const known = (n: number | null | undefined, format: (n: number) => string) => (n == null ? null : format(n));
   const chosen = old?.filter((f) => picked.includes(f.path)) ?? [], bytes = (l: OldFile[]) => l.reduce((t, f) => t + f.bytes, 0);
 
-  const windowsRow = (label: string, hint: string, on: boolean | null | undefined, page: "game_mode" | "graphics" | "power") => (
+  /** Whose turn the fps waits for: under 85%, the graphics card is the one waiting. Known after 2 minutes of a match. */
+  const waiting = peak?.gpu != null && peak.seconds > 120 ? peak.gpu_mean < 85 ? "cpu" : "gpu" : null;
+  const windowsRow = (label: string, hint: string, on: boolean | null | undefined, page: "game_mode" | "graphics" | "power" | "memory_integrity") => (
     <Row label={label} hint={hint}>
       {windows && <span className="has">{on && <CircleCheck size={17} aria-hidden />}{on == null ? tr("Not reported", "Não informado") : on ? tr("On", "Ligado") : tr("Off", "Desligado")}</span>}
       <Button icon={<ExternalLink size={14} aria-hidden />} aria-label={tr(`Open ${label} in Windows`, `Abrir ${label} no Windows`)} onClick={() => attempt(() => api.openWindowsPage(page))}>{tr("Open", "Abrir")}</Button>
@@ -134,11 +147,13 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
       <header className="page-head"><h1>{tr("Optimization", "Otimização")}</h1></header>
 
       <div className="loads">
-        <Live title="CPU" ready={ready} value={now?.cpu ?? null} values={past.map((l) => l.cpu)} format={percent} calm={40} hot={95} peak={known(peak?.cpu, percent)} />
+        <Live title="CPU" ready={ready} value={now?.cpu ?? null} values={past.map((l) => l.cpu)} format={percent} calm={40} hot={95} detail={known(now?.ghz, clock)} peak={known(peak?.cpu, percent)} />
         <Live title="GPU" ready={ready} value={now?.gpu ?? null} values={past.map((l) => l.gpu)} format={percent} calm={40} hot={95} peak={known(peak?.gpu, percent)}
           missing={tr("The graphics driver does not report it", "O driver de vídeo não informa")} />
         <Live title="RAM" ready={ready} value={now ? share(now) : null} values={past.map(share)} format={percent} calm={50} hot={95} detail={now && size(now.ram_used)} peak={known(peak?.ram_used, size)}
           badge={!!ram?.freed && <motion.span key={ram.before} className="badge" initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} transition={spring}>−{size(ram.freed)}</motion.span>} />
+        <Live title="VRAM" ready={ready} value={now ? vram(now) : null} values={past.map(vram)} format={percent} calm={50} hot={95} detail={known(now?.vram_used, size)} peak={known(peak?.vram_used, size)}
+          missing={tr("Windows does not report it", "O Windows não informa")} />
         <Live title={tr("GPU temperature", "Temperatura da GPU")} ready={ready} value={now?.gpu_temp ?? null} values={past.map((l) => l.gpu_temp)} format={degrees} calm={45} hot={90} peak={known(peak?.gpu_temp, degrees)}
           missing={tr("The graphics driver does not report it", "O driver de vídeo não informa")} />
       </div>
@@ -157,22 +172,34 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
             </Row>
           </Group>
           <Group title={tr("When CS2 opens", "Quando o CS2 abrir")}>
-            <SwitchRow label={tr("Clean RAM", "Limpar RAM")} hint={tr("Once, as the game opens", "Uma vez, na abertura do jogo")} on={o.clean_ram} set={(clean_ram) => set({ clean_ram })} />
             <SwitchRow label={tr("Save the processor for CS2", "Deixar o processador para o CS2")} hint={tr("While you play, the browser and other open programs use less processor. Nothing is closed, and all goes back to normal when CS2 closes. Discord, Steam and recorders do not change", "Enquanto você joga, o navegador e outros programas abertos usam menos processador. Nada é fechado, e tudo volta ao normal quando o CS2 fecha. Discord, Steam e gravadores não mudam")} on={o.calm_others} set={(calm_others) => set({ calm_others })} />
             {windows && windows.overclock !== null && <SwitchRow label={tr("Graphics card overclock", "Overclock da placa de vídeo")} hint={tr("AMD's own automatic one, undone when CS2 closes. AMD's warranty does not cover damage from overclocking", "O automático da AMD, desfeito quando o CS2 fecha. A garantia da AMD não cobre dano por overclock")} on={o.overclock} set={(overclock) => set({ overclock })} />}
+            {windows?.cpu_overclock && <Row label={tr("Processor overclock", "Overclock do processador")} hint={tr("AMD's automatic one. It is on all the time, not only in CS2, and the PC restarts to turn it on or off. In games it changes little", "O automático da AMD. Vale o tempo todo, não só no CS2, e o PC reinicia para ligar ou desligar. Em jogos muda pouco")}>
+              <Button aria-label={tr("Processor overclock: how to turn it on", "Overclock do processador: como ligar")} onClick={() => setCpu(true)}>{tr("Turn on or off", "Ligar ou desligar")}</Button>
+            </Row>}
           </Group>
         </div>
         <div>
+          {fps && <Group title={tr("FPS in CS2", "FPS no CS2")} note={tr("The app only reads. The video costs are the ones 9Erza measured on a Ryzen 7 7800X3D with an RX 9070 XT.", "O app só lê. Os custos de vídeo são os que o 9Erza mediu num Ryzen 7 7800X3D com uma RX 9070 XT.")}>
+            <Row label={tr("What holds the fps", "Quem segura o fps")} hint={!waiting ? tr("Play a match with the app open to find out", "Jogue uma partida com o app aberto para descobrir") : waiting === "cpu" ? tr(`In the last match the graphics card was at ${percent(peak!.gpu_mean)}: lower graphics change little`, `Na última partida a placa de vídeo ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos muda pouco`) : tr(`In the last match it was at ${percent(peak!.gpu_mean)}: lower graphics or resolution help`, `Na última partida ela ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos ou a resolução ajuda`)}>
+              <span className="has">{!waiting ? "–" : waiting === "cpu" ? tr("The processor", "O processador") : tr("The graphics card", "A placa de vídeo")}</span>
+            </Row>
+            <Row label={tr("Processor", "Processador")} hint={fps.cpu.includes("X3D") ? tr("X3D: the kind that gives CS2 the most fps", "X3D: o tipo que mais dá fps no CS2") : tr("In CS2 the cache weighs more than the clock: an X3D model is what raises the fps the most", "No CS2 o cache pesa mais que o clock: um modelo X3D é o que mais aumenta o fps")}>
+              <span className="has">{fps.cpu.replace(/^AMD |\(R\)|\(TM\)| \d+-Core Processor| CPU.*/g, "")}</span>
+            </Row>
+            {fps.ram && <Row label={tr("RAM", "Memória RAM")} hint={fps.ram.slow ? tr("Below what it can do: turn on XMP or EXPO in the BIOS", "Abaixo do que ela aguenta: ligue o XMP ou EXPO na BIOS") : fps.ram.sticks === 1 ? tr("A single module: with two equal ones CS2 gets more fps", "Um pente só: com dois iguais o CS2 ganha fps") : tr("At a good speed", "Em boa velocidade")}>
+              <span className="has">{fps.ram.sticks} × {fps.ram.speed} MT/s</span>
+            </Row>}
+            {fps.video && <Row label={tr("CS2 video settings", "Vídeo do CS2")} hint={fps.video.length ? fps.video.map(([id, level, cost]) => `${VIDEO[id][0]} ${VIDEO[id][1][level] ?? ""}`.trim() + (cost ? `: −${cost.toLocaleString(locale)}%` : tr(": holds the fps at the monitor's rate", ": prende o fps na taxa do monitor"))).join(" · ") + tr(" of the average fps. The drops hardly change", " do fps médio. As quedas quase não mudam") : tr("Nothing there costs fps", "Nada ali custa fps")}>
+              {!fps.video.length && <CircleCheck size={17} aria-hidden />}
+            </Row>}
+          </Group>}
           <Group title="Windows" note={tr("The app only shows them. You change them in Windows.", "O app só mostra. Quem muda é você, no Windows.")}>
             {windowsRow(tr("Game Mode", "Modo de Jogo"), tr("Gives the game priority over other programs", "Dá prioridade ao jogo sobre os outros programas"), windows?.game_mode, "game_mode")}
             {windowsRow(tr("GPU scheduling", "Agendamento de GPU"), tr("The graphics card manages its own memory", "A placa de vídeo cuida da própria memória"), windows?.gpu_scheduling, "graphics")}
             {windowsRow(tr("High performance", "Alto desempenho"), tr("The power plan that does not slow the processor down", "O plano de energia que não reduz o processador"), windows?.high_power, "power")}
+            {windowsRow(tr("Memory integrity", "Integridade da memória"), tr("It protects the PC and takes about 3% of the fps. Some anti-cheats ask for it", "Protege o PC e tira uns 3% do fps. Alguns antitrapaças pedem ela ligada"), windows?.memory_integrity, "memory_integrity")}
           </Group>
-          {windows?.cpu_overclock && <Group title={tr("Processor", "Processador")}>
-            <Row label={tr("Processor overclock", "Overclock do processador")} hint={tr("AMD's automatic one. It is on all the time, not only in CS2, and the PC restarts to turn it on or off", "O automático da AMD. Vale o tempo todo, não só no CS2, e o PC reinicia para ligar ou desligar")}>
-              <Button aria-label={tr("Processor overclock: how to turn it on", "Overclock do processador: como ligar")} onClick={() => setCpu(true)}>{tr("Turn on or off", "Ligar ou desligar")}</Button>
-            </Row>
-          </Group>}
         </div>
       </div>
 
