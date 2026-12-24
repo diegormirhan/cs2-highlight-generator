@@ -3,6 +3,7 @@ import { FolderOpen, Music, X } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { api, type Download, type Media, mmss, type Settings, type Tool } from "./api";
 import { Button, Group, Options, PathRow, Row, Segmented, Select, useNotify, useTry } from "./ui";
+import { useFolders } from "./SettingsPage";
 import { tr } from "./i18n";
 
 const kbpsOptions = (): [string, string][] => [["320", tr("320 kbps, the best", "320 kbps, a melhor")], ["256", "256 kbps"], ["192", "192 kbps"], ["128", tr("128 kbps, smaller file", "128 kbps, arquivo menor")]];
@@ -20,6 +21,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
   const [list, setList] = useState<Download[]>([]);
   const [missing, setMissing] = useState<Tool[]>([]);
   const notify = useNotify(), attempt = useTry();
+  const { setFolder, ask } = useFolders({ settings, change });
 
   useEffect(() => {
     attempt(() => api.downloads().then(setList));
@@ -52,7 +54,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
       <header className="page-head">
         <h1>{tr("Download music", "Baixar música")}</h1>
         <Options title={tr("Download settings", "Ajustes dos downloads")}>
-          <Group><PathRow label={tr("Folder of the downloads", "Pasta dos downloads")} value={settings.download_dir} set={(download_dir) => change({ download_dir })} empty="" /></Group>
+          <Group><PathRow label={tr("Folder of the downloads", "Pasta dos downloads")} value={settings.download_dir} set={(download_dir) => setFolder({ download_dir })} empty="" /></Group>
         </Options>
       </header>
 
@@ -86,7 +88,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
       )}
 
       <Group>
-        <PathRow label={tr("Save to", "Salvar em")} value={settings.download_dir} set={(download_dir) => change({ download_dir })} empty="" />
+        <PathRow label={tr("Save to", "Salvar em")} value={settings.download_dir} set={(download_dir) => setFolder({ download_dir })} empty="" />
       </Group>
 
       {list.length > 0 && (
@@ -107,6 +109,7 @@ export function Downloads({ settings, change, tools }: { settings: Settings; cha
           ))}
         </Group>
       )}
+      {ask}
     </div>
   );
 }

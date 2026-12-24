@@ -134,7 +134,7 @@ fn real_songs() {
     let ff = Settings::default().ffmpeg_path().unwrap();
     let demo = local_demo(&local("DEMO").unwrap()).unwrap();
     let info = demo::parse(&demo, &me().unwrap()).unwrap();
-    let folder = std::env::var("SONGS").map_or(app_dir().join("musicas"), PathBuf::from);
+    let folder = std::env::var("SONGS").map_or(Settings::load().download_dir.into(), PathBuf::from);
     for song in std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mp3")) {
         let s = Settings { music: song.to_string_lossy().into(), ..Default::default() };
         let t = std::time::Instant::now();

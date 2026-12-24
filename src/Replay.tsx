@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { api, type AppWindow, type Entry, mmss, type Replay as File, type ReplayData, type ReplayOptions, type Settings, when } from "./api";
 import { keyName } from "./Clips";
 import { Cover, type PlayFn } from "./Player";
-import { ShortcutButton } from "./SettingsPage";
+import { ShortcutButton, useFolders } from "./SettingsPage";
 import { Button, Group, Options, PathRow, Row, Segmented, Select, Slider, Stepper, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
 
@@ -47,6 +47,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
   const attempt = useTry(), notify = useNotify();
   const o = settings.replay;
   const set = (p: Partial<ReplayOptions>) => change({ replay: { ...o, ...p } });
+  const { setFolder, ask } = useFolders({ settings, change });
 
   const load = () => attempt(() => api.replayState().then(setData));
   useEffect(() => {
@@ -93,7 +94,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
                 <Segmented label={tr("Frames per second of the replays", "Quadros por segundo dos replays")} value={`${o.fps}`} set={(v) => set({ fps: Number(v) })} options={[["30", "30"], ["60", "60"]]} />
               </Row>
               <Row label={tr("Quality", "Qualidade")} hint={tr("Higher quality, larger file", "Mais alta, arquivo maior")}><Stepper label={tr("Quality of the replays", "Qualidade dos replays")} value={o.mbps} set={(mbps) => set({ mbps })} min={5} max={50} step={5} unit=" Mbps" /></Row>
-              <PathRow label={tr("Replays folder", "Pasta dos replays")} value={o.dir} set={(dir) => set({ dir })} empty={tr("Replays, inside the videos folder", "Replays, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
+              <PathRow label={tr("Replays folder", "Pasta dos replays")} value={o.dir} set={(dir) => setFolder({ replay: { ...o, dir } })} empty={tr("Replays, inside the videos folder", "Replays, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
             </Group>
           </Options>
         </div>
@@ -154,6 +155,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
           })}
         </div>
       </section>
+      {ask}
     </div>
   );
 }

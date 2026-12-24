@@ -96,33 +96,33 @@ function ToolsGroup() {
 
 type Props = { settings: Settings; change: (s: Partial<Settings>) => void };
 
-/** Changes where the clips go and, if the old folder has some, asks whether they come along. */
-function useClipsFolder({ settings: s, change }: Props) {
+/** Changes a folder. What the app keeps in the old one goes along, after a warning. */
+export function useFolders({ settings: s, change }: Props) {
   const attempt = useTry(), notify = useNotify();
-  const [old, setOld] = useState({ folder: "", count: 0 });
+  const [next, setNext] = useState<{ to: Partial<Settings>; count: number } | null>(null);
   const [asking, setAsking] = useState(false);
-  const setFolder = (p: Partial<Settings>) => attempt(async () => {
-    const { folder, list } = await api.clips();
-    change(p);
-    await api.saveSettings({ ...s, ...p });
-    if (!list.length || (await api.clips()).folder === folder) return;
-    setOld({ folder, count: list.length });
+  const setFolder = (to: Partial<Settings>) => attempt(async () => {
+    const count = await api.filesToMove({ ...s, ...to });
+    if (!count) return change(to);
+    setNext({ to, count });
     setAsking(true);
   });
-  const bring = () => attempt(async () => {
-    notify(tr("Moving the clips…", "Movendo os clipes…"));
-    const n = await api.moveClips(old.folder);
-    notify(n === 1 ? tr("1 clip moved.", "1 clipe movido.") : tr(`${n} clips moved.`, `${n} clipes movidos.`));
+  const move = () => attempt(async () => {
+    notify(tr("Moving the files…", "Movendo os arquivos…"));
+    const { music, moved, stayed, problem } = await api.changeFolders({ ...s, ...next!.to });
+    change({ ...next!.to, music });
+    notify(problem ? { text: tr(`${moved} files moved, but ${stayed} stayed in the old folder: ${problem}`, `${moved} arquivos movidos, mas ${stayed} ficaram na pasta antiga: ${problem}`), kind: "error" }
+      : moved === 1 ? tr("1 file moved.", "1 arquivo movido.") : tr(`${moved} files moved.`, `${moved} arquivos movidos.`));
   });
-  const ask = <Confirm open={asking} close={() => setAsking(false)} look="primary" title={old.count === 1 ? tr("Move 1 clip to the new folder?", "Mover 1 clipe para a nova pasta?") : tr(`Move ${old.count} clips to the new folder?`, `Mover ${old.count} clipes para a nova pasta?`)}
-        text={tr("The Clips tab only shows what is in the chosen folder. The ones that stay are not deleted.", "A aba Clips só mostra o que está na pasta escolhida. Os que ficarem na antiga não são apagados.")} action={tr("Move", "Mover")} cancel={tr("Leave there", "Deixar lá")} run={bring} />;
+  const ask = <Confirm open={asking} close={() => setAsking(false)} look="primary" title={next?.count === 1 ? tr("Move 1 file to the new folder?", "Mover 1 arquivo para a nova pasta?") : tr(`Move ${next?.count} files to the new folder?`, `Mover ${next?.count} arquivos para a nova pasta?`)}
+        text={tr("All that the app saved in the old folder goes to the new one, and the next files too. To another disk, it may take a few minutes.", "Tudo o que o app salvou na pasta antiga vai para a nova, e os próximos arquivos também. Para outro disco, pode levar alguns minutos.")} action={tr("Change and move", "Trocar e mover")} cancel={tr("Cancel", "Cancelar")} run={move} />;
   return { setFolder, ask };
 }
 
 /** Settings of the Clips tab. */
 export function ClipSettings({ settings, change }: Props) {
   const { clips: c, stretched, tray } = settings;
-  const { setFolder, ask } = useClipsFolder({ settings, change });
+  const { setFolder, ask } = useFolders({ settings, change });
   const set = (p: Partial<ClipOptions>) => change({ clips: { ...c, ...p } });
   const attempt = useTry();
   const minute = Math.round((c.mbps * 60) / 8 / 10) * 10;
@@ -167,7 +167,7 @@ export function ClipSettings({ settings, change }: Props) {
 /** Settings of the videos the app makes, for the tabs of the matches and of the videos. */
 export function VideoSettings({ settings: s, change }: Props) {
   const size = `${s.width}x${s.height}`;
-  const { setFolder, ask } = useClipsFolder({ settings: s, change }); // the clips may be inside the videos folder
+  const { setFolder, ask } = useFolders({ settings: s, change });
   return <>
     <Group title={tr("Picture", "Imagem")}>
       <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
@@ -220,6 +220,7 @@ export function VideoSettings({ settings: s, change }: Props) {
     </Group>
     <Group title={tr("Folder", "Pasta")}>
       <PathRow label={tr("Videos", "Vídeos")} value={s.output_dir} set={(output_dir) => setFolder({ output_dir })} empty="" />
+      <PathRow label={tr("Downloaded songs", "Músicas baixadas")} value={s.download_dir} set={(download_dir) => setFolder({ download_dir })} empty="" />
     </Group>
     {ask}
   </>;

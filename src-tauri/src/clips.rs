@@ -480,7 +480,7 @@ pub fn list(s: &Settings) -> Vec<Saved> {
     saved(&folder(s))
 }
 
-fn saved(dir: &Path) -> Vec<Saved> {
+pub fn saved(dir: &Path) -> Vec<Saved> {
     let name = regex::Regex::new(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+)_([^_ ]+)( \(\d+\))?\.mp4$").unwrap();
     let read = |e: fs::DirEntry| {
         let file = e.file_name().to_string_lossy().into_owned();
@@ -493,31 +493,17 @@ fn saved(dir: &Path) -> Vec<Saved> {
     out
 }
 
-/// Takes the clips of one folder to another, also on another disk, and returns how many. Other files stay.
-pub fn relocate(from: &Path, to: &Path) -> Res<usize> {
-    static ONE: Mutex<()> = Mutex::new(()); // the folder may change again while the clips are still on their way
-    let _turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    fs::create_dir_all(to).map_err(err)?;
-    if from.canonicalize().ok() == to.canonicalize().ok() {
-        return Ok(0);
-    }
-    let (mut moved, mut problems) = (0, vec![]);
-    for c in saved(from) {
-        let stem = c.path.file_stem().unwrap().to_string_lossy().into_owned();
+/// Takes clips or replays to a folder, also on another disk, and returns how many. One with the same name there gets a number.
+pub fn relocate(files: Vec<PathBuf>, to: &Path, problems: &mut Vec<String>) -> usize {
+    files.iter().filter(|f| {
+        let stem = f.file_stem().unwrap().to_string_lossy();
         let name = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).map_or(&*stem, |s| s.0);
-        match carry(&c.path, &free(to, name)) {
-            Ok(()) => moved += 1,
-            Err(e) => problems.push(e.to_string()),
-        }
-    }
-    match problems.first() {
-        None => Ok(moved),
-        Some(e) => Err(t!("{moved} moved, and {} stayed in the old folder: {e}", "{moved} movidos, e {} ficaram na pasta antiga: {e}", problems.len())),
-    }
+        carry(f, &free(to, name)).map_err(|e| problems.push(e.to_string())).is_ok()
+    }).count()
 }
 
 /// Moves a file. To another disk it is a copy, and the original leaves only after the copy is whole.
-fn carry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn carry(from: &Path, to: &Path) -> std::io::Result<()> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
@@ -897,10 +883,10 @@ mod tests {
             fs::write(a.path().join(f), text).unwrap();
         }
         fs::write(b.path().join(format!("{name}.mp4")), "already here").unwrap();
-        assert_eq!(relocate(a.path(), a.path()).unwrap(), 0); // the same folder: nothing is renamed
-        let to = b.path().join("new"); // does not exist yet
-        assert_eq!(relocate(a.path(), &to).unwrap(), 2);
-        assert_eq!(relocate(&to, b.path()).unwrap(), 2);
+        let (to, mut bad) = (b.path().join("new"), vec![]);
+        fs::create_dir(&to).unwrap();
+        let mut go = |from: &Path, to: &Path| relocate(saved(from).into_iter().map(|c| c.path).collect(), to, &mut bad);
+        assert_eq!((go(a.path(), &to), go(&to, b.path()), bad.len()), (2, 2, 0));
         let mut texts: Vec<String> = saved(b.path()).iter().map(|c| fs::read_to_string(&c.path).unwrap()).collect();
         texts.sort();
         assert_eq!(texts, ["already here", "one", "two"]); // none replaced, and all still clips

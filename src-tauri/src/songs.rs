@@ -1,6 +1,6 @@
 //! Songs for the videos: YouTube Music and NCS inside the app's window. Of YouTube Music, downloads.rs brings the chosen one. NCS's
 //! terms allow downloads by people, not by programs, so there the button is the site's own; the app keeps the file and writes the credit.
-use crate::config::{app_dir, err, Res};
+use crate::config::{app_dir, err, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -14,9 +14,48 @@ const STYLE: &str = "if(location.hostname==='music.youtube.com'){const s=new CSS
 /// The song in the player, playing or paused.
 const PLAYING: &str = "(() => { const v = document.getElementById('movie_player')?.getPlayerResponse?.()?.videoDetails; return v ? [v.videoId, v.title, v.author] : null })()";
 
-/// The songs of NCS, each with its credit in a .txt beside it.
+/// The songs of NCS go with the other downloads, each with its credit in a .txt beside it.
 fn folder() -> PathBuf {
-    app_dir().join("musicas")
+    Settings::load().download_dir.into()
+}
+
+/// They were in `musicas`, a folder of the app, up to version 2.6.0: brings them, and the song of the settings, along.
+pub fn bring() -> Res<()> {
+    let (old, mut s, mut problems) = (app_dir().join("musicas"), Settings::load(), vec![]);
+    if !old.is_dir() { return Ok(()) }
+    let (to, before) = (folder(), s.music.clone());
+    std::fs::create_dir_all(&to).map_err(err)?;
+    relocate(&old, &to, &mut s.music, &mut problems);
+    let _ = std::fs::remove_dir(old); // only when nothing is left in it
+    if s.music != before { s.save()? }
+    problems.pop().map_or(Ok(()), Err)
+}
+
+/// The songs and videos of a folder, with the credits of NCS.
+pub fn all(dir: &Path) -> Vec<PathBuf> {
+    let ours = |p: &PathBuf| p.is_file() && p.extension().is_some_and(|e| { let e = e.to_string_lossy().to_lowercase(); AUDIO.contains(&&*e) || e == "mp4" || e == "txt" && asked(p).is_some() });
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(ours).collect()
+}
+
+/// Takes them to another folder, each with its credit, and returns how many files. One with the same name there gets a number.
+/// `chosen`: the song of the settings, which may be one of them.
+pub fn relocate(from: &Path, to: &Path, chosen: &mut String, problems: &mut Vec<String>) -> usize {
+    let mut moved = 0;
+    for song in all(from).into_iter().filter(|p| p.extension().is_some_and(|e| e != "txt")) {
+        let (stem, ext) = (song.file_stem().unwrap_or_default().to_string_lossy(), song.extension().unwrap_or_default().to_string_lossy());
+        let names = std::iter::once(stem.to_string()).chain((2..).map(|n| format!("{stem} ({n})")));
+        let new = names.map(|n| to.join(format!("{n}.{ext}"))).find(|p| !p.exists() && !p.with_extension("txt").exists()).unwrap();
+        let credit = song.with_extension("txt");
+        let mut take = |a: &Path, b: &Path| crate::clips::carry(a, b).map(|_| moved += 1).map_err(|e| problems.push(e.to_string())).is_ok();
+        if asked(&credit).is_some() && !take(&credit, &new.with_extension("txt")) { continue }
+        if take(&song, &new) && Path::new(chosen.as_str()) == song { *chosen = new.to_string_lossy().into() }
+    }
+    moved
+}
+
+/// The credit NCS asks for, in the .txt beside the song: not the lyrics of another one.
+fn asked(credit: &Path) -> Option<String> {
+    std::fs::read_to_string(credit).ok().filter(|t| t.contains("NoCopyrightSounds"))
 }
 
 /// Where NCS's file goes (the browser already made its name safe). None for what is not a song.
@@ -119,8 +158,7 @@ fn chosen(answer: &str) -> Option<(String, String)> {
 pub fn credit(music: &str) -> String {
     let path = Path::new(music);
     let Some(name) = path.file_stem() else { return String::new() };
-    let asked = path.starts_with(folder()).then(|| std::fs::read_to_string(path.with_extension("txt")).ok()).flatten();
-    asked.unwrap_or_else(|| format!("Song: {}", name.to_string_lossy()))
+    asked(&path.with_extension("txt")).unwrap_or_else(|| format!("Song: {}", name.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -143,5 +181,20 @@ mod tests {
         assert_eq!(of("TI9w3sLjrqo", "CARTOON - On & On", "Cartoon").unwrap().1, "CARTOON - On & On");
         assert!(of("x&list=12345", "a", "b").is_none() && of("", "a", "b").is_none() && chosen("null").is_none());
         assert_eq!((credit(r"C:\Users\me\Artist - Song.mp3"), credit("")), ("Song: Artist - Song".into(), String::new()));
+    }
+
+    #[test]
+    fn old_songs_come_along_with_their_credit() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("musicas"), d.path().join("Music"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        for (f, text) in [("a.mp3", "a"), ("a.txt", "Song: a\nMusic provided by NoCopyrightSounds"), ("b.mp3", "old")] { std::fs::write(from.join(f), text).unwrap() }
+        for (f, text) in [("b.mp3", "mine"), ("lyrics.txt", "la la")] { std::fs::write(to.join(f), text).unwrap() }
+        let (mut chosen, mut bad) = (from.join("a.mp3").to_string_lossy().into_owned(), vec![]);
+        assert_eq!((relocate(&from, &to, &mut chosen, &mut bad), Path::new(&chosen), bad.len()), (3, &*to.join("a.mp3"), 0));
+        assert!(credit(&chosen).ends_with("NoCopyrightSounds") && credit(&to.join("lyrics.mp3").to_string_lossy()) == "Song: lyrics");
+        let read = |f: &str| std::fs::read_to_string(to.join(f)).unwrap();
+        assert_eq!((read("b.mp3").as_str(), read("b (2).mp3").as_str(), all(&from).len(), all(&to).len()), ("mine", "old", 0, 4));
     }
 }

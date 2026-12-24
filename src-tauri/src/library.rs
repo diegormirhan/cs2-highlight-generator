@@ -258,6 +258,33 @@ pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
     Ok(all)
 }
 
+/// The folders of the matches and of the compilations (<date>_<time>_<map>): beside them there may be others of the person.
+pub fn matches(dir: &Path) -> Vec<PathBuf> {
+    let name = Regex::new(r"^\d{4}-\d\d-\d\d_\d{4}(\d\d)?_").unwrap();
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && name.is_match(&p.file_name().unwrap_or_default().to_string_lossy())).collect()
+}
+
+/// Takes them to another folder and returns how many files; the list follows, with the texts of each video.
+pub fn relocate(from: &Path, to: &Path, problems: &mut Vec<String>) -> usize {
+    matches(from).into_iter().map(|home| {
+        let new = to.join(home.file_name().unwrap());
+        let moved = crate::folders::carry(&home, &new, problems);
+        if let Err(e) = follow(&home, &new) { problems.push(e) } // one by one: the app may be closed halfway
+        moved
+    }).sum()
+}
+
+fn follow(from: &Path, to: &Path) -> Res<()> {
+    let there = |p: &str| Path::new(p).strip_prefix(from).ok().map(|p| to.join(p)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
+    let (mut moved, mut others): (Vec<Entry>, Vec<Entry>) = load().into_iter().partition(|e| there(&e.video).is_some());
+    for e in &mut moved {
+        (e.video, e.thumbnail) = (there(&e.video).unwrap(), there(&e.thumbnail).unwrap_or(std::mem::take(&mut e.thumbnail)));
+    }
+    others.retain(|o| !moved.iter().any(|e| key(&e.video) == key(&o.video))); // the scan may have found it there first
+    others.append(&mut moved);
+    store(&others)
+}
+
 /// The picture of a video without a thumbnail, made once.
 /// shortcut: the ones of deleted videos stay (some 80 KB each), clean the folder if it ever matters.
 pub fn cover(ffmpeg: &Path, video: &Path) -> Res<PathBuf> {
@@ -341,6 +368,16 @@ mod tests {
         delete(&second).unwrap();
         assert!(delete(&second).is_err() && delete("C:\\outro.mp4").is_err()); // only what is on the list
         assert_eq!(sync(&out).unwrap().len(), 2);
+        // to another folder, with their texts, also when the scan sees them there before
+        let (there, mut bad) = (d.path().join("other"), vec![]);
+        std::fs::create_dir(&there).unwrap();
+        let early = there.join("2025-01-01_1000_de_nuke");
+        assert_eq!(crate::folders::carry(Path::new(&nuke).parent().unwrap(), &early, &mut bad), 1);
+        assert_eq!(sync(&there).unwrap().len(), 3);
+        follow(Path::new(&nuke).parent().unwrap(), &early).unwrap();
+        assert!(relocate(&out, &there, &mut bad) > 3 && bad.is_empty());
+        let all = sync(&there).unwrap();
+        assert_eq!((all.len(), all.iter().filter(|e| e.title == "My title" && Path::new(&e.video).starts_with(&there) && Path::new(&e.thumbnail).starts_with(&there)).count()), (2, 1));
         std::fs::write(file(), "{broken").unwrap();
         assert!(load().is_empty()); // a damaged file never breaks the app
     }

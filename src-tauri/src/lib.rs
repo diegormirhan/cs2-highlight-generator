@@ -14,6 +14,7 @@ mod demo;
 mod discord;
 mod downloads;
 mod effects;
+mod folders;
 mod fps;
 mod history;
 mod library;
@@ -395,11 +396,26 @@ async fn cover(video: PathBuf) -> Res<tauri::ipc::Response> {
     Ok(tauri::ipc::Response::new(tauri::async_runtime::spawn_blocking(read).await.map_err(err)??))
 }
 
-/// Brings the clips of the old folder to the one in the settings.
+/// How many files go along if the folders become the ones of `settings`.
 #[tauri::command(async)]
-fn move_clips(handle: AppHandle, from: PathBuf) -> Res<usize> {
-    let out = clips::relocate(&from, &clips::folder(&Settings::load()));
-    let _ = handle.emit("clips", ());
+fn files_to_move(settings: Settings) -> usize {
+    folders::count(&Settings::load(), &settings)
+}
+
+/// Saves the settings with other folders and takes the files along. An error: nothing changed.
+#[tauri::command(async)]
+fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings) -> Res<Value> {
+    if handle.state::<downloads::Downloads>().working() || app.busy.swap(true, Relaxed) {
+        return Err(tr!("Wait for the recording and the downloads to finish before changing the folder.", "Espere a gravação e os downloads terminarem antes de trocar a pasta.").into());
+    }
+    let (old, mut problems) = (Settings::load(), vec![]);
+    let out = folders::prepare(&old, &settings).and_then(|_| settings.save()).and_then(|_| {
+        let moved = folders::bring(&old, &mut settings, &mut problems);
+        settings.save()?;
+        Ok(json!({ "music": settings.music, "moved": moved, "stayed": problems.len(), "problem": problems.first() }))
+    });
+    app.busy.store(false, Relaxed);
+    for list in ["clips", "replay"] { let _ = handle.emit(list, ()); }
     out
 }
 
@@ -730,6 +746,7 @@ pub fn main() {
         std::process::exit(optimize::child());
     }
     std::panic::set_hook(Box::new(|p| log(&format!("INTERNAL ERROR: {p}"))));
+    if let Err(e) = songs::bring() { log(&format!("Songs: {e}")) } // before the interface reads the settings
     let mut app = tauri::Builder::default();
     if std::env::var_os("CS2HL_DATA").is_none() { // a test runs next to the user's own
         app = app.plugin(tauri_plugin_single_instance::init(|handle, _, _| show(handle)));
@@ -759,7 +776,7 @@ pub fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, move_clips, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, reveal,
             watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
