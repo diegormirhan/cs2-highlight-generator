@@ -15,6 +15,8 @@ pub struct Accounts {
     ncs: bool,
     youtube: bool,
     youtube_dl: bool,
+    instagram: bool,
+    tiktok: bool,
 }
 
 /// NCS keeps its session in the page's storage, which only its own pages can read: this file remembers what they said.
@@ -27,6 +29,8 @@ fn cookies(service: &str) -> Res<(&'static [&'static str], &'static str)> {
     match service {
         "steam" => Ok((&["steamcommunity.com", "steampowered.com"], "steamLoginSecure")),
         "youtube" => Ok((&["youtube.com", "google.com"], "LOGIN_INFO")),
+        "instagram" => Ok((&["instagram.com"], "sessionid")),
+        "tiktok" => Ok((&["tiktok.com"], "sessionid")),
         _ => Err(t!("Unknown service: {service}", "Serviço desconhecido: {service}")),
     }
 }
@@ -64,7 +68,7 @@ fn connected(handle: &AppHandle, service: &str) -> Res<bool> {
 
 pub fn list(handle: &AppHandle) -> Res<Accounts> {
     let has = |s| connected(handle, s);
-    Ok(Accounts { steam: has("steam")?, ncs: has("ncs")?, youtube: has("youtube")?, youtube_dl: has("youtube_dl")? })
+    Ok(Accounts { steam: has("steam")?, ncs: has("ncs")?, youtube: has("youtube")?, youtube_dl: has("youtube_dl")?, instagram: has("instagram")?, tiktok: has("tiktok")? })
 }
 
 /// `apart`: with a session of its own, which ends with the window.
@@ -92,6 +96,8 @@ pub fn sign_in(handle: &AppHandle, service: &str) -> Res<bool> {
         "ncs" => window(handle, tr!("Sign in to NCS", "Entrar na NCS"), "https://ncs.io/library", false)?,
         "youtube" => window(handle, tr!("Sign in to YouTube", "Entrar no YouTube"), YOUTUBE, false)?,
         "youtube_dl" => window(handle, tr!("Sign in to YouTube for yt-dlp", "Entrar no YouTube para yt-dlp"), YOUTUBE, true)?, // the other account stays as it is
+        "instagram" => window(handle, tr!("Sign in to Instagram", "Entrar no Instagram"), "https://www.instagram.com/accounts/login/", false)?,
+        "tiktok" => window(handle, tr!("Sign in to TikTok", "Entrar no TikTok"), "https://www.tiktok.com/login", false)?,
         _ => return Err(t!("Unknown service: {service}", "Serviço desconhecido: {service}")),
     };
     for turn in 0.. {

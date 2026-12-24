@@ -525,10 +525,10 @@ fn thumb_source(app: State<App>, video: PathBuf, round: i32) -> Res<Value> {
     };
     let places = pipeline::places(&settings(), &meta.demos);
     let best = ["ACE", "4K", "3K"].into_iter().find(|t| meta.multi.contains_key(*t)).unwrap_or("");
-    Ok(json!({ "player": meta.player, "map": meta.map, "kills": meta.kills, "hs": meta.hs, "clutches": meta.clutches, "best": best, "places": places, "frames": frames, "rounds": rounds, "existing": library::thumbnails(folder) }))
+    Ok(json!({ "player": meta.player, "map": meta.map, "kills": meta.kills, "hs": meta.hs, "clutches": meta.clutches, "best": best, "places": places, "frames": frames, "rounds": rounds, "existing": library::thumbnails(&video) }))
 }
 
-/// Replaces the thumbnails of the run (JPG in base64, drawn by the interface); returns their paths.
+/// Replaces the thumbnails of a video (JPG in base64, drawn by the interface); returns their paths.
 #[tauri::command(async)]
 fn save_thumbs(video: PathBuf, images: Vec<(String, String)>) -> Res<Vec<PathBuf>> {
     use base64::Engine;
@@ -536,14 +536,15 @@ fn save_thumbs(video: PathBuf, images: Vec<(String, String)>) -> Res<Vec<PathBuf
     let images: Vec<(String, Vec<u8>)> = images.into_iter()
         .map(|(n, b)| Ok((n, base64::engine::general_purpose::STANDARD.decode(b).map_err(err)?)))
         .collect::<Res<_>>()?;
-    for old in library::thumbnails(folder) {
+    let start = library::thumb_prefix(&video);
+    for old in library::thumbnails(&video) {
         std::fs::remove_file(old).map_err(err)?; // a previous run may have used other styles
     }
     std::fs::create_dir_all(folder.join("thumbnails")).map_err(err)?;
     for (i, (style, bytes)) in images.into_iter().enumerate() {
-        std::fs::write(folder.join("thumbnails").join(format!("thumb_{:02}_{}.jpg", i + 1, plan::safe(&style))), bytes).map_err(err)?;
+        std::fs::write(folder.join("thumbnails").join(format!("{start}{:02}_{}.jpg", i + 1, plan::safe(&style))), bytes).map_err(err)?;
     }
-    Ok(library::thumbnails(folder))
+    Ok(library::thumbnails(&video))
 }
 
 /// Bytes of a JPG/PNG, for the interface to show.
@@ -580,14 +581,23 @@ fn open(path: PathBuf) -> Res<()> {
     Ok(())
 }
 
-/// YouTube's upload page in a window of the app. It only shows the site: the app's commands are not available there.
+/// The upload page of a site in a window of the app. It only shows the site: the app's commands are not available there.
 #[tauri::command(async)]
-fn open_youtube(handle: AppHandle) -> Res<()> {
-    if let Some(w) = handle.get_webview_window("youtube") {
+fn open_upload(handle: AppHandle, site: String) -> Res<()> {
+    let (title, page) = match site.as_str() {
+        "youtube" => ("YouTube", "https://www.youtube.com/upload"),
+        "instagram" => ("Instagram", "https://www.instagram.com/"), // it has no page of its own for it: the button Create opens it
+        "tiktok" => ("TikTok", "https://www.tiktok.com/tiktokstudio/upload"),
+        _ => return Err(t!("Unknown service: {site}", "Serviço desconhecido: {site}")),
+    };
+    if let Some(w) = handle.get_webview_window(&site) {
+        let _ = w.unminimize();
         return w.set_focus().map_err(err);
     }
-    let url = tauri::WebviewUrl::External("https://www.youtube.com/upload".parse().map_err(err)?);
-    tauri::WebviewWindowBuilder::new(&handle, "youtube", url).title("YouTube").inner_size(1180.0, 780.0).center().build().map_err(err)?;
+    let url = tauri::WebviewUrl::External(page.parse().map_err(err)?);
+    tauri::WebviewWindowBuilder::new(&handle, &site, url).title(title).inner_size(1180.0, 780.0).center()
+        .disable_drag_drop_handler() // or Tauri keeps the files dropped there, and the site never sees them
+        .build().map_err(err)?;
     Ok(())
 }
 
@@ -778,7 +788,7 @@ pub fn main() {
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, reveal,
             watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
-            open, accounts, sign_in, sign_out, open_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
+            open, accounts, sign_in, sign_out, open_upload, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
         .expect("could not open the window");

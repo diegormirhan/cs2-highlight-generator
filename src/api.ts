@@ -49,7 +49,9 @@ export type Past = { rating?: number | null;
 /** Steam's numbers of the whole career: `numbers` has its names (total_kills…). */
 export type Career = { numbers: Record<string, number>; weapons: Record<string, WeaponStats> };
 /** Where the user is signed in. */
-export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean; youtube_dl: boolean };
+export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean; youtube_dl: boolean; instagram: boolean; tiktok: boolean };
+/** Where a video can be posted. */
+export type Site = "youtube" | "instagram" | "tiktok";
 export type Clip = { path: string; map: string; label: string; date: number };
 export type ClipData = {
   list: Clip[]; folder: string;
@@ -149,7 +151,7 @@ export const api = {
   accounts: () => invoke<Accounts>("accounts"),
   signIn: (service: keyof Accounts) => invoke<boolean>("sign_in", { service }),
   signOut: (service: keyof Accounts) => invoke<void>("sign_out", { service }),
-  openYoutube: () => invoke<void>("open_youtube"),
+  openUpload: (site: Site) => invoke<void>("open_upload", { site }),
   openMusic: (page: string, area: Area) => invoke<void>("open_music", { page, area }),
   placeMusic: (area: Area) => invoke<void>("place_music", { area }),
   closeMusic: () => invoke<void>("close_music"),

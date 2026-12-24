@@ -35,6 +35,8 @@ const SERVICES: [keyof Accounts, string, string][] = [
   ["ncs", "NCS", tr("Gives you 20 songs a day instead of 3", "Libera 20 músicas por dia, em vez de 3")],
   ["youtube", "YouTube", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
   ["youtube_dl", tr("YouTube for yt-dlp", "YouTube para yt-dlp"), tr("A separate account for yt-dlp, so YouTube won't refuse", "Uma conta separada para o yt-dlp, para o YouTube não recusar")],
+  ["instagram", "Instagram", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
+  ["tiktok", "TikTok", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
 ];
 
 function AccountsGroup() {

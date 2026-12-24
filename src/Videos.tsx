@@ -2,7 +2,7 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, ChevronLeft, EyeOff, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
-import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type ThumbSource, type Texts, when } from "./api";
+import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type Site, type ThumbSource, type Texts, when } from "./api";
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
 import { choosePlaces, chosenPlaces, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
@@ -86,6 +86,16 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
   );
 }
 
+/** Where to post, with the mark of each site and how to give it the video. */
+const SITES: [Site, string, string, string][] = [
+  ["youtube", "YouTube", "M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12a31 31 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12a31 31 0 0 0-.5-5.8zM9.6 15.6V8.4l6.2 3.6z",
+    tr("Drag the video to the page, or click Select files and paste its address (Ctrl+V).", "Arraste o vídeo para a página, ou clique em Selecionar arquivos e cole o endereço dele (Ctrl+V).")],
+  ["instagram", "Instagram", "M7 0h10a7 7 0 0 1 7 7v10a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7V7a7 7 0 0 1 7-7zm0 2.2A4.8 4.8 0 0 0 2.2 7v10A4.8 4.8 0 0 0 7 21.8h10a4.8 4.8 0 0 0 4.8-4.8V7A4.8 4.8 0 0 0 17 2.2zM12 5.8a6.2 6.2 0 1 1 0 12.4 6.2 6.2 0 0 1 0-12.4zm0 2.2a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm6.4-3.9a1.45 1.45 0 1 1 0 2.9 1.45 1.45 0 0 1 0-2.9z",
+    tr("On Instagram, click Create. Then drag the video, or click Select from computer and paste its address (Ctrl+V).", "No Instagram, clique em Criar. Depois arraste o vídeo, ou clique em Selecionar do computador e cole o endereço dele (Ctrl+V).")],
+  ["tiktok", "TikTok", "M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z",
+    tr("Drag the video to the page, or click Select video and paste its address (Ctrl+V).", "Arraste o vídeo para a página, ou clique em Selecionar vídeo e cole o endereço dele (Ctrl+V).")],
+];
+
 type Props = { entry: Entry; settings: Settings; changeSettings: (s: Partial<Settings>) => void; refresh: () => void; back: () => void; play: PlayFn; busy: boolean; makeShorts: (video: string, rounds: number[][]) => void };
 
 /** Changes the font of what is selected in the title, or of all of it. The selection stays, to try the next one. */
@@ -138,7 +148,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
   const [drawing, setDrawing] = useState(false);
   const [rounds, setRounds] = useState<{ list: Choice[] | null; problem?: string } | null>(null); // to choose for the Shorts
   const [picked, setPicked] = useState(styleOf(entry.thumbnail));
-  const short = isShort(entry.video); // YouTube takes no thumbnail for a Short
+  const short = isShort(entry.video);
   const notify = useNotify(), attempt = useTry();
   const latest = useRef(e);
   const titleInput = useRef<HTMLInputElement>(null);
@@ -148,7 +158,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
   useEffect(() => {
     let live = true;
     api.texts(entry.video).then((t) => live && setTexts(t), () => {});
-    if (!short) api.thumbSource(entry.video, 0).then((s) => { if (live) { setSource(s); setFiles(s.existing); } }, () => {});
+    api.thumbSource(entry.video, 0).then((s) => { if (live) { setSource(s); setFiles(s.existing); } }, () => {});
     return () => { live = false; };
   }, [entry.video]);
 
@@ -210,15 +220,15 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
     }
   });
   // None yet, or only those of an older version.
-  useEffect(() => { if (source?.frames.frame && !files.every((f) => styleOf(f) in STYLES)) redraw("0", palette); }, [source]);
+  useEffect(() => { if (source?.frames.frame && !(files.length && files.every((f) => styleOf(f) in STYLES))) redraw("0", palette); }, [source]);
   const chooseShorts = () => {
     setRounds({ list: null });
     api.shortRounds(entry.video).then((list) => setRounds((r) => r && { list }), (x) => setRounds((r) => r && { list: null, problem: String(x) }));
   };
-  const post = () => attempt(async () => {
+  const post = (site: Site, how: string) => attempt(async () => {
     await navigator.clipboard.writeText(entry.video);
-    await api.openYoutube();
-    notify(tr("On YouTube, click Select files and paste (Ctrl+V): the address of the video is already copied.", "No YouTube, clique em Selecionar arquivos e cole (Ctrl+V): o endereço do vídeo já está copiado."));
+    await api.openUpload(site);
+    notify(how);
   });
   const ownImage = () => attempt(async () => {
     const p = await pickFile({ filters: [{ name: tr("Image", "Imagem"), extensions: ["jpg", "jpeg", "png"] }] });
@@ -251,22 +261,30 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
             <Button icon={<Smartphone size={15} />} disabled={busy} title={busy ? tr("Wait for the current recording to finish", "Espere a gravação atual terminar") : tr("With the clips this video already recorded", "Com os clipes que este vídeo já gravou")} onClick={chooseShorts}>{tr("Make Shorts", "Gerar Shorts")}</Button>
           )}
           <Button icon={<FolderOpen size={15} />} onClick={() => attempt(() => api.reveal(entry.video))}>{tr("Show in folder", "Mostrar na pasta")}</Button>
-          <Button look="primary" icon={<Upload size={15} />} onClick={post}>{tr("Post to YouTube", "Postar no YouTube")}</Button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild><Button look="primary" icon={<Upload size={15} />}>{tr("Post", "Postar")}<ChevronDown size={14} /></Button></DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="menu" align="end" sideOffset={6}>
+                {SITES.map(([site, name, mark, how]) => (
+                  <DropdownMenu.Item key={site} className="item site-item" onSelect={() => post(site, how)}><svg viewBox="0 0 24 24" width={16} height={16} fill="currentColor" aria-hidden><path d={mark} fillRule="evenodd" /></svg>{name}</DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
       </header>
 
       <div className="video-columns">
         <section>
-          <button type="button" className="hero" onClick={(x) => play(e, x.currentTarget)} aria-label={tr("Watch the video", "Assistir ao vídeo")}>
+          <button type="button" className={`hero ${short ? "tall" : ""}`} onClick={(x) => play(e, x.currentTarget)} aria-label={tr("Watch the video", "Assistir ao vídeo")}>
             <Cover entry={e} version={version} />
             <span className="hero-play"><Play size={26} fill="currentColor" /></span>
           </button>
-          {short ? <p className="note">{tr("For a Short, YouTube uses a frame of the video itself as the cover.", "No Short, o YouTube usa um quadro do próprio vídeo como capa.")}</p> : <>
           <div className="list-head">
             <h2>Thumbnail</h2>
             <Button look="plain" icon={<ImageIcon size={15} />} onClick={ownImage}>{tr("Use another image…", "Usar outra imagem…")}</Button>
           </div>
-          <div className={`strip ${drawing ? "drawing" : ""}`} role="radiogroup" aria-label={tr("Thumbnail style", "Estilo da thumbnail")} aria-busy={drawing}>
+          <div className={`strip ${short ? "tall" : ""} ${drawing ? "drawing" : ""}`} role="radiogroup" aria-label={tr("Thumbnail style", "Estilo da thumbnail")} aria-busy={drawing}>
             {files.map((f) => {
               const style = styleOf(f);
               return (
@@ -297,7 +315,6 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
               <Button look="plain" onClick={() => attempt(() => api.reveal(e.thumbnail))} disabled={!e.thumbnail}>{tr("Show file", "Mostrar arquivo")}</Button>
             </div>
           )}
-          </>}
         </section>
 
         <section className="fields">
@@ -329,8 +346,8 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           </div>
           <div className="rows">
             <div className="row">
-              <div className="row-text"><span>{tr("I already published it on YouTube", "Já publiquei no YouTube")}</span></div>
-              <Switch label={tr("I already published it on YouTube", "Já publiquei no YouTube")} on={e.published} set={(on) => {
+              <div className="row-text"><span>{tr("I already published it", "Já publiquei")}</span></div>
+              <Switch label={tr("I already published it", "Já publiquei")} on={e.published} set={(on) => {
                 setE({ ...e, published: on });
                 attempt(() => api.setPublished(entry.video, on).then(refresh));
               }} />

@@ -137,6 +137,9 @@ pub fn delete(video: &str) -> Res<()> {
             let _ = crate::win::recycle(&extra); // the video is gone: one of these left behind does no harm
         }
     }
+    if kind_of(file) == Some(Kind::Short) {
+        for own in thumbnails(file) { let _ = std::fs::remove_file(own); } // or the next Short with this name would have them
+    }
     all.remove(at);
     store(&all)
 }
@@ -209,12 +212,18 @@ pub fn texts_for(video: &Path) -> Texts {
     suggest(&read_meta(video), kind_of(video).unwrap_or(Kind::Me))
 }
 
-/// The run's generated thumbnails (thumb_1_impacto.jpg…), in order.
-pub fn thumbnails(folder: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(folder.join("thumbnails")).into_iter().flatten().flatten().map(|e| e.path())
+/// How the generated thumbnails of a video start: the videos of a run share them, and each Short has its own.
+pub fn thumb_prefix(video: &Path) -> String {
+    if kind_of(video) == Some(Kind::Short) { format!("{}-thumb_", video.file_stem().unwrap_or_default().to_string_lossy()) } else { "thumb_".into() }
+}
+
+/// The generated thumbnails of a video (thumb_01_cena.jpg…; short_2-thumb_01_cena.jpg…), in order.
+pub fn thumbnails(video: &Path) -> Vec<PathBuf> {
+    let start = thumb_prefix(video);
+    let mut out: Vec<PathBuf> = std::fs::read_dir(video.with_file_name("thumbnails")).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().unwrap_or_default().to_string_lossy();
-            n.starts_with("thumb_") && n.ends_with(".jpg")
+            n.starts_with(&start) && n.ends_with(".jpg")
         })
         .collect();
     out.sort();
@@ -229,7 +238,7 @@ fn fresh(video: &Path) -> Entry {
         title: t.titles[0].clone(),
         description: t.description,
         tags: t.tags,
-        thumbnail: thumbnails(video.parent().unwrap()).first().filter(|_| kind_of(video) != Some(Kind::Short)).map(|p| p.to_string_lossy().into()).unwrap_or_default(),
+        thumbnail: thumbnails(video).first().map(|p| p.to_string_lossy().into()).unwrap_or_default(),
         saved: time.format(STAMP).to_string(),
         auto: true,
         ..Default::default()
@@ -368,6 +377,14 @@ mod tests {
         delete(&second).unwrap();
         assert!(delete(&second).is_err() && delete("C:\\outro.mp4").is_err()); // only what is on the list
         assert_eq!(sync(&out).unwrap().len(), 2);
+        // the thumbnails of a Short are its own, and leave with it
+        let short = touch(new.join("short_2.mp4"));
+        assert_eq!(of(&short, &sync(&out).unwrap()).unwrap().thumbnail, "");
+        let own = touch(new.join("thumbnails").join("short_2-thumb_01_cena.jpg"));
+        assert_eq!((of(&short, &sync(&out).unwrap()).unwrap().thumbnail, thumbnails(&new.join("short.mp4")).len(), thumbnails(&new.join("meus_highlights.mp4"))), (own.clone(), 0, vec![PathBuf::from(&thumb)]));
+        std::fs::remove_file(&short).unwrap();
+        delete(&short).unwrap();
+        assert!(!Path::new(&own).exists() && Path::new(&thumb).exists());
         // to another folder, with their texts, also when the scan sees them there before
         let (there, mut bad) = (d.path().join("other"), vec![]);
         std::fs::create_dir(&there).unwrap();
