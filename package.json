@@ -1,7 +1,7 @@
 {
   "name": "cs2-highlights",
   "private": true,
-  "version": "3.0.0",
+  "version": "4.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
