@@ -35,7 +35,7 @@
   </tr>
   <tr>
     <td valign="top"><strong>Draws the thumbnails</strong><br>More than 15 styles, with your player and your weapon, in the color you like. The title, description and tags come written.</td>
-    <td valign="top"><strong>Makes the Shorts</strong><br>Vertical videos of the rounds you choose, with thumbnails in 9:16. <strong>Post</strong> opens YouTube, Instagram or TikTok.</td>
+    <td valign="top"><strong>Makes the Shorts</strong><br>Vertical videos of the rounds you choose, with thumbnails in 9:16. <strong>Post</strong> publishes on YouTube and opens Instagram or TikTok.</td>
   </tr>
 </table>
 
@@ -72,6 +72,17 @@
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td width="50%"><img src="assets/readme/publish.webp" alt="Publishes on YouTube"></td>
+    <td width="50%"><img src="assets/readme/glass.webp" alt="Looks like glass"></td>
+  </tr>
+  <tr>
+    <td valign="top"><strong>Publishes on YouTube</strong><br>Check the thumbnail, the texts and who can watch, and the app sends the video. If the internet drops, it goes on from where it was.</td>
+    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes and eight colors.</td>
+  </tr>
+</table>
+
 And also:
 
 - **Synced music:** the best round lands on the drop, and the kills and cuts fall on the beat.
@@ -92,7 +103,7 @@ You need Windows 10 or 11, Steam open and CS2 installed. FFmpeg, HLAE and DemoTo
 
 1. In **Matches**, choose a downloaded match or download one from the history.
 2. Select the rounds, choose the music and click **Make the video**.
-3. In **Videos**, choose the thumbnail, copy the texts and click **Post**.
+3. In **Videos**, choose the thumbnail, check the texts and click **Post**.
 
 The videos are saved in `Videos\CS2 Highlights`.
 
@@ -140,9 +151,22 @@ To record demos, the app opens CS2 offline and with <code>-insecure</code>, away
 </details>
 
 <details>
+<summary><strong>How do I publish on YouTube from the app?</strong></summary>
+<br>
+YouTube asks for keys of your own, which are free:
+<ol>
+<li>In <a href="https://console.cloud.google.com">Google Cloud</a>, create a project and turn on the <strong>YouTube Data API v3</strong>.</li>
+<li>In <strong>Google Auth Platform</strong>, add your account as a test user and create a client of the type <strong>Desktop app</strong>.</li>
+<li>Put its Client ID and Client Secret in <strong>Settings > Publish on YouTube</strong>.</li>
+<li>In a video, click <strong>Post > YouTube</strong> and sign in.</li>
+</ol>
+Without the keys, <strong>Post</strong> opens the site of YouTube, and you send the video there.
+</details>
+
+<details>
 <summary><strong>Where is my data?</strong></summary>
 <br>
-On your PC, in <code>%APPDATA%\CS2HighlightGenerator</code>. The folder is created the first time the app opens. There is no server of ours and no telemetry. The app looks for its updates on GitHub and reads your matches and the Discord status from Steam. Your passwords never go through it.
+On your PC, in <code>%APPDATA%\CS2HighlightGenerator</code>. The folder is created the first time the app opens. There is no server of ours and no telemetry. The app looks for its updates on GitHub and reads your matches and the Discord status from Steam. Your passwords never go through it: to publish on YouTube you sign in on Google's page, and the app keeps only a key, encrypted by Windows.
 </details>
 
 <details>
