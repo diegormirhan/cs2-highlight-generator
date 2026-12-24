@@ -4,7 +4,7 @@ use super::*;
 /// A value of this PC: the environment, or the .env file in the project's folder.
 pub fn local(key: &str) -> Option<String> {
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env")).unwrap_or_default();
-    let line = || file.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()));
+    let line = || file.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().trim_matches(['"', '\'']).to_string()));
     std::env::var(key).ok().or_else(line).filter(|v| !v.is_empty())
 }
 

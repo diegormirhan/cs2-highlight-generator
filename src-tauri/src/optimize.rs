@@ -450,7 +450,7 @@ pub fn delete_old(s: &Settings, recording: bool, paths: &[PathBuf]) -> Res<Freed
 // ---------- Windows ----------
 
 #[derive(Debug, Serialize)]
-pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, memory_integrity: Option<bool>, overclock: Option<bool>, cpu_overclock: bool }
+pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, overclock: Option<bool>, cpu_overclock: bool }
 
 /// Only reads. None: Windows keeps nothing about it.
 pub fn windows_status() -> Status {
@@ -460,7 +460,6 @@ pub fn windows_status() -> Status {
         game_mode: read(HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled").map(|v| v != 0),
         gpu_scheduling: read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode").map(|v| v == 2),
         high_power: power_plan().map(|p| [0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c, 0xe9a42b02_d5df_448d_aa00_03f14749eb61].contains(&p)), // High and Ultimate performance
-        memory_integrity: Some(read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled") == Some(1)),
         overclock: tuner().map(|c| unsafe { asks(c.auto, 7, None) }),
         cpu_overclock: amd_software().is_some(),
     }
@@ -497,7 +496,6 @@ pub fn open_windows_page(page: &str) -> Res<()> {
     let address = match page {
         "game_mode" => "ms-settings:gaming-gamemode",
         "graphics" => "ms-settings:display-advancedgraphics",
-        "memory_integrity" => "windowsdefender://coreisolation/",
         _ => return Err(format!("unknown page: {page}")),
     };
     std::process::Command::new("explorer").arg(address).spawn().map(drop).map_err(err)

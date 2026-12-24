@@ -82,6 +82,10 @@ pub struct Settings {
     pub optimize: crate::optimize::OptimizeOptions,
     pub language: String, // "auto" (as Windows) | "en" | "pt"
     pub theme: String, // "auto" (as Windows) | "light" | "dark"
+    pub accent: String, // color of the app: a key of ACCENTS in ui.tsx
+    pub glass: bool, // Liquid Glass (glass.ts)
+    pub youtube_privacy: String, // of the last video published: private | unlisted | public
+    pub less_motion: bool, // no animations in the app
     pub tray: bool, // closing the window leaves the app by the clock; false = the app ends
     pub netcon_port: u16,
     pub load_timeout: u64,
@@ -155,6 +159,10 @@ impl Default for Settings {
             optimize: Default::default(),
             language: "auto".into(),
             theme: "auto".into(),
+            accent: "orange".into(),
+            glass: false,
+            youtube_privacy: "private".into(),
+            less_motion: false,
             tray: true,
             netcon_port: 2121,
             load_timeout: 240,

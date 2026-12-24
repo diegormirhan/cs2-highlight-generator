@@ -55,6 +55,8 @@ src/                   interface
   main.tsx               window, navigation, state of the recording and the update notice
   Matches, Match, Run, Videos, SettingsPage    one screen per file
   Player.tsx             video player
+  Publish.tsx            last look at a video before it goes to YouTube
+  glass.ts               Liquid Glass: the lens of each pane that floats over the page
   i18n.ts                the two languages
   ui.tsx                 controls; thumbs.ts draws the thumbnails on a canvas
 src-tauri/src/         engine
@@ -71,6 +73,7 @@ src-tauri/src/         engine
   cine.rs    camera path: from in front of the victim to my eyes, as a HLAE campath
   cams.rs    cameras of the other big effects (dive, travelling, dolly zoom, x-ray, orbit, bullet, other angle), only through space the demo or the map proves free
   walls.rs   the walls of a map, read from the installed CS2 (`world_physics` in its .vpk), and the way of the dive through what is empty
+  glass.rs   what is behind the window, live and with little blur, for Liquid Glass
   effects.rs which rounds get a big effect, and what the last videos had
   music.rs   listens to the song (beats, sections, drops, hits) and decides the order, the cuts and the time of the clips
   downloads.rs  Download music tab: yt-dlp, one queue, MP3 or MP4
@@ -80,7 +83,7 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins),
+Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
 `discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
@@ -93,11 +96,12 @@ Everything is in `%APPDATA%\CS2HighlightGenerator`, created the first time the a
 | `videos_salvos.json` | List of videos with title, description and tags. |
 | `partidas_<steamid>.json`, `historico\`, `stats\` | History and numbers of the matches. |
 | `efeitos_usados.json` | The effects of the last videos and Shorts, for the next one to differ. |
+| `youtube_keys`, `youtube_account` | The keys of the person's project in Google Cloud and the sign-in that publishes on YouTube, encrypted by Windows for this user of this PC. |
 | `clips\`, `app.log` | Clips still to be saved and the log. |
 | `replay\` | The last minutes of the Replay Buffer. Emptied when the app opens and when the buffer is turned off. |
 | `capas\` | A small frame of each Short and clip, for the lists. Never put a `<video>` in a list: it opens each whole file and freezes the app. |
 
-`.env` is only for developers (`STEAMID` and `DEMO`, for the tests with real demos). The build creates it from `.env.example`.
+`.env` is only for developers (`STEAMID` and `DEMO`, for the tests with real demos, and `CLIENT_ID` and `SECRET_KEY`, for `real_google`). The build creates it from `.env.example`.
 The chosen skins go to `tools\demotools2\DemoTools2.cfg`, outside Git; the installer takes `DemoTools2.default.cfg`, which is clean.
 
 ## Commands
@@ -265,7 +269,7 @@ Not while something is recorded or downloaded. Canceling the warning leaves the 
 (`Options` in `ui.tsx`, a panel beside the page): `VideoSettings` in Matches, a match and Videos, `ClipSettings` in Clips.
 
 **Optimization** (`optimize.rs`): only what can be undone or was disposable. The person's CS2 is never touched: `trim` skips it by name.
-The first cards show the use of CPU, GPU, RAM and VRAM, with the clock and the GB. The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode, GPU scheduling and memory integrity are only shown, with a button to the page of Windows that changes them.
+The first cards show the use of CPU, GPU, RAM and VRAM, with the clock and the GB. The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode and GPU scheduling are only shown, with a button to the page of Windows that changes them.
 `clips.rs` tells when CS2 opens: the person's has a window on this desktop, the hidden one does not. The event `load` (every second, with the tab or CS2 open) has the use of CPU, GPU and RAM
 and the temperature of the GPU, from Windows and the driver's own library (ADL or NVML; without them, the Windows counters give only the use). There is no temperature of the CPU: Windows does not give it on most PCs.
 When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), and `overclock` starts AMD's own
@@ -277,14 +281,31 @@ Never write to the processor by the driver of Ryzen Master: it is not documented
 When CS2 opens, `cams::forget` drops the maps and tracks kept in memory; with the window minimized or hidden, WebView2 goes to its low memory level (`rest`).
 Left out on purpose: priority of CS2, registry, services, shader cache and Prefetch.
 
-**Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the sidebar and the player are always
-dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and those two areas get dark text, only in the built app.
+**Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the player is always
+dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and the player gets dark text, only in the built app.
+**Appearance** (Settings, `paint` in `main.tsx`): `accent` is the color of the app, one of `ACCENTS` (`ui.tsx`), with what each one changes in `styles.css` by `data-accent`; every text keeps a contrast of 4.5 or more, so measure a new one.
+`less_motion` stops the animations of CSS and of Motion (`MotionGlobalConfig`).
+The design is one, with the floating sidebar and the round shapes of Liquid Glass, whether it is on or not: `html.liquid` only changes the material, never a shape or a size.
+`glass` is Liquid Glass, as in iOS (`glass.rs`, `glass.ts`, `html.liquid` in `styles.css`). It fades in and out over Mica, which stays under it, in half a second (`FADE`), and the page along with it by a view transition (`melt`). Windows itself draws what is behind the window, as in Alt+Tab: the engine only says which windows are there and where, and a composition
+under the page shows each one live, with a light blur (`BLUR`) and a curve that holds back only what would hide the text (`curve`): what is bright on the dark theme, what is dark on the light one. With it and the tones of `styles.css`,
+every text keeps its 4.5 even over a white window: measure again if you change one of them. The function that shows a window live has no name (number 147 of dwmapi.dll). Where it fails, Acrylic takes its place (`html.frosted`);
+the file `glass` in the data folder, left by a crash, keeps it from being tried again. `real_glass` tells whether this Windows has it.
+The menus, bars and windows over the page bend what is under them (`PANES`): an SVG filter of their size in `backdrop-filter`, by Snell's law, never glass over glass. With the transparency of Windows off, there is no glass.
+Given up: a picture of the screen, which a page can bend but is always late, and the person sees it; the blur of `SetWindowCompositionAttribute`, black in Windows 11; plain transparency, as sharp text behind makes the app hard to read.
 
 **Videos:** Videos and Shorts sub-tabs. Deleting, one or several, sends them to the Recycle Bin and leaves the separate clips. **Make Shorts** (`pipeline::reel`) lists the rounds that still
 have clips, for the person to choose, and uses them without opening CS2. It needs the demo: the `.json` beside the video tells which one; in older ones, the date and map of the folder.
 The description is the name of the song, with the credit NCS asks for, and the hashtags.
-**Post** opens the upload page of YouTube, Instagram or TikTok in a window of the app (`open_upload`) and copies the address of the video; the person posts. Instagram has no page for it: its button Create does.
+**Post** opens the upload page of Instagram or TikTok in a window of the app (`open_upload`) and copies the address of the video; the person posts. Instagram has no page for it: its button Create does.
+On YouTube the app publishes by itself (below), once the person has put their keys in the settings; **Post on the site** does it as in the others.
 These windows need `disable_drag_drop_handler`, or Tauri keeps the files dropped there and the site never sees them.
+
+**Publish on YouTube** (`youtube.rs`, `Publish.tsx`): **Post > YouTube** shows the thumbnail, the texts, the channel, the visibility and whether it is for kids; nothing leaves the PC before the click on **Publish**.
+The sign-in is in the person's own browser, as Google refuses the windows of apps, and its answer comes to a door of `127.0.0.1` (PKCE and `state`). The two permissions are sending videos and reading the channel.
+The requests go by the curl of Windows, with the keys by its input, never on its command line. One video at a time; when the internet drops, the app asks YouTube how much arrived and goes on from there.
+The visibility always goes in the request: without it YouTube makes the video public. The thumbnail goes after the video, and YouTube only takes the one of a Short once it is processed, so the app waits.
+The keys are the person's own, from Google Cloud: they put them in **Settings > Publish on YouTube**, and the app keeps them only after Google says they are good (`check`). None goes inside the program: it is public, and whoever took them
+from it would use up the 100 videos a day of that project. While the project is in "Testing", a sign-in lasts 7 days.
 
 **Fonts in the title:** select a part and choose it in **Font**. They are Unicode letters: they stay the same when pasted on YouTube, and
 each one counts as 2 of the 100 characters.

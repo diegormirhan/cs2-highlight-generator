@@ -16,6 +16,7 @@ mod downloads;
 mod effects;
 mod folders;
 mod fps;
+mod glass;
 mod history;
 mod library;
 mod live;
@@ -37,6 +38,7 @@ mod update;
 mod walls;
 mod weather;
 mod win;
+mod youtube;
 
 use chrono::{DateTime, Local};
 use config::{app_dir, err, Res, Settings};
@@ -343,6 +345,7 @@ fn play_chime(name: String) {
 #[tauri::command(async)]
 fn quit(handle: AppHandle, app: State<App>) {
     app.cancel.store(true, Relaxed);
+    handle.state::<youtube::Youtube>().stop();
     for _ in 0..100 {
         if !app.busy.load(Relaxed) {
             break;
@@ -405,8 +408,8 @@ fn files_to_move(settings: Settings) -> usize {
 /// Saves the settings with other folders and takes the files along. An error: nothing changed.
 #[tauri::command(async)]
 fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings) -> Res<Value> {
-    if handle.state::<downloads::Downloads>().working() || app.busy.swap(true, Relaxed) {
-        return Err(tr!("Wait for the recording and the downloads to finish before changing the folder.", "Espere a gravação e os downloads terminarem antes de trocar a pasta.").into());
+    if handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
+        return Err(tr!("Wait for the recording, the downloads and the upload to finish before changing the folder.", "Espere a gravação, os downloads e o envio terminarem antes de trocar a pasta.").into());
     }
     let (old, mut problems) = (Settings::load(), vec![]);
     let out = folders::prepare(&old, &settings).and_then(|_| settings.save()).and_then(|_| {
@@ -557,6 +560,13 @@ fn image(path: PathBuf) -> Res<tauri::ipc::Response> {
     Ok(tauri::ipc::Response::new(std::fs::read(path).map_err(err)?))
 }
 
+/// Turns on what is behind the window, for its glass, with the tone of a theme. False: this Windows does not have it.
+#[tauri::command]
+fn glass(handle: AppHandle, on: bool, dark: bool) -> Res<bool> {
+    let window = handle.get_window("main").ok_or("no window")?.hwnd().map_err(err)?;
+    Ok(glass::set(handle, window, on, dark))
+}
+
 /// Opens Explorer with the file selected.
 #[tauri::command]
 fn reveal(path: PathBuf) -> Res<()> {
@@ -599,6 +609,48 @@ fn open_upload(handle: AppHandle, site: String) -> Res<()> {
         .disable_drag_drop_handler() // or Tauri keeps the files dropped there, and the site never sees them
         .build().map_err(err)?;
     Ok(())
+}
+
+/// Whether this copy of the app can publish on YouTube, the channel, and the video on its way.
+#[tauri::command(async)]
+fn youtube(state: State<youtube::Youtube>) -> Value {
+    json!({ "ready": youtube::ready(), "channel": youtube::channel(), "upload": state.now() })
+}
+
+/// The keys of the person's project in Google Cloud; empty ones take them off.
+#[tauri::command(async)]
+fn youtube_keys(state: State<youtube::Youtube>, id: String, secret: String) -> Res<()> {
+    youtube::set_keys(&state, &id, &secret)
+}
+
+/// Waits for the person to sign in, in their browser, and brings the app back to the front.
+#[tauri::command(async)]
+fn youtube_sign_in(handle: AppHandle, state: State<youtube::Youtube>) -> Res<()> {
+    let done = youtube::sign_in(&state);
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.set_focus();
+    }
+    done
+}
+
+#[tauri::command(async)]
+fn youtube_sign_out(state: State<youtube::Youtube>) -> Res<()> {
+    youtube::sign_out(&state)
+}
+
+#[tauri::command(async)]
+fn publish(handle: AppHandle, entry: library::Entry, privacy: String, kids: bool) -> Res<()> {
+    youtube::publish(handle, entry, privacy, kids)
+}
+
+#[tauri::command(async)]
+fn stop_publishing(state: State<youtube::Youtube>) {
+    state.stop()
+}
+
+#[tauri::command]
+fn open_published(state: State<youtube::Youtube>) -> Res<()> {
+    youtube::open(&state)
 }
 
 /// Whether the user is signed in to each service.
@@ -768,6 +820,8 @@ pub fn main() {
         .manage(replay::Replay::default())
         .manage(replay::Preview::default())
         .manage(downloads::Downloads::default())
+        .manage(youtube::Youtube::default())
+        .on_window_event(|window, event| if window.label() == "main" && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() })
         .setup(|app| {
             tray(app)?;
             let handle = app.handle().clone();
@@ -786,9 +840,9 @@ pub fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
-            open, accounts, sign_in, sign_out, open_upload, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
+            open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
         .expect("could not open the window");

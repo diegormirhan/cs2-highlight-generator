@@ -44,7 +44,7 @@ const Block = ({ title, note, side, children }: { title: string; note?: string; 
   <section className="stat-block"><header><div><h2>{title}</h2>{note && <small>{note}</small>}</div>{side}</header>{children}</section>
 );
 
-const tierText = (n: number) => `light-dark(color-mix(in oklab, ${tier(n)} 72%, #000), color-mix(in oklab, ${tier(n)} 72%, #fff))`;
+const tierText = (n: number) => `light-dark(color-mix(in oklab, ${tier(n)} var(--tier, 72%), #000), color-mix(in oklab, ${tier(n)} var(--tier, 72%), #fff))`;
 
 /** HLTV's Rating 3.0. The demo gives it; without one it is worked out from the scoreboard, with weights fitted on the ten
     players of each demo of this PC (`rating_data` in rating.rs). Off by 0.11 a match on average, and by nothing over many. */

@@ -1,7 +1,7 @@
 //! Updates the app: the page asks for a newer version in the Releases of the project on GitHub when it opens, and only if
 //! the person accepts this downloads its installer, checks it and installs it, once nothing is being made and CS2 is closed.
 use crate::config::{app_dir, base, err, Res};
-use crate::{clips, downloads, log, tools, win, App};
+use crate::{clips, downloads, log, tools, win, youtube, App};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -66,7 +66,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     }
     let app = handle.state::<App>();
     let mut told = false;
-    while win::is_running("cs2.exe") || handle.state::<downloads::Downloads>().working() || app.busy.swap(true, Relaxed) {
+    while win::is_running("cs2.exe") || handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
         if !std::mem::replace(&mut told, true) {
             say("waiting", 0);
         }

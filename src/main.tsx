@@ -1,12 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ChartNoAxesColumn, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
-import { AnimatePresence, motion, MotionConfig } from "motion/react";
+import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, isShort, type Demo, type Entry, type Outcome, type Settings, type Summary } from "./api";
+import { api, isShort, type Demo, type Entry, type Outcome, type Settings, type Summary, type Upload } from "./api";
 import { Clips } from "./Clips";
 import { Downloads } from "./Downloads";
+import { glass } from "./glass";
 import icon from "./icon.svg";
 import { Match } from "./Match";
 import { Matches, unpick } from "./Matches";
@@ -19,7 +20,7 @@ import { Skins } from "./Skins";
 import { Stats } from "./Stats";
 import "./styles.css";
 import { makeThumbs } from "./thumbs";
-import { Button, Confirm, type Note, Notify, spring } from "./ui";
+import { ACCENTS, Button, Confirm, type Note, Notify, spring } from "./ui";
 import { showShorts, VideoPage, Videos } from "./Videos";
 import { locale, tr } from "./i18n";
 
@@ -37,9 +38,14 @@ const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
-const paint = (theme: Settings["theme"]) => {
-  document.documentElement.style.colorScheme = theme === "auto" ? "light dark" : theme;
+const paint = ({ theme, accent, glass: liquid, less_motion }: Settings) => {
+  const root = document.documentElement;
+  root.style.colorScheme = theme === "auto" ? "light dark" : theme;
   win.setTheme(theme === "auto" ? null : theme).catch(() => {});
+  if (accent !== "orange" && accent in ACCENTS) root.dataset.accent = accent; else delete root.dataset.accent;
+  root.classList.toggle("still", less_motion);
+  MotionGlobalConfig.skipAnimations = less_motion;
+  void glass(liquid && !matchMedia("(prefers-reduced-transparency: reduce)").matches).catch(() => {});
 };
 
 function App({ first }: { first: Settings }) {
@@ -54,8 +60,11 @@ function App({ first }: { first: Settings }) {
   const [offer, setOffer] = useState<Offer | null>(null);
   const [leaving, setLeaving] = useState(false);
   const depth = useRef(0);
-  const now = useRef({ view, run, settings });
-  now.current = { view, run, settings };
+  const [upload, setUpload] = useState<Upload | null>(null); // to YouTube
+  const [publishing, setPublishing] = useState(false); // its window is open
+  const now = useRef({ view, run, settings, uploading: false });
+  const uploading = upload?.state === "sending" || upload?.state === "thumbnail";
+  now.current = { view, run, settings, uploading };
 
   const go = (v: View) => setView(v);
   const play: PlayFn = (entry, cover) => setPlaying({ entry, from: cover.getBoundingClientRect() });
@@ -80,7 +89,7 @@ function App({ first }: { first: Settings }) {
     return () => clearTimeout(t);
   }, [settings]);
 
-  useEffect(() => paint(settings.theme), [settings.theme]);
+  useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.less_motion]);
 
   const finished = async (p: { ok?: Outcome | null; error?: string; cancelled?: boolean }) => {
     if (p.error || p.ok?.script) {
@@ -121,11 +130,12 @@ function App({ first }: { first: Settings }) {
       })),
       listen<[number, number]>("progress", ({ payload: [done, total] }) => setRun((r) => r && { ...r, done, total, first: r.first ?? { at: Date.now(), done } })),
       listen<Parameters<typeof finished>[0]>("finished", ({ payload }) => void finished(payload)),
+      listen<Upload>("publish", ({ payload }) => { setUpload(payload.state ? payload : null); if (payload.id) refresh().catch(fail); }),
       listen<Omit<Offer, "version">>("update", ({ payload }) => setOffer((o) => o && { ...o, ...payload })),
       win.onCloseRequested((e) => {
         e.preventDefault();
         const { tray } = now.current.settings;
-        if (!tray && now.current.run?.active) return setLeaving(true);
+        if (!tray && (now.current.run?.active || now.current.uploading)) return setLeaving(true);
         void win.hide();
         if (!tray) void api.quit(); // writes the clips still waiting
       }),
@@ -139,6 +149,7 @@ function App({ first }: { first: Settings }) {
     return !!version;
   };
   useEffect(() => { lookForUpdate().catch(() => {}); }, []); // no internet: next time
+  useEffect(() => { api.youtube().then(({ upload: u }) => u.state && setUpload(u), () => {}); }, []); // the page loads again with another language
   const update = () => {
     setOffer((o) => o && { ...o, state: "downloading", percent: 0 });
     api.installUpdate().catch(fail);
@@ -188,10 +199,24 @@ function App({ first }: { first: Settings }) {
           <div className="spacer" data-tauri-drag-region />
           <AnimatePresence>
             {run && view !== "run" && (
-              <motion.button type="button" className="run-card" onClick={() => go("run")} transition={spring}
+              <motion.button key="run" type="button" className="run-card" onClick={() => go("run")} transition={spring}
                 initial={{ opacity: 0, y: 12, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.96 }}>
                 <Ring value={run.total ? run.done / run.total : 0} size={30} width={4} />
                 <span><strong>{run.active ? tr("Recording", "Gravando") : run.error ? tr("Not finished", "Não terminou") : tr("Ready", "Pronto")}</strong><small>{run.error || run.text || tr("Getting ready…", "Preparando…")}</small></span>
+              </motion.button>
+            )}
+            {upload && (
+              <motion.button key="upload" type="button" className="run-card" transition={spring}
+                initial={{ opacity: 0, y: 12, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.96 }}
+                onClick={() => {
+                  const sent = entries?.find((e) => e.video === upload.video);
+                  if (!sent) return setUpload(null); // out of the list meanwhile
+                  setVideo(sent);
+                  go("video");
+                  setPublishing(true);
+                }}>
+                <Ring value={upload.percent / 100} size={30} width={4} />
+                <span><strong>{upload.state === "sending" ? tr("Publishing", "Publicando") : upload.state === "error" ? tr("Not published", "Não publicou") : tr("Published", "Publicado")}</strong><small>{upload.state === "sending" ? `YouTube · ${Math.round(upload.percent)}%` : upload.problem || "YouTube"}</small></span>
               </motion.button>
             )}
           </AnimatePresence>
@@ -213,7 +238,8 @@ function App({ first }: { first: Settings }) {
             )}
             {view === "videos" && <Videos settings={settings} change={change} entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
             {view === "video" && video && (
-              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, rounds) => void begin(true, () => api.makeShorts(v, rounds))} refresh={() => void refresh().catch(fail)} back={() => go("videos")} />
+              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, rounds) => void begin(true, () => api.makeShorts(v, rounds))} refresh={() => void refresh().catch(fail)} back={() => go("videos")}
+                upload={upload} publishing={publishing} setPublishing={(on) => { setPublishing(on); if (!on && !uploading && upload?.video === video.video) setUpload(null); }} />
             )}
             {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
             {view === "clips" && <Clips settings={settings} change={change} play={play} />}
@@ -255,8 +281,9 @@ function App({ first }: { first: Settings }) {
           </AnimatePresence>
         </div>
         <AnimatePresence>{playing && <Player key={playing.entry.video} playing={playing} close={() => setPlaying(null)} />}</AnimatePresence>
-        <Confirm open={leaving} close={() => setLeaving(false)} title={tr("Quit and cancel the recording?", "Sair e cancelar a gravação?")} text={tr("The finished clips are kept and will be used next time.", "Os clipes prontos ficam guardados e serão aproveitados na próxima vez.")}
-          action={tr("Cancel and quit", "Cancelar e sair")} cancel={tr("Continue recording", "Continuar gravando")} run={() => { cancel(); void api.quit(); }} />
+        <Confirm open={leaving} close={() => setLeaving(false)} title={run?.active ? tr("Quit and cancel the recording?", "Sair e cancelar a gravação?") : tr("Quit and cancel the upload?", "Sair e cancelar o envio?")}
+          text={run?.active ? tr("The finished clips are kept and will be used next time.", "Os clipes prontos ficam guardados e serão aproveitados na próxima vez.") : tr("The video will not reach YouTube. You can publish it again later.", "O vídeo não vai chegar ao YouTube. Dá para publicar de novo depois.")}
+          action={tr("Cancel and quit", "Cancelar e sair")} cancel={run?.active ? tr("Continue recording", "Continuar gravando") : tr("Continue sending", "Continuar enviando")} run={() => { cancel(); void api.quit(); }} />
       </div>
     </Notify.Provider>
   );
@@ -271,7 +298,7 @@ ua?.getHighEntropyValues(["platformVersion"]).then((v) => {
 addEventListener("contextmenu", (e) => { if (!(e.target as HTMLElement).closest("input, textarea, pre")) e.preventDefault(); });
 
 api.settings().then((s) => {
-  paint(s.theme); // before the window shows
+  paint(s); // before the window shows
   createRoot(document.getElementById("root")!).render(<MotionConfig reducedMotion="user"><App first={s} /></MotionConfig>);
   void win.show();
 });

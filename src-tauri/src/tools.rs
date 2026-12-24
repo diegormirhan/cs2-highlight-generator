@@ -54,7 +54,7 @@ pub fn pick(release: &Value, start: &str, end: &str) -> Option<(String, u64, Str
 }
 
 /// The one that comes with Windows 10 and 11.
-fn system(exe: &str) -> PathBuf {
+pub fn system(exe: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or(r"C:\Windows".into())).join("System32").join(exe)
 }
 

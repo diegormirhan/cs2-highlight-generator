@@ -2,9 +2,10 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, ChevronLeft, EyeOff, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
-import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type Site, type ThumbSource, type Texts, when } from "./api";
+import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type Site, type ThumbSource, type Texts, type Upload as Sent, when } from "./api";
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
+import { Publish } from "./Publish";
 import { choosePlaces, chosenPlaces, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
 import { VideoSettings } from "./SettingsPage";
 import { ShortsPicker } from "./Shorts";
@@ -96,7 +97,8 @@ const SITES: [Site, string, string, string][] = [
     tr("Drag the video to the page, or click Select video and paste its address (Ctrl+V).", "Arraste o vídeo para a página, ou clique em Selecionar vídeo e cole o endereço dele (Ctrl+V).")],
 ];
 
-type Props = { entry: Entry; settings: Settings; changeSettings: (s: Partial<Settings>) => void; refresh: () => void; back: () => void; play: PlayFn; busy: boolean; makeShorts: (video: string, rounds: number[][]) => void };
+type Props = { entry: Entry; settings: Settings; changeSettings: (s: Partial<Settings>) => void; refresh: () => void; back: () => void; play: PlayFn; busy: boolean; makeShorts: (video: string, rounds: number[][]) => void;
+  upload: Sent | null; publishing: boolean; setPublishing: (on: boolean) => void };
 
 /** Changes the font of what is selected in the title, or of all of it. The selection stays, to try the next one. */
 function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputElement | null>; title: string; set: (t: string) => void }) {
@@ -135,7 +137,7 @@ function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputEle
   );
 }
 
-export function VideoPage({ entry, settings, changeSettings, refresh, back, play, busy, makeShorts }: Props) {
+export function VideoPage({ entry, settings, changeSettings, refresh, back, play, busy, makeShorts, upload, publishing, setPublishing }: Props) {
   const [e, setE] = useState(entry);
   const [tags, setTags] = useState(entry.tags.join(", "));
   const [texts, setTexts] = useState<Texts | null>(null);
@@ -230,6 +232,13 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
     await api.openUpload(site);
     notify(how);
   });
+  // Without the keys of the person (Settings), the site, as in the others.
+  const publish = () => attempt(async () => {
+    if ((await api.youtube()).ready) setPublishing(true);
+    else post("youtube", `${SITES[0][3]} ${tr("To publish from the app, put your Google keys in Settings.", "Para publicar pelo app, coloque suas chaves do Google em Ajustes.")}`);
+  });
+  useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true })); }, [upload?.id]);
+  const editTags = (text: string) => { setTags(text); edit({ tags: text.split(",").map((t) => t.trim()).filter(Boolean) }); };
   const ownImage = () => attempt(async () => {
     const p = await pickFile({ filters: [{ name: tr("Image", "Imagem"), extensions: ["jpg", "jpeg", "png"] }] });
     if (typeof p === "string") useThumb(p);
@@ -266,7 +275,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
             <DropdownMenu.Portal>
               <DropdownMenu.Content className="menu" align="end" sideOffset={6}>
                 {SITES.map(([site, name, mark, how]) => (
-                  <DropdownMenu.Item key={site} className="item site-item" onSelect={() => post(site, how)}><svg viewBox="0 0 24 24" width={16} height={16} fill="currentColor" aria-hidden><path d={mark} fillRule="evenodd" /></svg>{name}</DropdownMenu.Item>
+                  <DropdownMenu.Item key={site} className="item site-item" onSelect={() => (site === "youtube" ? publish() : post(site, how))}><svg viewBox="0 0 24 24" width={16} height={16} fill="currentColor" aria-hidden><path d={mark} fillRule="evenodd" /></svg>{name}</DropdownMenu.Item>
                 ))}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
@@ -342,7 +351,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           </div>
           <div className="field">
             <div className="field-head"><label htmlFor="tags">Tags</label><CopyButton text={tags} label="tags" /></div>
-            <input id="tags" value={tags} onChange={(x) => { setTags(x.target.value); edit({ tags: x.target.value.split(",").map((t) => t.trim()).filter(Boolean) }); }} />
+            <input id="tags" value={tags} onChange={(x) => editTags(x.target.value)} />
           </div>
           <div className="rows">
             <div className="row">
@@ -356,6 +365,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           <p className="file-name">{parentName(entry.video)} · {baseName(entry.video)}</p>
         </section>
       </div>
+      {publishing && <Publish entry={e} version={version} tags={tags} edit={edit} editTags={editTags} settings={settings} change={changeSettings} upload={upload} site={() => post("youtube", SITES[0][3])} close={() => setPublishing(false)} />}
       {rounds && <ShortsPicker rounds={rounds.list} problem={rounds.problem} action={tr("Make Shorts", "Gerar Shorts")} done={(groups) => makeShorts(entry.video, groups)} close={() => setRounds(null)} />}
       <Confirm open={deleting} close={() => setDeleting(false)} title={short ? tr("Delete this Short?", "Excluir este Short?") : tr("Delete this video?", "Excluir este vídeo?")}
         text={tr("It goes to the Windows Recycle Bin, with the title and description. The separate clips stay in the folder.", "Ele vai para a Lixeira do Windows, com o título e a descrição. Os clipes separados continuam na pasta.")} action={tr("Delete", "Excluir")} cancel={tr("Cancel", "Cancelar")} run={erase} />

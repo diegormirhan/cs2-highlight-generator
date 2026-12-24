@@ -14,7 +14,7 @@ export type Settings = {
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
   replay: ReplayOptions;
   optimize: OptimizeOptions;
-  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; tray: boolean; netcon_port: number; load_timeout: number;
+  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
 };
 export type ClipOptions = {
   on: boolean; auto: string[]; before: number; after: number; key: string; chime: string; length: number; height: number; fps: number; mbps: number;
@@ -34,7 +34,7 @@ export type Load = {
 export type OldFile = { path: string; name: string; kind: "clip" | "replay" | "take"; bytes: number; date: number };
 /** What holds the fps back. `video`: the setting, its level and the % of fps it costs. */
 export type Fps = { cpu: string; ram: { sticks: number; speed: number; slow: boolean } | null; video: ["vsync" | "msaa" | "shadows" | "particles" | "textures", number, number][] | null };
-export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; memory_integrity: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
+export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
 export type WeaponStats = { kills: number; headshots: number; damage: number; shots: number; hits: number };
 export type MatchStats = { rating?: number | null; swing: number;
   name: string; map: string; date: number; score: [number, number]; premier: [number, number] | null;
@@ -52,6 +52,8 @@ export type Career = { numbers: Record<string, number>; weapons: Record<string, 
 export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean; youtube_dl: boolean; instagram: boolean; tiktok: boolean };
 /** Where a video can be posted. */
 export type Site = "youtube" | "instagram" | "tiktok";
+/** A video on its way to YouTube, or the last one. "thumbnail": the video is there already. `problem` with "done": why it has no thumbnail. */
+export type Upload = { video: string; state: "" | "sending" | "thumbnail" | "done" | "error"; percent: number; id: string; problem: string };
 export type Clip = { path: string; map: string; label: string; date: number };
 export type ClipData = {
   list: Clip[]; folder: string;
@@ -146,12 +148,22 @@ export const api = {
   saveThumbs: (video: string, images: [string, string][]) => invoke<string[]>("save_thumbs", { video, images }),
   cover: (video: string) => invoke<ArrayBuffer>("cover", { video }),
   image: (path: string) => invoke<ArrayBuffer>("image", { path }),
+  glass: (on: boolean, dark: boolean) => invoke<boolean>("glass", { on, dark }),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   open: (path: string) => invoke<void>("open", { path }),
   accounts: () => invoke<Accounts>("accounts"),
   signIn: (service: keyof Accounts) => invoke<boolean>("sign_in", { service }),
   signOut: (service: keyof Accounts) => invoke<void>("sign_out", { service }),
   openUpload: (site: Site) => invoke<void>("open_upload", { site }),
+  /** `ready`: the person has put their keys in Settings. */
+  youtube: () => invoke<{ ready: boolean; channel: string | null; upload: Upload }>("youtube"),
+  /** Fails if Google does not know them. Empty ones take them off. */
+  youtubeKeys: (id: string, secret: string) => invoke<void>("youtube_keys", { id, secret }),
+  youtubeSignIn: () => invoke<void>("youtube_sign_in"),
+  youtubeSignOut: () => invoke<void>("youtube_sign_out"),
+  publish: (entry: Entry, privacy: string, kids: boolean) => invoke<void>("publish", { entry, privacy, kids }),
+  stopPublishing: () => invoke<void>("stop_publishing"),
+  openPublished: () => invoke<void>("open_published"),
   openMusic: (page: string, area: Area) => invoke<void>("open_music", { page, area }),
   placeMusic: (area: Area) => invoke<void>("place_music", { area }),
   closeMusic: () => invoke<void>("close_music"),
@@ -171,7 +183,7 @@ export const api = {
   oldFiles: () => invoke<OldFile[]>("old_files"),
   deleteOld: (paths: string[]) => invoke<{ freed: number }>("delete_old", { paths }),
   windowsStatus: () => invoke<WindowsStatus>("windows_status"),
-  openWindowsPage: (page: "game_mode" | "graphics" | "power" | "memory_integrity" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
+  openWindowsPage: (page: "game_mode" | "graphics" | "power" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
 };
 
 export const mmss = (s: number) => `${Math.floor(Math.round(s) / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;

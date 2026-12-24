@@ -138,6 +138,12 @@ export const Row = ({ label, hint, children }: { label: string; hint?: string; c
   </div>
 );
 
+/** The colors of the app; what each one changes is in styles.css, by `data-accent`. */
+export const ACCENTS: Record<string, [name: string, sample: string]> = {
+  orange: [tr("Orange", "Laranja"), "#ff9f0a"], yellow: [tr("Yellow", "Amarelo"), "#ffd60a"], green: [tr("Green", "Verde"), "#34d27b"], cyan: [tr("Cyan", "Ciano"), "#35cfe0"],
+  blue: [tr("Blue", "Azul"), "#4aa8ff"], purple: [tr("Purple", "Roxo"), "#b18cff"], pink: [tr("Pink", "Rosa"), "#ff7eb6"], gray: [tr("Gray", "Cinza"), "#c7c7cf"],
+};
+
 export const SwitchRow = ({ label, hint, on, set }: { label: string; hint?: string; on: boolean; set: (v: boolean) => void }) => (
   <Row label={label} hint={hint}><Switch on={on} set={set} label={label} /></Row>
 );

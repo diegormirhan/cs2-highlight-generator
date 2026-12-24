@@ -135,7 +135,7 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
 
   /** Whose turn the fps waits for: under 85%, the graphics card is the one waiting. Known after 2 minutes of a match. */
   const waiting = peak?.gpu != null && peak.seconds > 120 ? peak.gpu_mean < 85 ? "cpu" : "gpu" : null;
-  const windowsRow = (label: string, hint: string, on: boolean | null | undefined, page: "game_mode" | "graphics" | "power" | "memory_integrity") => (
+  const windowsRow = (label: string, hint: string, on: boolean | null | undefined, page: "game_mode" | "graphics" | "power") => (
     <Row label={label} hint={hint}>
       {windows && <span className="has">{on && <CircleCheck size={17} aria-hidden />}{on == null ? tr("Not reported", "Não informado") : on ? tr("On", "Ligado") : tr("Off", "Desligado")}</span>}
       <Button icon={<ExternalLink size={14} aria-hidden />} aria-label={tr(`Open ${label} in Windows`, `Abrir ${label} no Windows`)} onClick={() => attempt(() => api.openWindowsPage(page))}>{tr("Open", "Abrir")}</Button>
@@ -198,7 +198,6 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
             {windowsRow(tr("Game Mode", "Modo de Jogo"), tr("Gives the game priority over other programs", "Dá prioridade ao jogo sobre os outros programas"), windows?.game_mode, "game_mode")}
             {windowsRow(tr("GPU scheduling", "Agendamento de GPU"), tr("The graphics card manages its own memory", "A placa de vídeo cuida da própria memória"), windows?.gpu_scheduling, "graphics")}
             {windowsRow(tr("High performance", "Alto desempenho"), tr("The power plan that does not slow the processor down", "O plano de energia que não reduz o processador"), windows?.high_power, "power")}
-            {windowsRow(tr("Memory integrity", "Integridade da memória"), tr("It protects the PC and takes about 3% of the fps. Some anti-cheats ask for it", "Protege o PC e tira uns 3% do fps. Alguns antitrapaças pedem ela ligada"), windows?.memory_integrity, "memory_integrity")}
           </Group>
         </div>
       </div>

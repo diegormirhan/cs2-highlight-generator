@@ -146,6 +146,13 @@ pub fn chime(name: &str) -> bool {
     unsafe { PlaySoundW(windows::core::PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT).as_bool() }
 }
 
+/// Opens a page in the browser of the person.
+pub fn browse(page: &str) -> Res<()> {
+    let page = wide(page);
+    let done = unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), PCWSTR(page.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if done.0 as usize > 32 { Ok(()) } else { Err(tr!("Could not open the browser.", "Não consegui abrir o navegador.").into()) }
+}
+
 /// To the recycle bin.
 pub fn recycle(file: &Path) -> Res<()> {
     use windows::Win32::UI::Shell::*;

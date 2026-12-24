@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
 import { type Accounts, api, type ClipOptions, type Settings, type Tool } from "./api";
 import { keyName } from "./Clips";
-import { Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry } from "./ui";
+import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const SIZES: [string, string][] = [["1280x720", "720p"], ["1920x1080", "1080p"], ["2560x1440", "1440p"]];
@@ -33,7 +33,7 @@ export function ShortcutButton({ value, set }: { value: string; set: (v: string)
 const SERVICES: [keyof Accounts, string, string][] = [
   ["steam", "Steam", tr("Brings all your matches to the Stats tab", "Traz todas as suas partidas para a aba Stats")],
   ["ncs", "NCS", tr("Gives you 20 songs a day instead of 3", "Libera 20 músicas por dia, em vez de 3")],
-  ["youtube", "YouTube", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
+  ["youtube", "YouTube", tr("For YouTube Music and for posting on the site", "Para o YouTube Music e para postar pelo site")],
   ["youtube_dl", tr("YouTube for yt-dlp", "YouTube para yt-dlp"), tr("A separate account for yt-dlp, so YouTube won't refuse", "Uma conta separada para o yt-dlp, para o YouTube não recusar")],
   ["instagram", "Instagram", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
   ["tiktok", "TikTok", tr("To post the videos from the app", "Para postar os vídeos pelo app")],
@@ -58,6 +58,40 @@ function AccountsGroup() {
             : <Button look="primary" aria-label={tr(`Sign in to ${name}`, `Entrar na conta ${name}`)} disabled={!!busy} onClick={() => run(id, () => (id === "steam" ? api.refreshHistory() : api.signIn(id)))}>{tr("Sign in", "Entrar")}</Button>)}
         </Row>
       ))}
+    </Group>
+  );
+}
+
+/** The keys of the person's own project in Google Cloud, with which the app publishes on YouTube. */
+function YoutubeKeys() {
+  const [ready, setReady] = useState<boolean | null>(null);
+  const [id, setId] = useState("");
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState(false);
+  const notify = useNotify(), attempt = useTry();
+  useEffect(() => { attempt(() => api.youtube().then((y) => setReady(y.ready))); }, []);
+  const save = (newId: string, newSecret: string) => attempt(async () => {
+    setBusy(true);
+    try {
+      await api.youtubeKeys(newId, newSecret);
+      setReady(!!newId);
+      setId("");
+      setSecret("");
+      notify(newId ? tr("Keys saved. In a video, click Post > YouTube.", "Chaves salvas. Em um vídeo, clique em Postar > YouTube.") : tr("Keys removed.", "Chaves removidas."));
+    } finally { setBusy(false); }
+  });
+  return (
+    <Group title={tr("Publish on YouTube", "Publicar no YouTube")} note={ready ? undefined : tr(
+      "They come from console.cloud.google.com: turn on the YouTube Data API v3 and create an OAuth client of the type Desktop app. They stay only on this PC, encrypted by Windows.",
+      "Elas vêm de console.cloud.google.com: ative a YouTube Data API v3 e crie um cliente OAuth do tipo App para computador. Ficam só neste PC, cifradas pelo Windows.")}>
+      {ready && <Row label={tr("Keys of Google Cloud", "Chaves do Google Cloud")} hint={tr("Saved on this PC", "Salvas neste PC")}><Button disabled={busy} onClick={() => save("", "")}>{tr("Remove", "Remover")}</Button></Row>}
+      {ready === false && (
+        <form onSubmit={(e) => { e.preventDefault(); void save(id, secret); }}>
+          <label className="row"><span className="row-text">Client ID</span><input value={id} onChange={(e) => setId(e.target.value)} placeholder="….apps.googleusercontent.com" autoComplete="off" spellCheck={false} /></label>
+          <label className="row"><span className="row-text">Client Secret</span><input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="off" /></label>
+          <div className="row"><small className="row-text" role="status">{busy ? tr("Asking Google…", "Conferindo com o Google…") : ""}</small><Button type="submit" look="primary" disabled={busy || !id.trim() || !secret.trim()}>{tr("Save", "Salvar")}</Button></div>
+        </form>
+      )}
     </Group>
   );
 }
@@ -238,6 +272,18 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
     <div className="page settings-page">
       <header className="page-head"><h1>{tr("Settings", "Ajustes")}</h1></header>
       <p className="note">{tr("What belongs to one tab is in the Settings button at its top: matches, videos, clips, Replay Buffer and music.", "O que é de uma aba só fica no botão Ajustes no topo dela: partidas, vídeos, clipes, Replay Buffer e músicas.")}</p>
+      <Group title={tr("Appearance", "Aparência")}>
+        <Row label={tr("Theme", "Tema")} hint={s.theme === "auto" ? tr("Follows the Windows theme", "Segue o tema do Windows") : undefined}>
+          <Segmented label={tr("Theme", "Tema")} value={s.theme} set={(theme) => change({ theme })} options={[["auto", tr("Automatic", "Automático")], ["light", tr("Light", "Claro")], ["dark", tr("Dark", "Escuro")]]} />
+        </Row>
+        <Row label={tr("Color", "Cor")} hint={ACCENTS[s.accent]?.[0]}>
+          <div className="swatches" role="radiogroup" aria-label={tr("Color of the app", "Cor do app")}>
+            {Object.entries(ACCENTS).map(([key, [name, sample]]) => <button key={key} type="button" role="radio" aria-checked={key === s.accent} aria-label={name} title={name} style={{ background: sample }} onClick={() => change({ accent: key })} />)}
+          </div>
+        </Row>
+        <SwitchRow label="Liquid Glass" hint={tr("The app turns into glass, and what is behind it shows through", "O app vira vidro e deixa ver o que está atrás dele")} on={s.glass} set={(glass) => change({ glass })} />
+        <SwitchRow label={tr("Fewer animations", "Menos animações")} hint={tr("Takes less of the processor and of the graphics card", "Usa menos o processador e a placa de vídeo")} on={s.less_motion} set={(less_motion) => change({ less_motion })} />
+      </Group>
       <Group title={tr("Application", "Aplicativo")}>
         <Row label={tr("Language", "Idioma")} hint={s.language === "auto" ? tr("Follows the Windows language", "Segue o idioma do Windows") : undefined}>
           <Segmented label={tr("Language", "Idioma")} value={s.language} set={(language) => attempt(async () => {
@@ -245,9 +291,6 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
             await api.saveSettings({ ...s, language });
             location.reload();
           })} options={[["auto", tr("Automatic", "Automático")], ["en", "English"], ["pt", "Português"]]} />
-        </Row>
-        <Row label={tr("Theme", "Tema")} hint={s.theme === "auto" ? tr("Follows the Windows theme", "Segue o tema do Windows") : undefined}>
-          <Segmented label={tr("Theme", "Tema")} value={s.theme} set={(theme) => change({ theme })} options={[["auto", tr("Automatic", "Automático")], ["light", tr("Light", "Claro")], ["dark", tr("Dark", "Escuro")]]} />
         </Row>
         <Row label={tr("When closing the window", "Ao fechar a janela")} hint={s.tray ? tr("The app goes on running by the Windows clock. To end it, right-click the icon and choose Quit", "O app continua funcionando perto do relógio do Windows. Para encerrar, clique com o botão direito no ícone e escolha Sair") : tr("The app ends. The clips and the Discord status stop with it", "O app encerra. Os clipes e o status do Discord param junto")}>
           <Segmented label={tr("When closing the window", "Ao fechar a janela")} value={s.tray ? "tray" : "quit"} set={(v) => change({ tray: v === "tray" })} options={[["tray", tr("Go to the tray", "Ir para a bandeja")], ["quit", tr("Quit", "Fechar de vez")]]} />
@@ -262,6 +305,7 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
         </Row>
       </Group>
       <AccountsGroup />
+      <YoutubeKeys />
       <ToolsGroup />
       <Group title="Discord">
         <SwitchRow label={tr("Show the match in my status", "Mostrar a partida no meu status")} hint={tr("Menu, lobby, mode, map, score and kills, live. To show the lobby and tell Premier from Competitive, make your game details public in Steam's privacy settings", "Menu, lobby, modo, mapa, placar e kills, ao vivo. Para mostrar o lobby e separar Premier de Competitivo, deixe os detalhes de jogo públicos na privacidade da Steam")} on={s.clips.discord} set={(discord) => change({ clips: { ...s.clips, discord } })} />
