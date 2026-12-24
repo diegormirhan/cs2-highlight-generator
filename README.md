@@ -1,7 +1,7 @@
 <div align="center">
   <img src="src/icon.svg" width="132" alt="CS2 Highlights logo">
   <h1>CS2 Highlights</h1>
-  <p><strong>Turns your CS2 matches into videos ready for YouTube.</strong><br>
+  <p><strong>Turns your CS2 matches into videos and Shorts, ready to post.</strong><br>
   The app reads the demo, records the best plays with the game hidden and edits them to the beat of the music.</p>
   <p>
     <img src="https://img.shields.io/badge/Windows-10%20and%2011-e23a2e?style=flat-square" alt="Windows 10 and 11">
@@ -11,7 +11,7 @@
   </p>
   <p><a href="#what-it-does">What it does</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="#build">Build</a> · <a href="#questions">Questions</a></p>
   <br>
-  <img src="assets/readme/demo.webp" width="880" alt="The app in use: choosing the match, making the video, changing the thumbnail, watching it and seeing the statistics">
+  <img src="assets/readme/demo.webp" width="880" alt="The app in use: choosing the match, making the video, changing the thumbnail, making Shorts and seeing the statistics">
   <p><sub><a href="assets/readme/demo.mp4">Watch the video in high quality</a>. The matches and names are examples.</sub></p>
 </div>
 
@@ -30,12 +30,23 @@
 
 <table>
   <tr>
-    <td width="50%"><img src="assets/readme/video.webp" alt="Gives you everything to post"></td>
-    <td width="50%"><img src="assets/readme/clips.webp" alt="Records while you play"></td>
+    <td width="50%"><img src="assets/readme/thumbnails.webp" alt="Draws the thumbnails"></td>
+    <td width="50%"><img src="assets/readme/shorts.webp" alt="Makes the Shorts"></td>
   </tr>
   <tr>
-    <td valign="top"><strong>Gives you everything to post</strong><br>Thumbnails in many styles, title, description and tags. And vertical Shorts of the rounds you choose.</td>
+    <td valign="top"><strong>Draws the thumbnails</strong><br>More than 15 styles, with your player and your weapon, in the color you like. The title, description and tags come written.</td>
+    <td valign="top"><strong>Makes the Shorts</strong><br>Vertical videos of the rounds you choose, with thumbnails in 9:16. <strong>Post</strong> opens YouTube, Instagram or TikTok.</td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/readme/clips.webp" alt="Records while you play"></td>
+    <td width="50%"><img src="assets/readme/replay.webp" alt="Keeps the last minutes"></td>
+  </tr>
+  <tr>
     <td valign="top"><strong>Records while you play</strong><br>Multikills become clips by themselves in Competitive and Premier. F8 saves any play.</td>
+    <td valign="top"><strong>Keeps the last minutes</strong><br>Replay Buffer films the window of Discord, or of another app. F9 saves what just happened, with your voice if you want.</td>
   </tr>
 </table>
 
@@ -50,21 +61,25 @@
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td width="50%"><img src="assets/readme/music.webp" alt="Finds the music"></td>
+    <td width="50%"><img src="assets/readme/optimize.webp" alt="Prepares the PC"></td>
+  </tr>
+  <tr>
+    <td valign="top"><strong>Finds the music</strong><br>Listen on YouTube Music or NCS and use the song with one click, or paste a link to get it in MP3 or MP4.</td>
+    <td valign="top"><strong>Prepares the PC</strong><br>Shows how busy the PC is and what holds your FPS, and frees memory and disk. It never touches CS2.</td>
+  </tr>
+</table>
+
 And also:
 
-- **Synced music:** the app listens to the song before recording. The best round lands on the drop, and the kills and cuts fall on the beat.
-- **Replay Buffer:** records the window of Discord, or of another app, while it is open. F9 saves the last minutes, with your voice if you want.
-- **Optimization:** shows how busy the PC is and frees memory and disk before you play. It never touches CS2.
-- **Cameras of a movie:** dives, orbits, the path of the bullet, split screen and more, in most rounds by themselves or in as many as you ask.
-- **Music inside the app:** listen on YouTube Music or NCS and put the song in the video with one click.
-- **Music downloads:** paste a link and get an MP3 or MP4 in the quality you want, with [yt-dlp](https://github.com/yt-dlp/yt-dlp).
-- **Favorite matches:** star the ones you want to find quickly.
-- **Victim's view:** after a multikill, the camera of the players you killed.
+- **Synced music:** the best round lands on the drop, and the kills and cuts fall on the beat.
+- **Cameras of a movie:** dives, orbits, the path of the bullet, the victim's view, split screen and more.
 - **Compilation:** the best plays of several matches in a single video.
-- **4:3 stretched:** the picture looks the way you play.
-- **Discord status:** menu, lobby, mode (Premier, Competitive, Deathmatch, Workshop…), map, score and kills, live.
-- **Updates inside the app:** when it opens, it tells you if there is a new version here on GitHub. You decide whether to install it.
-- **English and Portuguese:** it follows the Windows language, and you can change it in the settings.
+- **Your folders:** choose where the videos, songs and clips go, and the files you have move along.
+- **Discord status:** map, score and kills, live.
+- **English and Portuguese**, with the updates inside the app.
 
 ## Install
 
@@ -77,7 +92,7 @@ You need Windows 10 or 11, Steam open and CS2 installed. FFmpeg, HLAE and DemoTo
 
 1. In **Matches**, choose a downloaded match or download one from the history.
 2. Select the rounds, choose the music and click **Make the video**.
-3. In **Videos**, choose the thumbnail, copy the texts and click **Post to YouTube**.
+3. In **Videos**, choose the thumbnail, copy the texts and click **Post**.
 
 The videos are saved in `Videos\CS2 Highlights`.
 
@@ -139,4 +154,4 @@ An update of the game can break HLAE until a new version comes out. Download the
 ## License
 
 The code is [GPL v3](LICENSE). The licenses of what it uses are in [CREDITS.txt](CREDITS.txt).
-The images of the game belong to Valve. This project is not affiliated with Valve, HLTV, YouTube or NCS.
+The images of the game belong to Valve. This project is not affiliated with Valve, HLTV, YouTube, Instagram, TikTok, Spotify, Discord or NCS.

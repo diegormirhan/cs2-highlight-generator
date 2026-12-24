@@ -253,7 +253,7 @@ at the time of the build (`build.rs`); without `origin`, the app does not look.
 To publish: raise `version` in `src-tauri\Cargo.toml` (the only one that counts), run the build and create a release with the tag `v<version>`, the installer
 from `releases\v<version>` and the text of `notes.txt`. Do not change the name of the installer.
 
-**Accounts:** Settings > Accounts signs in to Steam, NCS and YouTube on the page of each one (`accounts.rs`); the session stays only in the WebView2 of this PC.
+**Accounts:** Settings > Accounts signs in to Steam, NCS, YouTube, Instagram and TikTok on the page of each one (`accounts.rs`); the session stays only in the WebView2 of this PC.
 The exception is yt-dlp, which only takes a session from a file: **YouTube for yt-dlp** signs in to another account in a private window, so the first one stays as it is, and keeps its cookies in `youtube_cookies.txt`.
 Without it, the session of the YouTube account is lent for each download (`youtube_cookies_conta.txt`). Signing out deletes the file. Never read cookies on the main thread (a command without `async`): the app freezes.
 
@@ -283,6 +283,8 @@ dark. The `target` of Vite has to be `chrome123` or newer; below that the colors
 **Videos:** Videos and Shorts sub-tabs. Deleting, one or several, sends them to the Recycle Bin and leaves the separate clips. **Make Shorts** (`pipeline::reel`) lists the rounds that still
 have clips, for the person to choose, and uses them without opening CS2. It needs the demo: the `.json` beside the video tells which one; in older ones, the date and map of the folder.
 The description is the name of the song, with the credit NCS asks for, and the hashtags.
+**Post** opens the upload page of YouTube, Instagram or TikTok in a window of the app (`open_upload`) and copies the address of the video; the person posts. Instagram has no page for it: its button Create does.
+These windows need `disable_drag_drop_handler`, or Tauri keeps the files dropped there and the site never sees them.
 
 **Fonts in the title:** select a part and choose it in **Font**. They are Unicode letters: they stay the same when pasted on YouTube, and
 each one counts as 2 of the 100 characters.
@@ -293,6 +295,8 @@ photographs them at the shot, without particles, together with `playersMatte`, w
 In a compilation of different maps seven more come in, with 2 or 3 maps mixed (`blend` in `thumbs.ts`) and the kills above the number of matches.
 The pictures come from the folder of each match (`places` in `pipeline.rs`), and the recording takes at least one per match. With more than 2 matches, the person chooses the maps on the video's screen.
 "One player per map" needs the picture of the player in all the chosen ones; "Player in the number", a total of two digits.
+A Short has the same styles in 9:16 (1080x1920), drawn when its page opens: `TALL` in `thumbs.ts` has the ones whose text goes to another place, and the others only follow the size of the picture (`W`, `H`).
+They are its own (`short_2-thumb_01_…`), while the videos of a run share theirs (`thumb_01_…`), and leave with it. The bottom stays free of text that matters: the sites write over it.
 The styles follow the CS2 highlights channels. The colors can be changed in any video. The round of the background, only while the app is not closed
 after the recording.
 
