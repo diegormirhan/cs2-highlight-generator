@@ -34,7 +34,7 @@ Both texts are written side by side, where they are used, so none can be missing
 Changing the language saves the settings and loads the page again; the interface asks the engine (`language`) before drawing anything.
 Never compare a translated text: the name of a font (`FONTS`), a thumbnail style or a clip (`FACA`, `Clipe`) is an id, with its text elsewhere.
 
-Some names on disk are still in Portuguese, because the data of who already uses the app has them: `meus_highlights.mp4`, `meu_pov`, `musicas`…
+Some names on disk are still in Portuguese, because the data of who already uses the app has them: `meus_highlights.mp4`, `meu_pov`…
 Do not rename them without bringing the old files along.
 
 ## Folders
@@ -74,6 +74,7 @@ src-tauri/src/         engine
   effects.rs which rounds get a big effect, and what the last videos had
   music.rs   listens to the song (beats, sections, drops, hits) and decides the order, the cuts and the time of the clips
   downloads.rs  Download music tab: yt-dlp, one queue, MP3 or MP4
+  folders.rs  takes the files along when a folder changes
   tools.rs   dependencies: which programs the PC has and how to install the others
   pipeline.rs, library.rs, config.rs, lang.rs, lib.rs (commands of the interface)
 src-tauri/vendor/      Rust core of demoparser (MIT)
@@ -92,7 +93,7 @@ Everything is in `%APPDATA%\CS2HighlightGenerator`, created the first time the a
 | `videos_salvos.json` | List of videos with title, description and tags. |
 | `partidas_<steamid>.json`, `historico\`, `stats\` | History and numbers of the matches. |
 | `efeitos_usados.json` | The effects of the last videos and Shorts, for the next one to differ. |
-| `musicas\`, `clips\`, `app.log` | Downloaded songs, clips still to be saved and the log. |
+| `clips\`, `app.log` | Clips still to be saved and the log. |
 | `replay\` | The last minutes of the Replay Buffer. Emptied when the app opens and when the buffer is turned off. |
 | `capas\` | A small frame of each Short and clip, for the lists. Never put a `<video>` in a list: it opens each whole file and freezes the app. |
 
@@ -198,7 +199,7 @@ The name of the file, `Artist - Song`, is the credit in the description. YouTube
 When testing, few downloads and no scripts over its pages: that is what makes it refuse.
 
 **NCS** (same panel) shows the lists of NCS. You listen and click **Use**; the song goes into the video and the credit NCS asks for goes to the description by itself.
-The files are in `%APPDATA%\CS2HighlightGenerator\musicas`, each with its credit in a `.txt`. The NCS terms do not let a program download by itself: the button is the one of the site.
+The files go to `download_dir`, with the other downloads, each with its credit in a `.txt` beside it (up to 2.6.0 they were in `musicas`, in the data folder: `songs::bring` moves them when the app opens). The NCS terms do not let a program download by itself: the button is the one of the site.
 Without an account, NCS allows 3 songs a day; with **Sign in to NCS**, 20. The sign-in stays in the app.
 
 **Picture:** CS2 records in 4:3 as tall as the video (1920x1440 for 1440p) and the video is stretched to 16:9, with 150% saturation. Both are in the settings.
@@ -220,7 +221,6 @@ written when the match ends, the game closes or the waiting clips pass 1 GB. The
 come from Game State Integration, Valve's official feature: the app only writes `gamestate_integration_cs2highlights.cfg` in the
 game's `cfg` folder and does not touch its process. After turning it on, reopen CS2 once. Closing the window
 leaves the app by the clock (to end it, use **Quit** on its icon) or ends it, as set in **Settings > Application**.
-When the folder of the clips changes, the app asks whether the ones already saved come along (`relocate`); to another disk, each original leaves only after its copy is whole.
 
 **Replay Buffer** (`replay.rs`): while on (off by default, and it stays as left), films the window of the chosen app, Discord at first, whenever it is open and
 not minimized; never the screen. The picture is always 16:9, with the window in the middle (`clips::camera`; resized, it starts again to stay there). **Preview** films it apart, in small JPEGs, only while open. The recorder is the one of the clips (`Film` says what changes), with the
@@ -256,6 +256,10 @@ from `releases\v<version>` and the text of `notes.txt`. Do not change the name o
 **Accounts:** Settings > Accounts signs in to Steam, NCS and YouTube on the page of each one (`accounts.rs`); the session stays only in the WebView2 of this PC.
 The exception is yt-dlp, which only takes a session from a file: **YouTube for yt-dlp** signs in to another account in a private window, so the first one stays as it is, and keeps its cookies in `youtube_cookies.txt`.
 Without it, the session of the YouTube account is lent for each download (`youtube_cookies_conta.txt`). Signing out deletes the file. Never read cookies on the main thread (a command without `async`): the app freezes.
+
+**Changing a folder** (`folders.rs`, `useFolders`), of the videos, songs, clips or replays: after a warning with how many files, all that the app keeps in the old one goes along, and the list of videos and the chosen song follow.
+Only what is of the app: the folders of the matches by their name, clips and replays by theirs, and the MP3, MP4 and credits of the folder of songs. To another disk, each original leaves only after its copy is whole; nothing is written over.
+Not while something is recorded or downloaded. Canceling the warning leaves the folder as it was.
 
 **Settings:** the Settings tab has only what is general (application, Discord, accounts, dependencies, programs). What belongs to one tab is in the **Settings** button at its top
 (`Options` in `ui.tsx`, a panel beside the page): `VideoSettings` in Matches, a match and Videos, `ClipSettings` in Clips.
