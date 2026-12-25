@@ -14,7 +14,7 @@ export type Settings = {
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
   replay: ReplayOptions;
   optimize: OptimizeOptions;
-  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
+  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; zoom: number; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
 };
 export type ClipOptions = {
   on: boolean; auto: string[]; before: number; after: number; key: string; chime: string; length: number; height: number; fps: number; mbps: number;
@@ -31,10 +31,9 @@ export type Load = {
   cpu: number; ghz: number | null; gpu: number | null; vram_used: number | null; vram_total: number | null; ram_used: number; ram_total: number; gpu_temp: number | null;
   peak: { cpu: number; gpu: number | null; ram_used: number; vram_used: number | null; gpu_temp: number | null; seconds: number; gpu_mean: number } | null;
 };
-export type OldFile = { path: string; name: string; kind: "clip" | "replay" | "take"; bytes: number; date: number };
 /** What holds the fps back. `video`: the setting, its level and the % of fps it costs. */
 export type Fps = { cpu: string; ram: { sticks: number; speed: number; slow: boolean } | null; video: ["vsync" | "msaa" | "shadows" | "particles" | "textures", number, number][] | null };
-export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; overclock: boolean | null; cpu_overclock: boolean };
+export type WindowsStatus = { game_mode: boolean | null; gpu_scheduling: boolean | null; high_power: boolean | null; overclock: "off" | "on" | "taken" | null; cpu_overclock: boolean };
 export type WeaponStats = { kills: number; headshots: number; damage: number; shots: number; hits: number };
 export type MatchStats = { rating?: number | null; swing: number;
   name: string; map: string; date: number; score: [number, number]; premier: [number, number] | null;
@@ -149,6 +148,7 @@ export const api = {
   cover: (video: string) => invoke<ArrayBuffer>("cover", { video }),
   image: (path: string) => invoke<ArrayBuffer>("image", { path }),
   glass: (on: boolean, dark: boolean) => invoke<boolean>("glass", { on, dark }),
+  zoom: (percent: number) => invoke<void>("zoom", { percent }),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   open: (path: string) => invoke<void>("open", { path }),
   accounts: () => invoke<Accounts>("accounts"),
@@ -180,8 +180,6 @@ export const api = {
   cleanTemp: () => invoke<{ freed: number; skipped: number }>("clean_temp"),
   binSize: () => invoke<{ bytes: number; count: number }>("bin_size"),
   emptyBin: () => invoke<void>("empty_bin"),
-  oldFiles: () => invoke<OldFile[]>("old_files"),
-  deleteOld: (paths: string[]) => invoke<{ freed: number }>("delete_old", { paths }),
   windowsStatus: () => invoke<WindowsStatus>("windows_status"),
   openWindowsPage: (page: "game_mode" | "graphics" | "power" | "cpu_overclock") => invoke<void>("open_windows_page", { page }),
 };
@@ -193,12 +191,12 @@ export const isShort = (path: string) => /^short(_\d+)?\.mp4$/.test(baseName(pat
 export const isHighlights = (path: string) => baseName(path).startsWith("meus_highlights");
 export const parentName = (path: string) => path.split(/[\\/]/).at(-2) ?? "";
 
-export function when(ms: number) {
+export function day(ms: number) {
   const d = new Date(ms), now = new Date();
   const days = Math.round((new Date(now.toDateString()).getTime() - new Date(d.toDateString()).getTime()) / 864e5);
-  const time = d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
-  if (days === 0) return tr(`Today, ${time}`, `Hoje, ${time}`);
-  if (days === 1) return tr(`Yesterday, ${time}`, `Ontem, ${time}`);
-  const year = d.getFullYear() === now.getFullYear() ? undefined : "numeric";
-  return `${d.toLocaleDateString(locale, { day: "numeric", month: "long", year })}, ${time}`;
+  if (days === 0) return tr("Today", "Hoje");
+  if (days === 1) return tr("Yesterday", "Ontem");
+  return d.toLocaleDateString(locale, { day: "numeric", month: "long", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
 }
+export const time = (ms: number) => new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+export const when = (ms: number) => `${day(ms)}, ${time(ms)}`;

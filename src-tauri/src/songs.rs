@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{DownloadEvent, WebviewBuilder};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Rect, Url, WebviewUrl};
 
 const AUDIO: [&str; 5] = ["mp3", "wav", "m4a", "flac", "ogg"];
 /// What has no use here: casting to a TV and the offers of the paid plan.
@@ -72,13 +72,13 @@ fn ncs_credit(file: &Path, url: &str) -> String {
     format!("Song: {song}\nMusic provided by NoCopyrightSounds\nFree Download/Stream: https://ncs.io/{id}\n@nocopyrightsounds #ncs")
 }
 
-/// Place of the site in the window, in CSS pixels.
+/// Place of the site in the window, in pixels of the screen: the ones of the page change with its zoom.
 #[derive(Clone, Copy, Deserialize)]
 pub struct Area { x: f64, y: f64, w: f64, h: f64 }
 
 impl Area {
     fn rect(self) -> Rect {
-        Rect { position: LogicalPosition::new(self.x, self.y).into(), size: LogicalSize::new(self.w, self.h).into() }
+        Rect { position: PhysicalPosition::new(self.x, self.y).into(), size: PhysicalSize::new(self.w, self.h).into() }
     }
 }
 

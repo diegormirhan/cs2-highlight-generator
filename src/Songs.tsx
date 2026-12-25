@@ -24,8 +24,8 @@ export function Songs({ open, close, choose }: { open: boolean; close: () => voi
   const area = useRef<HTMLDivElement>(null);
   const notify = useNotify(), attempt = useTry();
   const place = () => {
-    const r = area.current!.getBoundingClientRect();
-    return { x: r.x, y: r.y, w: r.width, h: r.height };
+    const r = area.current!.getBoundingClientRect(), k = devicePixelRatio; // it has the zoom of the page too
+    return { x: r.x * k, y: r.y * k, w: r.width * k, h: r.height * k };
   };
 
   const done = (file: string) => {

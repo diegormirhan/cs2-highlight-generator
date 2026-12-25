@@ -1,7 +1,7 @@
 // The user's numbers in one page: every match Steam lists, with what only the demos of this PC tell and the totals of the account.
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDownToLine, RefreshCw, X } from "lucide-react";
+import { ArrowDownToLine, ClockArrowRight, RefreshCw, X } from "lucide-react";
 import { api, type Career, type MatchStats, type Past, type WeaponStats } from "./api";
 import { Bubbles, Columns, Evolution, Meter, Num, Ring, Spark } from "./charts";
 import { MapTile } from "./Matches";
@@ -34,7 +34,7 @@ function add(list: MatchStats[]): Sum {
 const tier = (n: number) => ["#b1c3d9", "#5e98d7", "#4b69ff", "#8847ff", "#d32ce6", "#eb4b4b", "#ffd700"][Math.min(6, Math.floor(n / 5000))];
 
 const result = (m: { score: [number, number] }) => Math.sign(m.score[0] - m.score[1]);
-const RESULT = { "1": [tr("W", "V"), tr("Win", "Vitória")], "0": [tr("D", "E"), tr("Draw", "Empate")], "-1": [tr("L", "D"), tr("Loss", "Derrota")] } as Record<string, [string, string]>;
+const RESULT = { "1": [tr("W", "V"), tr("Win", "Vitória"), "won"], "0": [tr("D", "E"), tr("Draw", "Empate"), ""], "-1": [tr("L", "D"), tr("Loss", "Derrota"), "lost"] } as Record<string, [string, string, string]>; // the last one is the class
 
 const Cell = ({ label, value, note }: { label: string; value: string; note?: ReactNode }) => (
   <div className="stat"><dt>{label}</dt><dd>{value}</dd>{note && <small>{note}</small>}</div>
@@ -120,8 +120,9 @@ function Cards({ list, premier }: { list: Past[]; premier: { rating: number; win
           <strong><Num value={share(list, 1)} format={part} /></strong>
           <small>{num(list.filter((m) => result(m) === 1).length)} {tr("of", "de")} {num(list.length)}</small>
         </Ring>
-        <div className="form" aria-label={tr("Last 5 matches", "Últimas 5 partidas")}>
-          {list.slice(-5).map((m) => <span key={m.date} className={RESULT[result(m)][0]} title={`${m.map}, ${m.score.join(" : ")}`} aria-label={RESULT[result(m)][1]}>{RESULT[result(m)][0]}</span>)}
+        <div className="form" aria-label={tr("Last 5 matches, most recent first", "Últimas 5 partidas, da mais recente para a mais antiga")}>
+          <span title={tr("Most recent first", "Da mais recente para a mais antiga")}><ClockArrowRight size={16} aria-hidden /></span>
+          {list.slice(-5).reverse().map((m) => <b key={m.date} className={RESULT[result(m)][2]} title={`${m.map}, ${m.score.join(" : ")}`} aria-label={RESULT[result(m)][1]}>{RESULT[result(m)][0]}</b>)}
         </div>
       </section>
     </div>
@@ -140,7 +141,7 @@ function Over({ list }: { list: Past[] }) {
           baseLabel={id === "rating" ? tr("1.00, the HLTV average", "1,00, a média da HLTV") : tr(`Your average, ${metric.say(base)}`, `Sua média, ${metric.say(base)}`)} tip={(i) => {
             const m = list[i];
             return <>
-              <strong>{m.map} <b className={`score ${RESULT[result(m)][0]}`}>{m.score.join(" : ")}</b></strong>
+              <strong>{m.map} <b className={`score ${RESULT[result(m)][2]}`}>{m.score.join(" : ")}</b></strong>
               <span>{m.kills} / {m.deaths} / {m.assists} · {day(m.date)}</span>
               {metric.single && <span>{metric.name} <b>{metric.say(metric.of([m]))}</b>{id === "rating" && !m.rating && tr(" estimated", " estimado")}</span>}
               {line[i] !== null && <span>{tr("Last 20", "Últimas 20")} <b>{metric.say(line[i]!)}</b></span>}
@@ -273,7 +274,7 @@ function List({ list }: { list: Past[] }) {
           <tbody>{list.slice().reverse().slice(0, shown).map((m) => (
             <tr key={m.date}>
               <td><span className="map-cell"><MapTile map={m.map} />{m.map}<small>{m.premier ? "Premier" : tr("Competitive", "Competitivo")}</small></span></td>
-              <td><b className={`score ${RESULT[result(m)][0]}`} title={RESULT[result(m)][1]}>{m.score.join(" : ")}</b></td>
+              <td><b className={`score ${RESULT[result(m)][2]}`} title={RESULT[result(m)][1]}>{m.score.join(" : ")}</b></td>
               <td>{m.kills} / {m.deaths} / {m.assists}</td><td>{m.hs}%</td><td>{num(rating([m]), 2)}</td><td>{day(m.date)}</td>
             </tr>
           ))}</tbody>

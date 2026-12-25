@@ -2,7 +2,6 @@
 //! how busy it is. The process of the CS2 the person opened is never opened, trimmed or changed.
 use crate::config::{app_dir, base, err, Res, Settings};
 use crate::{cams, clips, win};
-use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs;
@@ -35,6 +34,7 @@ pub struct OptimizeOptions {
 static GAME: AtomicU32 = AtomicU32::new(0); // the CS2 the person opened; 0 = closed
 static NEW_MATCH: AtomicBool = AtomicBool::new(false);
 static WATCHED: AtomicBool = AtomicBool::new(false); // the tab is open
+static CHANGED: AtomicBool = AtomicBool::new(false); // the settings were saved
 
 /// Told by `clips::work`. Only takes note: the work is done on the thread of `run`.
 pub fn game(pid: Option<u32>) {
@@ -50,6 +50,11 @@ pub fn watch(on: bool) {
     WATCHED.store(on, Relaxed);
 }
 
+/// The settings were saved: with CS2 open, what was turned on or off changes at once.
+pub fn changed() {
+    CHANGED.store(true, Relaxed);
+}
+
 /// The app is ending: leaves the PC as it was.
 pub fn leave() {
     calm(false);
@@ -58,29 +63,28 @@ pub fn leave() {
 
 pub fn run(handle: AppHandle, log: fn(&str)) {
     std::thread::spawn(move || {
-        let (mut was, mut sensors, mut peak, mut said, mut seen) = (0, None::<Sensors>, None::<Peak>, false, true);
+        let (mut was, mut wanted, mut sensors, mut peak, mut said, mut seen) = (0, false, None::<Sensors>, None::<Peak>, false, true);
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let now = GAME.load(Relaxed);
             if NEW_MATCH.swap(false, Relaxed) {
                 peak = None;
             }
-            if now != was {
-                was = now;
-                if now != 0 {
-                    peak = None;
-                    cams::forget();
-                    let o = Settings::load().optimize;
-                    if o.calm_others { calm(true) }
-                    if o.overclock {
-                        log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
-                    }
-                } else {
-                    calm(false);
-                }
+            if now != was && now != 0 {
+                peak = None;
+                cams::forget();
             }
+            if CHANGED.swap(false, Relaxed) | (now != was) {
+                let o = if now == 0 { OptimizeOptions::default() } else { Settings::load().optimize };
+                calm(o.calm_others);
+                if o.overclock && !wanted {
+                    log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
+                }
+                wanted = o.overclock;
+            }
+            was = now;
             // Every second until it works: also after the app died in the middle of a match.
-            if now == 0 {
+            if !wanted {
                 let done = overclock(false);
                 if let Some(e) = done.as_ref().err().filter(|_| !said) { log(e) }
                 said = done.is_err();
@@ -393,64 +397,10 @@ pub fn empty_bin() -> Res<()> {
     unsafe { SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) }.map_err(err)
 }
 
-#[derive(Serialize)]
-pub struct Old {
-    path: PathBuf,
-    name: String,
-    kind: &'static str, // clip | replay | take
-    bytes: u64,
-    date: i64, // ms
-}
-
-fn size(path: &Path) -> u64 {
-    let Ok(m) = path.symlink_metadata() else { return 0 };
-    if m.is_dir() { fs::read_dir(path).into_iter().flatten().flatten().map(|e| size(&e.path())).sum() } else { m.len() }
-}
-
-/// Clips, replays and the takes a recording left behind, newest first. `recording`: the takes are in use.
-pub fn old_files(s: &Settings, recording: bool) -> Vec<Old> {
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let inside = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
-    let folders = |dir: &Path| inside(dir).into_iter().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect::<Vec<_>>();
-    let item = |path: PathBuf, name: String, kind| {
-        let date = path.metadata().and_then(|m| m.modified()).map_or(0, |t| DateTime::<Local>::from(t).timestamp_millis());
-        Old { name, kind, bytes: size(&path), date, path }
-    };
-    let mut out: Vec<Old> = clips::list(s).into_iter().map(|c| { let n = name(&c.path); item(c.path, n, "clip") }).collect();
-    // only the ones the app made: the folder may be any one of the person's
-    out.extend(crate::replay::list(&crate::replay::folder(s)).into_iter().map(|r| { let n = name(&r.path); item(r.path, n, "replay") }));
-    if !recording {
-        for home in folders(Path::new(&s.output_dir)) {
-            let takes = folders(&home).into_iter().flat_map(|d| if name(&d).starts_with(".take_") { vec![d] } else { folders(&d) });
-            out.extend(takes.filter(|d| name(d).starts_with(".take_")).map(|d| { let n = format!("{} · {}", name(&home), &name(&d)[6..]); item(d, n, "take") }));
-        }
-    }
-    out.sort_by_key(|o| std::cmp::Reverse(o.date));
-    out
-}
-
-/// The ones of `paths`, which all have to be in `listed`.
-fn chosen(listed: Vec<Old>, paths: &[PathBuf]) -> Res<Vec<Old>> {
-    if !paths.iter().all(|p| listed.iter().any(|o| o.path == *p)) {
-        return Err(tr!("That file is not one of the old recordings.", "Esse arquivo não é uma das gravações antigas.").into());
-    }
-    Ok(listed.into_iter().filter(|o| paths.contains(&o.path)).collect())
-}
-
-/// To the Recycle Bin: the space only comes back when it is emptied.
-pub fn delete_old(s: &Settings, recording: bool, paths: &[PathBuf]) -> Res<Freed> {
-    let mut freed = 0;
-    for o in chosen(old_files(s, recording), paths)? {
-        win::recycle(&o.path)?;
-        freed += o.bytes;
-    }
-    Ok(Freed { freed })
-}
-
 // ---------- Windows ----------
 
 #[derive(Debug, Serialize)]
-pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, overclock: Option<bool>, cpu_overclock: bool }
+pub struct Status { game_mode: Option<bool>, gpu_scheduling: Option<bool>, high_power: Option<bool>, overclock: Option<&'static str>, cpu_overclock: bool }
 
 /// Only reads. None: Windows keeps nothing about it.
 pub fn windows_status() -> Status {
@@ -460,7 +410,8 @@ pub fn windows_status() -> Status {
         game_mode: read(HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled").map(|v| v != 0),
         gpu_scheduling: read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode").map(|v| v == 2),
         high_power: power_plan().map(|p| [0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c, 0xe9a42b02_d5df_448d_aa00_03f14749eb61].contains(&p)), // High and Ultimate performance
-        overclock: tuner().map(|c| unsafe { asks(c.auto, 7, None) }),
+        // "taken": a tuning that is not ours, and `overclock` leaves it as it is
+        overclock: tuner().map(|c| if app_dir().join("overclock").is_file() { "on" } else if unsafe { asks(c.tuning, 4, Some(c.gpu)) } { "off" } else { "taken" }),
         cpu_overclock: amd_software().is_some(),
     }
 }
@@ -727,30 +678,6 @@ mod tests {
     fn real_card() {
         let c = tuner().expect("no AMD card with the automatic overclock");
         unsafe { eprintln!("as from the factory: {}, overclocked: {}", asks(c.tuning, 4, Some(c.gpu)), asks(c.auto, 7, None)) }
-    }
-
-    #[test]
-    fn deletes_only_what_it_lists() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Settings { output_dir: d.path().to_string_lossy().into(), ..Default::default() };
-        let game = d.path().join("2026-01-02_Mirage");
-        fs::create_dir_all(game.join("meu_pov/.take_r01/take0000")).unwrap();
-        fs::create_dir_all(d.path().join("Clips")).unwrap();
-        fs::create_dir_all(d.path().join("Replays")).unwrap();
-        let clip = d.path().join("Clips/2026-01-02_10-20-30_Mirage_4K.mp4");
-        let (replay, take, video) = (d.path().join("Replays/Replay_2026-01-02_10-20-30_Discord_5m00s.mp4"), game.join("meu_pov").join(".take_r01"), game.join("meus_highlights.mp4"));
-        for f in [&clip, &replay, &video, &take.join("take0000/video.mp4"), &d.path().join("Clips/mine.mp4"), &d.path().join("Replays/holiday.mp4")] {
-            fs::write(f, "123").unwrap();
-        }
-        let mut kinds: Vec<_> = old_files(&s, false).iter().map(|o| (o.kind, o.bytes)).collect();
-        kinds.sort();
-        assert_eq!(kinds, [("clip", 3), ("replay", 3), ("take", 3)]);
-        assert!(old_files(&s, true).iter().all(|o| o.kind != "take"));
-        assert_eq!(chosen(old_files(&s, false), &[replay.clone(), take.clone()]).unwrap().len(), 2);
-        for bad in [video, d.path().join("Clips/mine.mp4"), d.path().join("Replays/holiday.mp4"), game] {
-            assert!(chosen(old_files(&s, false), &[replay.clone(), bad]).is_err());
-        }
-        assert!(chosen(old_files(&s, true), &[take]).is_err());
     }
 
     #[test]

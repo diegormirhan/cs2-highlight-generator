@@ -84,6 +84,7 @@ pub struct Settings {
     pub theme: String, // "auto" (as Windows) | "light" | "dark"
     pub accent: String, // color of the app: a key of ACCENTS in ui.tsx
     pub glass: bool, // Liquid Glass (glass.ts)
+    pub zoom: u32, // of the whole app, in percent: one of ZOOMS in ui.tsx
     pub youtube_privacy: String, // of the last video published: private | unlisted | public
     pub less_motion: bool, // no animations in the app
     pub tray: bool, // closing the window leaves the app by the clock; false = the app ends
@@ -161,6 +162,7 @@ impl Default for Settings {
             theme: "auto".into(),
             accent: "orange".into(),
             glass: false,
+            zoom: 100,
             youtube_privacy: "private".into(),
             less_motion: false,
             tray: true,
@@ -199,6 +201,9 @@ impl Settings {
         }
         if !["light", "dark"].contains(&s.theme.as_str()) {
             s.theme = "auto".into();
+        }
+        if !(80..=150).contains(&s.zoom) {
+            s.zoom = 100; // so small or so large that the setting could not be reached again
         }
         s
     }
@@ -279,6 +284,7 @@ mod tests {
         assert!(s.replay == Default::default() && !s.replay.on);
         let s = Settings::parse(r#"{"fps": 30, "replay": {"on": true, "minutes": 15}}"#);
         assert_eq!((s.fps, s.replay.on, s.replay.minutes, s.replay.app.as_str()), (30, true, 15, "Discord.exe"));
+        assert_eq!([r#"{"zoom": 125}"#, r#"{"zoom": 9000}"#, r#"{"zoom": -1}"#, "{}"].map(|t| Settings::parse(t).zoom), [125, 100, 100, 100]);
         assert_eq!(Settings { width: 2560, height: 1440, ..s.clone() }.record_size(), (1920, 1440));
     }
 }

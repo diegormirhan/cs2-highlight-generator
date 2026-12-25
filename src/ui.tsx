@@ -4,7 +4,7 @@ import { Check, ChevronRight, ChevronsUpDown, Copy, Minus, Plus, Settings as Gea
 import { motion, type Transition } from "motion/react";
 import { AlertDialog, Dialog, Select as RSelect, Slider as RSlider, Switch as RSwitch } from "radix-ui";
 import { type ButtonHTMLAttributes, createContext, type ReactNode, useContext, useEffect, useId, useState } from "react";
-import { api } from "./api";
+import { api, day } from "./api";
 import { locale, tr } from "./i18n";
 
 export const spring: Transition = { type: "spring", bounce: 0, duration: 0.35 };
@@ -138,14 +138,20 @@ export const Row = ({ label, hint, children }: { label: string; hint?: string; c
   </div>
 );
 
+/** Title of a day in a list sorted by date: shows up where the day changes. */
+export const Day = ({ of, after }: { of: number; after?: number }) => (after !== undefined && day(of) === day(after) ? null : <h2 className="day">{day(of)}</h2>);
+
+/** Sizes of the whole app, in percent. */
+export const ZOOMS = [80, 90, 100, 110, 125, 150];
+
 /** The colors of the app; what each one changes is in styles.css, by `data-accent`. */
 export const ACCENTS: Record<string, [name: string, sample: string]> = {
   orange: [tr("Orange", "Laranja"), "#ff9f0a"], yellow: [tr("Yellow", "Amarelo"), "#ffd60a"], green: [tr("Green", "Verde"), "#34d27b"], cyan: [tr("Cyan", "Ciano"), "#35cfe0"],
   blue: [tr("Blue", "Azul"), "#4aa8ff"], purple: [tr("Purple", "Roxo"), "#b18cff"], pink: [tr("Pink", "Rosa"), "#ff7eb6"], gray: [tr("Gray", "Cinza"), "#c7c7cf"],
 };
 
-export const SwitchRow = ({ label, hint, on, set }: { label: string; hint?: string; on: boolean; set: (v: boolean) => void }) => (
-  <Row label={label} hint={hint}><Switch on={on} set={set} label={label} /></Row>
+export const SwitchRow = ({ label, hint, on, set, disabled }: { label: string; hint?: string; on: boolean; set: (v: boolean) => void; disabled?: boolean }) => (
+  <Row label={label} hint={hint}><Switch on={on} set={set} label={label} disabled={disabled} /></Row>
 );
 
 export function PathRow({ label, value, set, file, empty, clear = tr("Automatic", "Automático") }: {

@@ -20,7 +20,7 @@ import { Skins } from "./Skins";
 import { Stats } from "./Stats";
 import "./styles.css";
 import { makeThumbs } from "./thumbs";
-import { ACCENTS, Button, Confirm, type Note, Notify, spring } from "./ui";
+import { ACCENTS, Button, Confirm, type Note, Notify, spring, ZOOMS } from "./ui";
 import { showShorts, VideoPage, Videos } from "./Videos";
 import { locale, tr } from "./i18n";
 
@@ -38,13 +38,14 @@ const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
-const paint = ({ theme, accent, glass: liquid, less_motion }: Settings) => {
+const paint = ({ theme, accent, glass: liquid, less_motion, zoom }: Settings) => {
   const root = document.documentElement;
   root.style.colorScheme = theme === "auto" ? "light dark" : theme;
   win.setTheme(theme === "auto" ? null : theme).catch(() => {});
   if (accent !== "orange" && accent in ACCENTS) root.dataset.accent = accent; else delete root.dataset.accent;
   root.classList.toggle("still", less_motion);
   MotionGlobalConfig.skipAnimations = less_motion;
+  void api.zoom(zoom).catch(() => {});
   void glass(liquid && !matchMedia("(prefers-reduced-transparency: reduce)").matches).catch(() => {});
 };
 
@@ -89,7 +90,17 @@ function App({ first }: { first: Settings }) {
     return () => clearTimeout(t);
   }, [settings]);
 
-  useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.less_motion]);
+  useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.less_motion, settings.zoom]);
+  useEffect(() => {
+    const keys = (e: KeyboardEvent) => { // as in a browser
+      const { zoom } = now.current.settings, to = { "+": ZOOMS.find((z) => z > zoom), "=": ZOOMS.find((z) => z > zoom), "-": ZOOMS.findLast((z) => z < zoom), "0": 100 }[e.key];
+      if (!e.ctrlKey || e.altKey || e.defaultPrevented || !to) return;
+      e.preventDefault();
+      change({ zoom: to });
+    };
+    addEventListener("keydown", keys);
+    return () => removeEventListener("keydown", keys);
+  }, []);
 
   const finished = async (p: { ok?: Outcome | null; error?: string; cancelled?: boolean }) => {
     if (p.error || p.ok?.script) {
@@ -246,7 +257,7 @@ function App({ first }: { first: Settings }) {
             {view === "replay" && <Replay settings={settings} change={change} play={play} />}
             {view === "stats" && <Stats matches={() => go("matches")} />}
             {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
-            {view === "optimize" && <Optimize settings={settings} change={change} play={play} />}
+            {view === "optimize" && <Optimize settings={settings} change={change} />}
             {view === "skins" && <Skins settings={settings} change={change} />}
           </motion.div>
         </main>

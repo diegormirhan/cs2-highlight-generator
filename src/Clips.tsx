@@ -1,12 +1,12 @@
 // Clips recorded while the user plays: what the recorder is doing now and the files it made. Its options are behind the Settings button.
 import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Play, Power, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { api, type Clip, type ClipData, type Entry, type Settings, when } from "./api";
+import { Fragment, useEffect, useState } from "react";
+import { api, type Clip, type ClipData, type Entry, type Settings, time } from "./api";
 import { MapTile } from "./Matches";
 import { Cover, type PlayFn } from "./Player";
 import { ClipSettings } from "./SettingsPage";
-import { Button, Options, Select, useNotify, useTry } from "./ui";
+import { Button, Day, Options, Select, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const LABEL: Record<string, string> = { ACE: "Ace", FACA: tr("Knife", "Faca"), Clipe: tr("Shortcut", "Atalho") };
@@ -68,25 +68,28 @@ export function Clips({ settings, change, play }: { settings: Settings; change: 
 
       {data?.list.length === 0 && <div className="empty"><h2>{tr("No clips yet", "Nenhum clipe ainda")}</h2><p>{tr("Multikills become clips by themselves. To keep any other play, press", "Multikills viram clipes sozinhos. Para guardar qualquer outra jogada, aperte")} {keyName(o.key)} {tr("during the match.", "durante a partida.")}</p></div>}
       <div className="grid">
-        {list?.map((c) => {
+        {list?.map((c, i) => {
           const e = entry(c);
           return (
-            <article key={c.path} className="card">
-              <button type="button" className="poster" onClick={(x) => play(e, x.currentTarget)} aria-label={tr(`Watch ${e.title}`, `Assistir ${e.title}`)}>
-                <Cover entry={e} version={c.date} />
-                <span className="chip">{LABEL[c.label] ?? c.label}</span>
-                <span className="play" aria-hidden><Play size={16} fill="currentColor" /></span>
-              </button>
-              <div className="clip-foot">
-                <div><h2>{c.map}</h2><p>{when(c.date)}</p></div>
-                <button type="button" aria-label={tr(`Show ${e.title} in its folder`, `Mostrar ${e.title} na pasta`)} onClick={() => attempt(() => api.reveal(c.path))}><FolderOpen size={15} /></button>
-                <button type="button" aria-label={tr(`Delete ${e.title}`, `Apagar ${e.title}`)} onClick={() => attempt(async () => {
-                  await api.deleteClip(c.path);
-                  load();
-                  notify(tr("The clip went to the Recycle Bin.", "O clipe foi para a Lixeira."));
-                })}><Trash2 size={15} /></button>
-              </div>
-            </article>
+            <Fragment key={c.path}>
+              <Day of={c.date} after={list[i - 1]?.date} />
+              <article className="card">
+                <button type="button" className="poster" onClick={(x) => play(e, x.currentTarget)} aria-label={tr(`Watch ${e.title}`, `Assistir ${e.title}`)}>
+                  <Cover entry={e} version={c.date} />
+                  <span className="chip">{LABEL[c.label] ?? c.label}</span>
+                  <span className="play" aria-hidden><Play size={16} fill="currentColor" /></span>
+                </button>
+                <div className="clip-foot">
+                  <div><h3>{c.map}</h3><p>{time(c.date)}</p></div>
+                  <button type="button" aria-label={tr(`Show ${e.title} in its folder`, `Mostrar ${e.title} na pasta`)} onClick={() => attempt(() => api.reveal(c.path))}><FolderOpen size={15} /></button>
+                  <button type="button" aria-label={tr(`Delete ${e.title}`, `Apagar ${e.title}`)} onClick={() => attempt(async () => {
+                    await api.deleteClip(c.path);
+                    load();
+                    notify(tr("The clip went to the Recycle Bin.", "O clipe foi para a Lixeira."));
+                  })}><Trash2 size={15} /></button>
+                </div>
+              </article>
+            </Fragment>
           );
         })}
       </div>

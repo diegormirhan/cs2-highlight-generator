@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
 import { type Accounts, api, type ClipOptions, type Settings, type Tool } from "./api";
 import { keyName } from "./Clips";
-import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry } from "./ui";
+import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry, ZOOMS } from "./ui";
 import { tr } from "./i18n";
 
 const SIZES: [string, string][] = [["1280x720", "720p"], ["1920x1080", "1080p"], ["2560x1440", "1440p"]];
@@ -280,6 +280,9 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
           <div className="swatches" role="radiogroup" aria-label={tr("Color of the app", "Cor do app")}>
             {Object.entries(ACCENTS).map(([key, [name, sample]]) => <button key={key} type="button" role="radio" aria-checked={key === s.accent} aria-label={name} title={name} style={{ background: sample }} onClick={() => change({ accent: key })} />)}
           </div>
+        </Row>
+        <Row label="Zoom" hint={tr("Makes everything in the app larger or smaller. Also with Ctrl +, Ctrl − and Ctrl 0", "Aumenta ou diminui tudo no app. Também com Ctrl +, Ctrl − e Ctrl 0")}>
+          <Select label={tr("Zoom of the app", "Zoom do app")} value={`${s.zoom}`} set={(v) => change({ zoom: Number(v) })} options={ZOOMS.map((z) => [`${z}`, `${z}%`])} />
         </Row>
         <SwitchRow label="Liquid Glass" hint={tr("The app turns into glass, and what is behind it shows through", "O app vira vidro e deixa ver o que está atrás dele")} on={s.glass} set={(glass) => change({ glass })} />
         <SwitchRow label={tr("Fewer animations", "Menos animações")} hint={tr("Takes less of the processor and of the graphics card", "Usa menos o processador e a placa de vídeo")} on={s.less_motion} set={(less_motion) => change({ less_motion })} />

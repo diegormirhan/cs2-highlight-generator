@@ -32,7 +32,7 @@ Both texts are written side by side, where they are used, so none can be missing
 - The log (`app.log`) and the messages of the build are only in English. Titles and descriptions for YouTube too.
 
 Changing the language saves the settings and loads the page again; the interface asks the engine (`language`) before drawing anything.
-Never compare a translated text: the name of a font (`FONTS`), a thumbnail style or a clip (`FACA`, `Clipe`) is an id, with its text elsewhere.
+Never compare a translated text nor use it as a class of CSS: the name of a font (`FONTS`), a thumbnail style or a clip (`FACA`, `Clipe`) is an id, with its text elsewhere.
 
 Some names on disk are still in Portuguese, because the data of who already uses the app has them: `meus_highlights.mp4`, `meu_pov`…
 Do not rename them without bringing the old files along.
@@ -275,6 +275,7 @@ and the temperature of the GPU, from Windows and the driver's own library (ADL o
 When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), and `overclock` starts AMD's own
 automatic overclock of the graphics card by ADLX, which comes with the driver. Both are undone when CS2 closes. The overclock only starts on a card as from the factory, because undoing it is AMD's reset,
 and the file `overclock` in the data folder has it undone even if the app died. The hidden CS2 turns none of them on.
+Saving the settings with CS2 open changes both at once (`changed`). A card with a tuning that is not ours is `taken`: the row says it, and its switch stays off.
 The overclock of the processor is a row with the steps and a button that opens AMD Software (`amd_software`), shown only with a Ryzen and that program: AMD gives no API for it, it needs a restart and stays on outside CS2.
 Never write to the processor by the driver of Ryzen Master: it is not documented and can change the BIOS.
 **FPS in CS2** (`fps.rs`) only reads: the processor, the RAM modules (SMBIOS), the video settings of CS2 that cost fps (with what 9Erza measured) and, from the use of the GPU in the last match, whether the processor or the graphics card holds the fps.
@@ -285,6 +286,8 @@ Left out on purpose: priority of CS2, registry, services, shader cache and Prefe
 dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and the player gets dark text, only in the built app.
 **Appearance** (Settings, `paint` in `main.tsx`): `accent` is the color of the app, one of `ACCENTS` (`ui.tsx`), with what each one changes in `styles.css` by `data-accent`; every text keeps a contrast of 4.5 or more, so measure a new one.
 `less_motion` stops the animations of CSS and of Motion (`MotionGlobalConfig`).
+`zoom` is the size of everything, in percent (`ZOOMS`), by the zoom of WebView2 itself; Ctrl +, Ctrl − and Ctrl 0 change the same setting. Under 940 x 620 the page is cut, so the smallest size of the window grows
+along (`make_room` in `lib.rs`). A place of the page that goes to the engine has to be in pixels of the screen: times `devicePixelRatio`, as in `Songs.tsx`.
 The design is one, with the floating sidebar and the round shapes of Liquid Glass, whether it is on or not: `html.liquid` only changes the material, never a shape or a size.
 `glass` is Liquid Glass, as in iOS (`glass.rs`, `glass.ts`, `html.liquid` in `styles.css`). It fades in and out over Mica, which stays under it, in half a second (`FADE`), and the page along with it by a view transition (`melt`). Windows itself draws what is behind the window, as in Alt+Tab: the engine only says which windows are there and where, and a composition
 under the page shows each one live, with a light blur (`BLUR`) and a curve that holds back only what would hide the text (`curve`): what is bright on the dark theme, what is dark on the light one. With it and the tones of `styles.css`,

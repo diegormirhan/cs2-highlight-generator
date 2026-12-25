@@ -1,11 +1,10 @@
 // What the PC is doing now, and the buttons that make it lighter before a match. The engine does the work (optimize.rs).
 import { listen } from "@tauri-apps/api/event";
-import { Check, CircleCheck, ExternalLink, FolderOpen, LoaderCircle, Play, Trash2 } from "lucide-react";
+import { CircleCheck, ExternalLink, LoaderCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { api, type Entry, type Fps, type Load, type OldFile, type OptimizeOptions, type Settings, type WindowsStatus, when } from "./api";
+import { api, type Fps, type Load, type OptimizeOptions, type Settings, type WindowsStatus } from "./api";
 import { Num, Ring, Spark } from "./charts";
-import type { PlayFn } from "./Player";
 import { Button, Confirm, Group, Row, spring, SwitchRow, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
 
@@ -46,8 +45,6 @@ function Live({ title, ready, value, values, format, calm, hot, detail, peak, mi
   );
 }
 
-const KIND: Record<OldFile["kind"], string> = { clip: tr("Clip", "Clipe"), replay: "Replay", take: tr("Recorded take", "Take gravado") };
-
 const VIDEO: Record<NonNullable<Fps["video"]>[number][0], [string, string[]]> = {
   vsync: ["V-Sync", []],
   msaa: ["MSAA", ["", "", "2x", "", "4x", "", "", "", "8x"]],
@@ -57,9 +54,7 @@ const VIDEO: Record<NonNullable<Fps["video"]>[number][0], [string, string[]]> = 
 };
 
 /** What the player asks for. */
-const entry = (f: OldFile): Entry => ({ video: f.path, title: f.name, description: "", tags: [], thumbnail: "", saved: "", published: true, hidden: false, auto: true });
-
-export function Optimize({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play: PlayFn }) {
+export function Optimize({ settings, change }: { settings: Settings; change: (s: Partial<Settings>) => void }) {
   const o = settings.optimize;
   const set = (p: Partial<OptimizeOptions>) => change({ optimize: { ...o, ...p } });
   const [past, setPast] = useState<Load[]>([]);
@@ -69,8 +64,6 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
   const [bin, setBin] = useState<{ bytes: number; count: number } | null>(null);
   const [emptying, setEmptying] = useState(false);
   const [cpu, setCpu] = useState(false);
-  const [old, setOld] = useState<OldFile[] | null>(null);
-  const [picked, setPicked] = useState<string[]>([]);
   const [windows, setWindows] = useState<WindowsStatus | null>(null);
   const [fps, setFps] = useState<Fps | null>(null);
   const attempt = useTry(), notify = useNotify();
@@ -82,11 +75,10 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
   }, []);
 
   const lookBin = () => api.binSize().then(setBin);
-  const lookOld = () => api.oldFiles().then((l) => setOld(l.sort((a, b) => a.date - b.date)));
+  const lookWindows = () => api.windowsStatus().then(setWindows), taken = windows?.overclock === "taken";
   useEffect(() => {
-    attempt(lookOld);
     // Again when the person comes back, maybe from the page of Windows that this one opened.
-    const look = () => { attempt(lookBin); attempt(() => api.windowsStatus().then(setWindows)); attempt(() => api.fpsFacts().then(setFps)); };
+    const look = () => { attempt(lookBin); attempt(lookWindows); attempt(() => api.fpsFacts().then(setFps)); };
     look();
     addEventListener("focus", look);
     return () => removeEventListener("focus", look);
@@ -118,20 +110,10 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
     try { await api.emptyBin(); } finally { await lookBin(); }
     notify(tr(`Recycle Bin emptied: ${size(before)} freed.`, `Lixeira esvaziada: ${size(before)} liberados.`));
   });
-  const deleteOld = () => run("old", async () => {
-    try {
-      const { freed } = await api.deleteOld(picked);
-      notify(tr(`${size(freed)} went to the Recycle Bin. Empty it to free the space.`, `${size(freed)} foram para a Lixeira. Esvazie-a para liberar o espaço.`));
-    } finally {
-      setPicked([]);
-      await Promise.all([lookOld(), lookBin()]);
-    }
-  });
   const now = past.at(-1), ready = !!now, peak = now?.peak;
   const share = (l: Load) => (100 * l.ram_used) / (l.ram_total || 1);
   const vram = (l: Load) => (l.vram_used != null && l.vram_total ? (100 * l.vram_used) / l.vram_total : null);
   const known = (n: number | null | undefined, format: (n: number) => string) => (n == null ? null : format(n));
-  const chosen = old?.filter((f) => picked.includes(f.path)) ?? [], bytes = (l: OldFile[]) => l.reduce((t, f) => t + f.bytes, 0);
 
   /** Whose turn the fps waits for: under 85%, the graphics card is the one waiting. Known after 2 minutes of a match. */
   const waiting = peak?.gpu != null && peak.seconds > 120 ? peak.gpu_mean < 85 ? "cpu" : "gpu" : null;
@@ -173,7 +155,11 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
           </Group>
           <Group title={tr("When CS2 opens", "Quando o CS2 abrir")}>
             <SwitchRow label={tr("Save the processor for CS2", "Deixar o processador para o CS2")} hint={tr("While you play, the browser and other open programs use less processor. Nothing is closed, and all goes back to normal when CS2 closes. Discord, Steam and recorders do not change", "Enquanto você joga, o navegador e outros programas abertos usam menos processador. Nada é fechado, e tudo volta ao normal quando o CS2 fecha. Discord, Steam e gravadores não mudam")} on={o.calm_others} set={(calm_others) => set({ calm_others })} />
-            {windows && windows.overclock !== null && <SwitchRow label={tr("Graphics card overclock", "Overclock da placa de vídeo")} hint={tr("AMD's own automatic one, undone when CS2 closes. AMD's warranty does not cover damage from overclocking", "O automático da AMD, desfeito quando o CS2 fecha. A garantia da AMD não cobre dano por overclock")} on={o.overclock} set={(overclock) => set({ overclock })} />}
+            {windows && windows.overclock !== null && <SwitchRow label={tr("Graphics card overclock", "Overclock da placa de vídeo")} disabled={taken} on={o.overclock && !taken}
+              hint={taken ? tr("Your card already has another tuning, and the app leaves it as it is. To use this one, go back to Default in AMD Software: Performance, Tuning", "Sua placa já tem outro ajuste, e o app não mexe nele. Para usar este, volte ao Padrão no AMD Software: Desempenho, Ajustando")
+                : windows.overclock === "on" ? tr("On now, until CS2 closes", "Ligado agora, até o CS2 fechar")
+                : tr("AMD's own automatic one, undone when CS2 closes. AMD's warranty does not cover damage from overclocking", "O automático da AMD, desfeito quando o CS2 fecha. A garantia da AMD não cobre dano por overclock")}
+              set={(overclock) => { set({ overclock }); setTimeout(() => attempt(lookWindows), 2500); /* with CS2 open it changes at once */ }} />}
             {windows?.cpu_overclock && <Row label={tr("Processor overclock", "Overclock do processador")} hint={tr("AMD's automatic one. It is on all the time, not only in CS2, and the PC restarts to turn it on or off. In games it changes little", "O automático da AMD. Vale o tempo todo, não só no CS2, e o PC reinicia para ligar ou desligar. Em jogos muda pouco")}>
               <Button aria-label={tr("Processor overclock: how to turn it on", "Overclock do processador: como ligar")} onClick={() => setCpu(true)}>{tr("Turn on or off", "Ligar ou desligar")}</Button>
             </Row>}
@@ -201,34 +187,6 @@ export function Optimize({ settings, change, play }: { settings: Settings; chang
           </Group>
         </div>
       </div>
-
-      <section className="stat-block" aria-label={tr("Old recordings", "Gravações antigas")}>
-        <header>
-          <div><h2>{tr("Old recordings", "Gravações antigas")}</h2><small>{tr("Clips, replays and what was left of recordings that stopped halfway", "Clipes, replays e sobras de gravações que pararam no meio")} · {!old ? tr("Checking…", "Verificando…") : old.length ? `${size(bytes(old))} · ${files(old.length)}` : tr("No old recording on this PC", "Nenhuma gravação antiga neste PC")}</small></div>
-          {!!old?.length && <div className="actions">
-            <Button look="plain" disabled={!!busy} onClick={() => setPicked(chosen.length === old.length ? [] : old.map((f) => f.path))}>{chosen.length === old.length ? tr("Clear selection", "Limpar seleção") : tr("Select all", "Selecionar tudo")}</Button>
-            <Button aria-busy={busy === "old"} disabled={!!busy || !chosen.length} onClick={deleteOld} icon={busy === "old" ? <LoaderCircle size={15} className="spin" aria-hidden /> : <Trash2 size={15} aria-hidden />}>
-              {busy === "old" ? tr("Moving…", "Movendo…") : chosen.length ? tr(`Move ${size(bytes(chosen))} to the Recycle Bin`, `Mover ${size(bytes(chosen))} para a Lixeira`) : tr("Move to the Recycle Bin", "Mover para a Lixeira")}
-            </Button>
-          </div>}
-        </header>
-        {!!old?.length && <div className="list old-files">
-          {old.map((f) => {
-            const on = picked.includes(f.path);
-            return (
-              <div key={f.path} className="old-file">
-                <button type="button" role="checkbox" aria-checked={on} className="moment" title={f.path} disabled={!!busy} onClick={() => setPicked(on ? picked.filter((p) => p !== f.path) : [...picked, f.path])}>
-                  <span className="check" aria-hidden><Check size={12} strokeWidth={3.5} /></span>
-                  <span className="row-text"><span className="ellipsis">{f.name}</span><small>{KIND[f.kind]} · {when(f.date)}</small></span>
-                  <span className="length">{size(f.bytes)}</span>
-                </button>
-                {f.kind !== "take" && <button type="button" title={tr("Watch", "Assistir")} aria-label={tr(`Watch ${f.name}`, `Assistir ${f.name}`)} onClick={(e) => play(entry(f), e.currentTarget)}><Play size={15} fill="currentColor" /></button>}
-                <button type="button" title={tr("Show in folder", "Mostrar na pasta")} aria-label={tr(`Show ${f.name} in its folder`, `Mostrar ${f.name} na pasta`)} onClick={() => attempt(() => api.reveal(f.path))}><FolderOpen size={15} /></button>
-              </div>
-            );
-          })}
-        </div>}
-      </section>
 
       <Confirm open={cpu} close={() => setCpu(false)} title={tr("Processor overclock", "Overclock do processador")}
         text={tr("AMD only lets its own app change this.\n\n1. Open Performance and then Tuning.\n2. Choose Overclock CPU, or Default to turn it off.\n3. Save your work and accept the restart.\n\nIt can change what is set in the BIOS, and AMD's warranty does not cover damage from overclocking.",

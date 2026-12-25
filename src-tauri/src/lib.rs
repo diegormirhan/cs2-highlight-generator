@@ -47,10 +47,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
-use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, UserAttentionType};
 
 #[derive(Default)]
 struct App {
@@ -87,6 +87,7 @@ fn settings() -> Settings {
 #[tauri::command]
 fn save_settings(handle: AppHandle, settings: Settings) -> Res<()> {
     settings.save()?;
+    optimize::changed();
     let before = lang::pt();
     lang::set(&settings.language);
     if lang::pt() != before {
@@ -567,6 +568,34 @@ fn glass(handle: AppHandle, on: bool, dark: bool) -> Res<bool> {
     Ok(glass::set(handle, window, on, dark))
 }
 
+static ZOOM: AtomicU32 = AtomicU32::new(100); // of the page, in percent
+static ROOM: AtomicU32 = AtomicU32::new(100); // the zoom that the smallest size of the window was last made for
+
+/// Makes everything in the page larger or smaller.
+#[tauri::command]
+fn zoom(page: tauri::Webview, percent: u32) -> Res<()> {
+    page.set_zoom(f64::from(percent) / 100.0).map_err(err)?;
+    ZOOM.store(percent, Relaxed);
+    make_room(&page.window()).map_err(err)
+}
+
+/// Under 940 x 620 (tauri.conf.json) the page is cut, and with zoom it needs more of the screen: the window grows. A maximized one
+/// waits until it is not, as changing its smallest size would restore it.
+fn make_room(window: &tauri::Window) -> tauri::Result<()> {
+    let zoom = ZOOM.load(Relaxed);
+    if ROOM.load(Relaxed) == zoom || window.is_maximized()? || window.is_minimized()? || window.is_fullscreen()? { return Ok(()) }
+    ROOM.store(zoom, Relaxed);
+    let (by, scale) = (f64::from(zoom) / 100.0, window.scale_factor()?);
+    let screen = window.current_monitor()?.map_or(LogicalSize::new(f64::MAX, f64::MAX), |m| m.work_area().size.to_logical(scale));
+    let (least, now) = (LogicalSize::new(screen.width.min(940.0 * by), screen.height.min(620.0 * by)), window.inner_size()?.to_logical::<f64>(scale));
+    window.set_min_size(Some(least))?;
+    if now.width < least.width || now.height < least.height {
+        window.set_size(LogicalSize::new(now.width.max(least.width), now.height.max(least.height)))?;
+        window.center()?; // it could go out of the screen
+    }
+    Ok(())
+}
+
 /// Opens Explorer with the file selected.
 #[tauri::command]
 fn reveal(path: PathBuf) -> Res<()> {
@@ -736,22 +765,6 @@ fn empty_bin() -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn old_files(handle: AppHandle, app: State<App>) -> Vec<optimize::Old> {
-    let s = Settings::load();
-    for folder in [clips::folder(&s), replay::folder(&s)] {
-        let _ = handle.asset_protocol_scope().allow_directory(folder, false); // to play them there
-    }
-    optimize::old_files(&s, app.busy.load(Relaxed))
-}
-
-#[tauri::command(async)]
-fn delete_old(handle: AppHandle, app: State<App>, paths: Vec<PathBuf>) -> Res<optimize::Freed> {
-    let out = optimize::delete_old(&Settings::load(), app.busy.load(Relaxed), &paths);
-    let _ = handle.emit("clips", ());
-    out
-}
-
-#[tauri::command(async)]
 fn windows_status() -> optimize::Status {
     optimize::windows_status()
 }
@@ -821,7 +834,10 @@ pub fn main() {
         .manage(replay::Preview::default())
         .manage(downloads::Downloads::default())
         .manage(youtube::Youtube::default())
-        .on_window_event(|window, event| if window.label() == "main" && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() })
+        .on_window_event(|window, event| if window.label() == "main" {
+            if matches!(event, tauri::WindowEvent::Resized(_)) { let _ = make_room(window); }
+            if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() }
+        })
         .setup(|app| {
             tray(app)?;
             let handle = app.handle().clone();
@@ -841,7 +857,7 @@ pub fn main() {
         .invoke_handler(tauri::generate_handler![
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
-            watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, old_files, delete_old, windows_status, open_windows_page,
+            zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())

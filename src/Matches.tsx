@@ -1,11 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { ArrowDownToLine, Check, ChevronRight, Film, FolderOpen, RotateCw, Search, Star } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { api, type Demo, mmss, type Settings, type Summary, when } from "./api";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { api, type Demo, mmss, type Settings, type Summary, time, when } from "./api";
 import { Ring } from "./Run";
 import { VideoSettings } from "./SettingsPage";
-import { Button, Options, Segmented, useNotify, useTry } from "./ui";
+import { Button, Day, Options, Segmented, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
 const summaries = new Map<string, Summary | "bad">(); // each takes ~1 s: kept while the app is open
@@ -155,19 +155,21 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
       )}
       {!!shown.length && (
         <div className="list">
-          {shown.map((d) => {
+          {shown.map((d, n) => {
             const s = summaries.get(d.path), bad = s === "bad";
             const info = typeof s === "object" ? s : undefined, i = d.info;
             const map = info?.map || i?.map, percent = downloads.get(d.path);
             return (
-              <div key={d.path} className="match-row">
+              <Fragment key={d.path}>
+              <Day of={d.date} after={shown[n - 1]?.date} />
+              <div className="match-row">
               <button type="button" className="match" disabled={bad || percent !== undefined} title={d.name} onClick={() => (choosing ? mark(d.path) : pick(d))}
                 role={choosing ? "checkbox" : undefined} aria-checked={choosing ? choosing.includes(d.path) : undefined}>
                 {choosing && <span className="check" aria-hidden><Check size={12} strokeWidth={3.5} /></span>}
                 <MapTile map={map ?? ""} />
                 <span className="match-name">
                   <strong>{bad ? tr("Unreadable match", "Partida ilegível") : map || (d.ready && !info ? tr("Reading…", "Lendo…") : tr("Match", "Partida"))}</strong>
-                  <small>{when(d.date)}</small>
+                  <small>{time(d.date)}</small>
                 </span>
                 {!!map && d.used.includes(map) && <span className="badge used" title={tr("It already went into a video", "Já entrou em um vídeo")}><Film size={12} aria-hidden />{tr("In a video", "Em vídeo")}</span>}
                 {i && <span className="kd" title={tr("Kills and deaths", "Kills e mortes")}><strong>{i.kills}</strong> / {i.deaths}</span>}
@@ -186,6 +188,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
                 </button>
               )}
               </div>
+              </Fragment>
             );
           })}
         </div>
