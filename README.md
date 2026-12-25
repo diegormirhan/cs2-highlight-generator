@@ -79,7 +79,7 @@
   </tr>
   <tr>
     <td valign="top"><strong>Publishes on YouTube</strong><br>Check the thumbnail, the texts and who can watch, and the app sends the video. If the internet drops, it goes on from where it was.</td>
-    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes and eight colors.</td>
+    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes, eight colors and zoom.</td>
   </tr>
 </table>
 
