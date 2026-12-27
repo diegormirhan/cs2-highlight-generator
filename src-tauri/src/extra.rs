@@ -1,5 +1,6 @@
 //! A copy of a demo with something more for CS2 to show, as if the server had sent it: the rain of the game itself, and
 //! my earlier kills of the round in the kill feed of a clip that starts after them. The demo itself is only read.
+use crate::walls::Walls;
 use crate::config::{err, Res};
 use csgoproto::c_user_msg_particle_manager::*;
 use csgoproto::*;
@@ -15,7 +16,7 @@ const EVENT: u32 = 207;
 const PARTICLE: u32 = 145;
 const RAIN: &str = "particles/rain_fx/rain_single_800.vpcf";
 const RAINS: u32 = 16; // at once, or it is only a drizzle
-const RAIN_OVER: f32 = 300.0; // units over the feet: it falls from there and stops at a roof
+const RAIN_OVER: f32 = 720.0; // units over the feet: it falls from there and stops at a roof
 const FOLLOW: i32 = 1; // PATTACH_ABSORIGIN_FOLLOW
 
 /// What to add when the playback gets to `at`.
@@ -24,7 +25,7 @@ pub struct Extra {
     pub at: i32,
     pub slot: i32,
     pub kills: Vec<(i32, i32)>, // (tick, victim's slot) of the ones of `slot` to show again, all before `at`
-    pub rain: Vec<i32>, // slots of who has rain around
+    pub rain: Option<(u32, bool)>, // first particle number and whether to start or stop the group
 }
 
 /// The sound of the rain, as an MP3, from the files of the installed CS2.
@@ -199,6 +200,33 @@ fn rain(pawn: u32, first: u32) -> Messages {
     out
 }
 
+/// Rain follows the recorded player only while both the player and the camera have open sky.
+/// End the whole group before entering cover, including drops already in flight.
+pub fn rains(walls: &Walls, clips: &[Vec<(i32, i32, [f64; 3], [f64; 3])>]) -> Vec<Extra> {
+    let sky = |p: &[f64; 3]| walls.clear(p, &[p[0], p[1], p[2] + 4096.0]);
+    let (mut out, mut next) = (vec![], 900_000);
+    for clip in clips {
+        let mut active = None;
+        for (i, &(at, slot, eye, camera)) in clip.iter().enumerate() {
+            let wet = sky(&eye) && (eye == camera || sky(&camera));
+            if let Some((who, first)) = active {
+                if wet && who == slot { continue }
+                out.push(Extra { at: clip[i - 1].0, rain: Some((first, false)), ..Default::default() });
+                active = None;
+            }
+            if wet {
+                out.push(Extra { at, slot, rain: Some((next, true)), ..Default::default() });
+                active = Some((slot, next));
+                next += RAINS;
+            }
+        }
+        if let (Some((_, first)), Some(end)) = (active, clip.last()) {
+            out.push(Extra { at: end.0 + 1, rain: Some((first, false)), ..Default::default() });
+        }
+    }
+    out
+}
+
 /// Writes in `to` the demo with the `extras`, in the order of their ticks.
 pub fn copy(demo: &Path, to: &Path, extras: &[Extra]) -> Res<()> {
     let bad = || tr!("This demo is not as expected.", "Esta demo não é como o esperado.");
@@ -231,7 +259,7 @@ fn edits(b: &[u8], extras: &[Extra]) -> Option<Vec<(usize, usize, Vec<u8>)>> {
     let mut wait: Vec<&Extra> = extras.iter().collect();
     wait.sort_by_key(|e| e.at);
     let mut wait = wait.into_iter().peekable();
-    let (mut out, mut at, mut started, mut rains) = (vec![], 16, false, 900_000); // numbers no particle of the match has
+    let (mut out, mut at, mut started) = (vec![], 16, false);
     let mut names: HashMap<i32, (String, Vec<String>)> = HashMap::new();
     let mut deaths: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new(); // (tick, attacker, victim)
     let mut pawns: HashMap<i32, u32> = HashMap::new(); // slot -> how the network calls his body
@@ -246,9 +274,15 @@ fn edits(b: &[u8], extras: &[Extra]) -> Option<Vec<(usize, usize, Vec<u8>)>> {
         if kind != 7 && kind != 8 { continue }
         while let Some(e) = wait.next_if(|e| kind == 7 && tick as i32 >= e.at) {
             let mut all: Messages = e.kills.iter().filter_map(|k| Some((EVENT, deaths.get(&(k.0, e.slot, k.1))?.clone()))).collect();
-            for pawn in e.rain.iter().filter_map(|s| pawns.get(s)) {
-                all.extend(rain(*pawn, rains));
-                rains += RAINS;
+            match e.rain {
+                Some((first, true)) => if let Some(pawn) = pawns.get(&e.slot) { all.extend(rain(*pawn, first)) },
+                Some((first, false)) => for index in first..first + RAINS {
+                    all.push((PARTICLE, CUserMsgParticleManager {
+                        r#type: Some(ParticleMessage::GameParticleManagerEventDestroy as i32), index: Some(index),
+                        destroy_particle: Some(DestroyParticle { destroy_immediately: Some(true) }), ..Default::default()
+                    }.encode_to_vec()));
+                },
+                None => {}
             }
             if !all.is_empty() { out.push((start, start, command(7, tick, &body_of(&packet(&all))))) }
         }
@@ -259,7 +293,7 @@ fn edits(b: &[u8], extras: &[Extra]) -> Option<Vec<(usize, usize, Vec<u8>)>> {
             match what {
                 INFO if !started => {
                     started = true;
-                    if extras.iter().all(|e| e.rain.is_empty()) { continue }
+                    if extras.iter().all(|e| e.rain.is_none()) { continue }
                     let mut info = CsvcMsgServerInfo::decode(&m[..]).ok()?;
                     info.game_session_manifest = Some(load(info.game_session_manifest.as_deref()?, RAIN)?.into());
                     let mut all = messages(data, |_| true)?;
@@ -315,6 +349,20 @@ mod tests {
         assert!(load(&twice[..20], RAIN).is_none());
         assert_eq!(lzss(b"LZSS\x06\0\0\0\x04ab\0\x13zzz"), Some(b"ababab".to_vec()));
         assert_eq!(id("particles/weapons/cs_weapon_fx/weapon_shell_casing_9mm.vpcf"), 0xbbbc9ff0381a5067);
+    }
+
+    #[test]
+    fn it_only_rains_under_the_open_sky() {
+        let flat = |[a, b]: [f64; 2], z: f64| -> [[[f64; 3]; 3]; 2] { let p = |x: f64, y: f64| [x, y, z]; [[p(a, -2e3), p(b, -2e3), p(b, 2e3)], [p(a, -2e3), p(b, 2e3), p(a, 2e3)]] };
+        // the ground, and a roof over the half to the right, 200 high
+        let walls = Walls([flat([-2e3, 2e3], 0.0), flat([0.0, 2e3], 200.0)].concat());
+        let (outside, inside) = ([-100.0, 0.0, 64.0], [100.0, 0.0, 64.0]);
+        let run = vec![(0, 1, outside, outside), (8, 1, outside, outside), (16, 1, outside, inside),
+            (24, 1, inside, outside), (32, 1, outside, outside), (40, 1, outside, outside)];
+        let all = rains(&walls, &[run]);
+        assert_eq!(all.iter().map(|e| (e.at, e.rain.unwrap().1)).collect::<Vec<_>>(), [(0, true), (8, false), (32, true), (41, false)]);
+        assert_eq!(all[0].rain.unwrap().0, all[1].rain.unwrap().0);
+        assert_ne!(all[0].rain.unwrap().0, all[2].rain.unwrap().0);
     }
 
     /// cargo test --release real_rain -- --ignored

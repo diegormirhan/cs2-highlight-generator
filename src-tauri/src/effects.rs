@@ -203,9 +203,11 @@ pub fn pick(wanted: &[(Big, usize)], can: &[Vec<Big>], past: &[Used]) -> Used {
 pub fn covered(n: usize) -> usize { n - n / 5 }
 
 /// The effects when the app chooses: in `covered` rounds, so always in the ones of most `weight` (3 or more: never left
-/// out). As many kinds as there can be, none twice in a row, the cameras before the ones without a flight.
-pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used]) -> Used {
-    let mut bare: Vec<usize> = (0..can.len()).filter(|i| can[*i].is_empty()).collect();
+/// out). As many kinds as there can be, none twice in a row, the cameras before the freeze frame. `fixed`: the ones the
+/// person chose, in rounds that take nothing else.
+pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used], fixed: &Used) -> Used {
+    let chosen = |i: &usize| fixed.iter().any(|f| f.1 == *i);
+    let mut bare: Vec<usize> = (0..can.len()).filter(|i| can[*i].is_empty() && !chosen(i)).collect();
     let mut light: Vec<usize> = (0..can.len()).filter(|i| !can[*i].is_empty() && weight[*i] < 3).collect();
     light.sort_by_key(|i| weight[*i]);
     for together in [false, true] { // the ones left without are apart, if they can be
@@ -213,9 +215,9 @@ pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used]) -> Used {
             if bare.len() < can.len() - covered(can.len()) && !bare.contains(i) && (together || !bare.iter().any(|b| b.abs_diff(*i) == 1)) { bare.push(*i) }
         }
     }
-    let mut order: Vec<usize> = (0..can.len()).filter(|i| !bare.contains(i)).collect();
+    let mut order: Vec<usize> = (0..can.len()).filter(|i| !bare.contains(i) && !chosen(i)).collect();
     order.sort_by_key(|i| (can[*i].len(), std::cmp::Reverse(weight[*i]))); // who has less to choose from chooses first
-    let mut out = Used::new();
+    let mut out = fixed.clone();
     let sure = order.len();
     bare.retain(|i| !can[*i].is_empty());
     for (i, at) in order.into_iter().chain(bare).enumerate() { // one left without comes in for one that got none
@@ -223,7 +225,7 @@ pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used]) -> Used {
         let cost = |b: Big| {
             let times = |u: &Used| u.iter().filter(|x| x.0 == b).count();
             let again = past.iter().filter(|u| u.contains(&(b, at))).count();
-            3 * times(&out) + past.last().map_or(0, times) + 2 * again + if matches!(b, Big::Death | Big::Freeze) { 2 } else { 0 }
+            3 * times(&out) + past.last().map_or(0, times) + 2 * again + if b == Big::Freeze { 2 } else { 0 }
         };
         let beside = |b: Big| out.iter().any(|x| x.0 == b && x.1.abs_diff(at) == 1);
         let best = can[at].iter().copied().filter(|b| !beside(*b)).min_by_key(|b| cost(*b));
@@ -331,13 +333,13 @@ mod tests {
         // singles take little, the others more; one round takes nothing
         let weight = [1, 3, 2, 4, 2, 1, 5, 2, 3, 2];
         let can: Vec<Vec<Big>> = weight.iter().enumerate().map(|(i, w)| match w { _ if i == 4 => vec![], 1 => vec![Path, Angle], 2 => vec![Death, Freeze, Path, Angle], _ => ALL.to_vec() }).collect();
-        let got = fill(&can, &weight, &[]);
+        let got = fill(&can, &weight, &[], &vec![]);
         assert_eq!(got.len(), 8);
         assert!((0..10).filter(|i| weight[*i] > 2).all(|i| got.iter().any(|x| x.1 == i)));
         assert!(got.iter().all(|(b, at)| can[*at].contains(b)) && got.windows(2).all(|w| w[1].1 != w[0].1 + 1 || w[0].0 != w[1].0));
         assert!(ALL.iter().filter(|b| count(&got, **b) > 0).count() >= 6, "{got:?}");
-        assert_ne!(fill(&can, &weight, &[got.clone()]), got); // the next video differs
-        assert!(fill(&[], &[], &[]).is_empty() && fill(&[vec![Path]], &[1], &[]).len() == 1);
+        assert_ne!(fill(&can, &weight, &[got.clone()], &vec![]), got); // the next video differs
+        assert!(fill(&[], &[], &[], &vec![]).is_empty() && fill(&[vec![Path]], &[1], &[], &vec![]).len() == 1);
     }
 
     #[test]

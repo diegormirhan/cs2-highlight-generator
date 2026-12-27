@@ -435,9 +435,13 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             // the middle of each picture, where the crosshair is, with a line between them; only my sound
             let bi = input([part.clone(), args!["-i", path.display()]].concat());
             let half = format!("crop={}:{h}", w / 2);
+            // the kill feed is out of the middle: it goes over my half, fading into it
+            let [x, y, fw, fh] = FEED;
+            let [fx, fy, fw, fh] = [x * w as f64, y * h as f64, fw * w as f64, fh * h as f64].map(|v| v as u32 & !1);
+            let mask = input(args!["-f", "lavfi", "-t", durs[i], "-i", format!("color=black:s={fw}x{fh}:r={fps}:d=0.1,format=gray,geq=lum='255*clip(X/W*3,0,1)*clip((H-Y)/H*4,0,1)',loop=-1:1")]);
             f.push(format!(
-                "split[l{i}][j{i}];[l{i}]{half}[l{i}a];[{bi}:v]{time},fps={fps},{fill},setsar=1,format=yuv420p,settb=AVTB,eq=saturation={}{},format=yuv420p,{half}[r{i}];\
-                 [l{i}a][r{i}]hstack,drawbox=x=iw/2-2:w=4:h=ih:c=black:t=fill[p{i}];[j{i}][p{i}]overlay=enable='between(t,{a:.3},{b:.3})',format=yuv420p", s.saturation * 0.5, filter(&s.filter)
+                "split=3[l{i}][j{i}][n{i}];[n{i}]crop={fw}:{fh}:{fx}:{fy}[n{i}a];[n{i}a][{mask}:v]alphamerge[n{i}b];[l{i}]{half}[l{i}b];[l{i}b][n{i}b]overlay={}:{fy},format=yuv420p[l{i}a];[{bi}:v]{time},fps={fps},{fill},setsar=1,format=yuv420p,settb=AVTB,eq=saturation={}{},format=yuv420p,{half}[r{i}];\
+                 [l{i}a][r{i}]hstack,drawbox=x=iw/2-2:w=4:h=ih:c=black:t=fill[p{i}];[j{i}][p{i}]overlay=enable='between(t,{a:.3},{b:.3})',format=yuv420p", w / 2 - (w - fx), s.saturation * 0.5, filter(&s.filter)
             ));
         }
         if let (true, false, Some(end)) = (s.bars, vertical, c.cine.map(|t| c.shown(t)).filter(|t| *t > 0.0)) {
@@ -560,7 +564,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             "{song}asetnsamples=240,\
              {}[song];\
              [song][key]sidechaincompress=threshold=0.12:ratio=2:attack=3:release=180[low];\
-             [game][low]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.84:level=0[mix]", swell(m.gain, &hits)
+             [game][low]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.72:level=0[mix]", swell(m.gain, &hits)
         ));
     }
     let (from, loud) = if music.is_some() { ("mix", String::new()) } else { (game, loud(-14)) };

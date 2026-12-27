@@ -50,14 +50,14 @@ fn impact() {
 
 /// Records clips with the real CS2, hidden: nothing may take the focus, show a window or play on the speakers.
 /// Several matches: DEMO=a,b ROUNDS=3,1005 (round 5 of the second one).
-/// [SET='{"shake": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5 or SHORT_ROUNDS=[[3],[5,1005]]] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
+/// [SET='{"shake": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [BIG='{"3": "dive", "5": null}'] [SHORTS=5 or SHORT_ROUNDS=[[3],[5,1005]]] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_cs2() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let paths: Vec<PathBuf> = local("DEMO").expect("fill in DEMO in .env").split(',').map(|d| local_demo(d).unwrap()).collect();
     let out = PathBuf::from(std::env::var("OUT").unwrap());
-    let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), short_rounds: std::env::var("SHORT_ROUNDS").map_or(vec![], |r| serde_json::from_str(&r).unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
+    let s = Settings { chosen: std::env::var("BIG").map_or(Default::default(), |b| serde_json::from_str(&b).unwrap()), clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), short_rounds: std::env::var("SHORT_ROUNDS").map_or(vec![], |r| serde_json::from_str(&r).unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
     let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
     let play = || info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
     let rounds: Vec<i32> = std::env::var("ROUNDS").map_or_else(|_| vec![info.kills[0].round, play()], |r| r.split(',').map(|n| n.parse().unwrap()).collect());
@@ -146,4 +146,16 @@ fn real_songs() {
         eprintln!("== {}\n   {} | ouvir {heard:.1}s, planejar {:.2}s, video {:.0}s", song.file_stem().unwrap().to_string_lossy(), m.describe(), t.elapsed().as_secs_f64(), pipeline::duration(&p, &s));
         pipeline::report(&p, &s, &m);
     }
+}
+
+#[test]
+#[ignore]
+fn real_round_effects() {
+    let paths: Vec<PathBuf> = local("DEMO").unwrap().split(',').map(|d| local_demo(d).unwrap()).collect();
+    let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
+    let s = Settings { weather: "rain".into(), only_highlights: false, order: "match".into(), intro: false, ..Default::default() };
+    let p = pipeline::plan(&info, &s, &HashSet::new(), None, &|j| cine::free(&paths, &info, j), &|j| cine::outdoors(&paths, &info, j), &Default::default());
+    assert_eq!(p.rounds.len(), p.can.len());
+    for (effect, i) in &p.big { assert!(p.can[*i].contains(effect)) }
+    for (r, c) in p.rounds.iter().zip(&p.can) { println!("{r} {} {:?}", info.rounds[r].label(), c) }
 }

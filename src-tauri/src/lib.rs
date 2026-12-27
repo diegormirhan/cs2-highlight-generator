@@ -235,6 +235,7 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
         let of = || used.me.iter().filter(|j| j.round == *r);
         json!({
             "id": r, "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": info.rounds[r].label(), "seconds": seconds(&used, *r),
+            "can": used.can.get(place),
             "big": used.big.iter().find(|b| b.1 == place).map(|b| b.0), "slow": settings.slowmo && of().any(|j| j.slow), "clutch": of().find_map(|j| j.card).map(|c| c.1),
         })
     }).collect();

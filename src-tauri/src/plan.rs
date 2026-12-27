@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 
 /// In the name of a clip that starts with my earlier kills of the round in the kill feed.
 pub const FED: &str = "_feed";
-/// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics; 3 = the kill feed fades.
+/// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics; 3 = the kill feed fades. "rain" = it fell indoors too.
 pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
 pub fn take(s: &Settings) -> String {
     let (w, h) = s.record_size();
-    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "rain" } else { "" }, crate::skins::tag(s))
+    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "wet" } else { "" }, crate::skins::tag(s))
 }
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
@@ -22,7 +22,7 @@ const VICTIM: (f64, f64) = (1.0, 0.4);
 /// With a song: what it may choose from in the victim's view, and how far apart the kills of one clip may be.
 const VICTIM_SONG: (f64, f64) = (1.5, 0.8);
 const APART: f64 = 4.5;
-const CALM: f64 = 12.0; // longest wait between two kills of a clutch kept in one take
+const CALM: f64 = 7.0; // longest wait between two kills of a clutch kept in one take
 const CARD_WAIT: f64 = 6.0; // the clutch's text: at most this long before its first kill
 const CARD_ROOM: f64 = crate::post::CARD_ROOM; // and at least this long
 
@@ -105,6 +105,7 @@ pub struct Plan {
     pub short: Vec<Job>, // clips only the Shorts use: a clutch again, now with a camera before it
     pub rounds: Vec<i32>, // in the order of the video
     pub big: crate::effects::Used, // the places are of `rounds`
+    pub can: Vec<Vec<Big>>, // the big effects each of `rounds` takes
 }
 
 impl Plan {

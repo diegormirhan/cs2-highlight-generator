@@ -6,7 +6,7 @@
 //! went through nothing. They only go there, and `path` gives None when it cannot tell. What this does NOT guarantee: a body proves its own 32 units, and `SLACK` more are taken for granted, so a
 //! corner or a thin prop can still brush the picture; doors, breakable glass and crates of the moment are not known; nor are
 //! other players in the way. The x-ray crosses walls on purpose.
-use crate::cine::{self, angles, interp, lerp, smooth, Point, Seen, Smoke, Track, AFTER, EYE};
+use crate::cine::{self, angles, ease, interp, lerp, smooth, Point, Seen, Smoke, Track, AFTER, EYE};
 use crate::config::{Res, Settings};
 use crate::demo::{self, Kill, TICKRATE};
 use crate::plan::Job;
@@ -178,7 +178,7 @@ fn read(demo: &Path) -> Res<Space> {
 }
 
 /// The walls of a map, kept for the next match in it. None: a map that is not in this CS2.
-fn walls_of(map: &str) -> Option<Arc<Walls>> {
+pub fn walls_of(map: &str) -> Option<Arc<Walls>> {
     let mut last = WALLS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = last.iter().find(|k| k.0 == map) { return k.1.clone() }
     let new = steam::find_cs2(&Settings::load().cs2_dir).and_then(|cs2| Walls::read(&cs2, map));
@@ -189,7 +189,7 @@ fn walls_of(map: &str) -> Option<Arc<Walls>> {
 }
 
 /// Me and the victim around a kill, one entry per tick from `BACK` before it to `AFTER` after it.
-struct Scene<'a> { kill: &'a Kill, me: Vec<[f64; 5]>, foe: Vec<[f64; 5]>, smokes: &'a [Smoke] }
+struct Scene<'a> { kill: &'a Kill, me: Vec<[f64; 5]>, foe: Vec<[f64; 5]>, others: Vec<Vec<[f64; 5]>>, smokes: &'a [Smoke] }
 
 impl Scene<'_> {
     fn new<'a>(seen: &'a Seen, kill: &'a Kill) -> Option<Scene<'a>> {
@@ -203,7 +203,7 @@ impl Scene<'_> {
             Some((kill.tick - BACK..=kill.tick + AFTER).map(|x| std::array::from_fn(|c| interp(f64::from(x), t, &cols[c]))).collect())
         };
         // Once dead, his position is that of whoever he watches.
-        Some(Scene { kill, me: track(kill.my_slot, kill.tick + AFTER)?, foe: track(kill.victim_slot, kill.tick)?, smokes: &seen.smokes })
+        Some(Scene { kill, me: track(kill.my_slot, kill.tick + AFTER)?, foe: track(kill.victim_slot, kill.tick)?, others: seen.players.keys().map(|s| *s as i32).filter(|s| ![kill.my_slot, kill.victim_slot].contains(s)).filter_map(|s| track(s, kill.tick + AFTER)).collect(), smokes: &seen.smokes })
     }
     fn i(&self, t: i32) -> usize {
         (t - self.kill.tick + BACK).clamp(0, BACK + AFTER) as usize
@@ -223,6 +223,16 @@ impl Scene<'_> {
     fn foggy(&self, p: &V3, t: i32) -> bool {
         self.smokes.iter().any(|s| (s.up..s.gone.min(s.up + 23 * TICKRATE)).contains(&t) && (p[0] - s.at[0]).hypot(p[1] - s.at[1]) < 190.0 && (p[2] - s.at[2]).abs() < 160.0)
     }
+    /// Whether somebody else is in front of a camera at `p`. The dead are where whoever they watch is, and do not count.
+    fn blocked(&self, p: &V3, t: i32) -> bool {
+        const BODY: f64 = 48.0;
+        let i = self.i(t);
+        self.others.iter().any(|o| {
+            let at = up(&o[i], EYE / 2.0);
+            let watches = |who: &[[f64; 5]]| dist(&at, &up(&who[i], EYE / 2.0)) < 24.0;
+            (p[0] - at[0]).hypot(p[1] - at[1]) < BODY && (p[2] - at[2]).abs() < 80.0 && !watches(&self.me) && !watches(&self.foe)
+        })
+    }
     fn sight_foggy(&self, a: &V3, b: &V3, t: i32) -> bool {
         steps(a, b, 60.0).any(|p| self.foggy(&p, t))
     }
@@ -236,7 +246,6 @@ fn flat(yaw: f64) -> V3 { [yaw.to_radians().cos(), yaw.to_radians().sin(), 0.0] 
 fn look(a: &V3, b: &V3) -> [f64; 2] { angles([b[0] - a[0], b[1] - a[1], b[2] - a[2]]) }
 /// `yaw`, with the turns that bring it closest to `to`.
 fn near(yaw: f64, to: f64) -> f64 { yaw + 360.0 * ((to - yaw) / 360.0).round() }
-fn ease(q: f64) -> f64 { let q = q.clamp(0.0, 1.0); q * q * (3.0 - 2.0 * q) }
 fn steps(a: &V3, b: &V3, each: f64) -> impl Iterator<Item = V3> {
     let (a, b, n) = (*a, *b, (dist(a, b) / each).ceil().max(1.0) as usize);
     (0..=n).map(move |i| lerp(a, b, i as f64 / n as f64))
@@ -260,7 +269,12 @@ fn fly(shot: Shot, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
         Shot::Bullet => bullet(sc, &ticks),
         Shot::Angle => angle(sc, sp, &ticks),
     }?;
-    (!out.iter().any(|p| sc.foggy(&p.1, p.0))).then_some(out)
+    (!out.iter().any(|p| sc.foggy(&p.1, p.0) || obstructed(sc, shot, p))).then_some(out)
+}
+
+fn obstructed(sc: &Scene, shot: Shot, p: &Point) -> bool {
+    // Only openers merge into the player's eyes. An orbit stays outside throughout.
+    (!shot.opens() || dist(&p.1, &sc.eye(p.0)) > 60.0) && sc.blocked(&p.1, p.0)
 }
 
 /// Goes from the camera into my eyes in the last `n` ticks, still moving when it gets there, as a fall does. In the last
@@ -332,7 +346,7 @@ fn travel(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
     let gap = hug(&gap, 31);
     let cam: Vec<V3> = me.iter().zip(&gap).map(|(c, g)| add(c, &dir, *g)).collect();
     let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, &add(m, &[0.0, 0.0, 1.0], -10.0))).collect();
-    Some(land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], 45, 45))
+    Some(land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], 60, 60))
 }
 
 fn low(x: &[f64]) -> f64 { x.iter().copied().fold(f64::MAX, f64::min) }
@@ -373,25 +387,55 @@ fn xray(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
         return None;
     }
     let foe = sc.soft(&sc.foe, ticks);
-    let away = look(&sc.eye(kill), &sc.enemy(kill))[1];
-    let n = ticks.len() * 3 / 5; // on the way to my eyes; until then beside him
-    // Off the line between us, so it does not go through his body.
-    let (gap, dir) = [30.0, -30.0, 50.0, -50.0, 75.0, -75.0].map(|side| {
-        let dir = flat(away + side);
-        (low(&foe.iter().take(ticks.len() - n / 2).step_by(4).map(|c| sp.reach(c, &dir, 85.0)).collect::<Vec<_>>()), dir)
-    }).into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
-    if gap < 45.0 { return None }
-    let cam: Vec<V3> = foe.iter().map(|c| add(c, &dir, gap)).collect();
     let me = sc.soft(&sc.me, ticks);
-    let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, m)).collect();
-    Some(land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], n, n))
+    let mut away: Vec<[f64; 1]> = me.iter().zip(&foe).map(|(m, f)| [look(m, f)[1]]).collect();
+    for j in 1..away.len() { away[j][0] = near(away[j][0], away[j - 1][0]) }
+    let away = smooth(&away, 31);
+    let n = ticks.len() * 3 / 5; // on the way to my eyes; until then beside him
+    // Off the line between us, so it does not go through his body, but not so much that he leaves the picture.
+    let mut choices = [25.0, -25.0, 35.0, -35.0].map(|side| {
+        (low(&foe.iter().zip(&away).take(ticks.len() - n / 2).step_by(4).map(|(c, a)| sp.reach(c, &flat(a[0] + side), 100.0)).collect::<Vec<_>>()), side)
+    });
+    choices.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (gap, side) in choices {
+        if gap < 60.0 { break }
+        let cam: Vec<V3> = foe.iter().zip(&away).map(|(c, a)| add(c, &flat(a[0] + side), gap)).collect();
+        let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, m)).collect();
+        let mut out = land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], n, n);
+        if let Some(w) = &sp.walls {
+            for (p, c) in out.iter_mut().zip(&cam) { p.1 = beyond(w, c, &sc.eye(p.0), p.1) }
+        }
+        if !out.iter().any(|p| obstructed(sc, Shot::Xray, p) || sc.foggy(&p.1, p.0)) { return Some(out) }
+    }
+    None
+}
+
+/// `p`, on the way from `a` to `b`, but never inside a wall, where the picture is black: on the side of it that is closer.
+fn beyond(walls: &Walls, a: &V3, b: &V3, p: V3) -> V3 {
+    const THICK: f64 = 240.0; // units: what is farther apart than this is two walls with a room between
+    const OFF: f64 = 8.0; // from the wall
+    let (all, at) = (dist(a, b), dist(a, &p));
+    let hits: Vec<f64> = walls.hits(a, b).into_iter().map(|t| t * all).collect();
+    let (mut from, mut to) = (at, at);
+    for w in hits.windows(2).filter(|w| w[1] - w[0] < THICK) {
+        if w[0] - OFF < to && w[1] + OFF > from { (from, to) = (from.min(w[0] - OFF), to.max(w[1] + OFF)) }
+    }
+    if from == to { return p }
+    lerp(*a, *b, (if at - from < to - at { from } else { to } / all).clamp(0.0, 1.0))
 }
 
 fn orbit(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
     const EACH: usize = 10; // degrees
     const TURN: f64 = 200.0;
     let me = sc.soft(&sc.me, ticks);
-    let room: Vec<f64> = (0..360).step_by(EACH).map(|a| low(&me.iter().step_by(4).map(|c| sp.reach(c, &flat(a as f64), 110.0)).collect::<Vec<_>>())).collect();
+    let room: Vec<f64> = (0..360).step_by(EACH).map(|a| {
+        let dir = flat(a as f64);
+        // up to where nobody is in the way
+        low(&me.iter().zip(ticks).step_by(4).map(|(c, t)| {
+            let far = sp.reach(c, &dir, 110.0);
+            (0..=(far / 8.0) as usize).map(|k| k as f64 * 8.0).find(|x| sc.blocked(&add(c, &dir, *x), *t)).map_or(far, |x| x - 8.0)
+        }).collect::<Vec<_>>())
+    }).collect();
     let all = room.len();
     // The widest arc with room, and in it the part with the victim behind me.
     let run = |a: usize| (0..all).take_while(|i| room[(a + i) % all] >= 50.0).count();
@@ -425,7 +469,7 @@ fn bullet(sc: &Scene, ticks: &[i32]) -> Option<Vec<Point>> {
     }
     let hit = add(&foe, &[0.0, 0.0, 1.0], if k.headshot { 0.0 } else { -14.0 });
     let l = dist(&eye, &hit);
-    let (a, b) = (lerp(eye, hit, 45.0 / l), lerp(eye, hit, 1.0 - 55.0 / l));
+    let (a, b) = (lerp(eye, hit, 45.0 / l), lerp(eye, hit, 1.0 - 90.0 / l));
     let n = f64::from(k.tick - ticks[0]);
     Some(ticks.iter().map(|t| {
         let q = f64::from(t - ticks[0]) / n;
@@ -470,7 +514,12 @@ fn angle(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
     }).collect();
     for j in 1..=last { ang[j][1] = near(ang[j][1], ang[j - 1][1]) }
     let ang = smooth(&ang, 15);
-    Some((0..=last).map(|j| (ticks[j], cam[j], ang[j], FOV)).collect())
+    // Closer when both are far: as wide as the two of them, and as the one in front.
+    let fov = (0..=last).map(|j| {
+        let (x, y) = (look(&cam[j], &me[j])[1], look(&cam[j], &foe[j])[1]);
+        ((near(x, y) - y).abs() + 26.0).max(2.0 * (55.0 / dist(&cam[j], &me[j]).min(dist(&cam[j], &foe[j]))).atan().to_degrees())
+    }).fold(45.0, f64::max).min(FOV);
+    Some((0..=last).map(|j| (ticks[j], cam[j], ang[j], fov)).collect())
 }
 
 #[cfg(test)]
@@ -504,7 +553,7 @@ mod tests {
         let t = |i: i32| f64::from(i - BACK);
         let me = (0..=BACK + AFTER).map(|i| body(3.5 * t(i).min(-40.0), 0.0, 170.0 + 100.0 * ease((t(i) + 90.0) / 40.0))).collect();
         let foe = (0..=BACK + AFTER).map(|i| body(-140.0 + 1.5 * t(i).min(0.0), -far, 90.0)).collect();
-        Scene { kill, me, foe, smokes }
+        Scene { kill, me, foe, others: vec![], smokes }
     }
 
     fn wall(a: V3, b: V3, c: V3, d: V3) -> [[V3; 3]; 2] { [[a, b, c], [a, c, d]] }
@@ -539,6 +588,26 @@ mod tests {
                 let late = fly(shot, &sc, &sp, start(shot) + 30).unwrap_or_else(|| panic!("{shot:?} has no late camera"));
                 assert_eq!((wrong(shot, &sc, &late), late[0].0), (None, start(shot) + 30), "{shot:?}");
             }
+        }
+    }
+
+    #[test]
+    fn nobody_stands_in_front_of_the_orbit() {
+        let (sp, k) = (square(), kill("awp"));
+        let mut sc = scene(&k, 600.0, &[]);
+        let at = sc.me[sc.i(KILL)];
+        sc.others = vec![vec![body(at[0] + 80.0, at[1], 0.0); sc.me.len()]];
+        let p = fly(Shot::Orbit, &sc, &sp, start(Shot::Orbit)).expect("the other side is free");
+        assert!(p.iter().all(|p| (p.1[0] - at[0] - 80.0).hypot(p.1[1] - at[1]) >= 47.0));
+    }
+
+    #[test]
+    fn a_camera_is_never_inside_a_wall() {
+        let side = |x: f64| wall([x, -500.0, 0.0], [x, 500.0, 0.0], [x, 500.0, 300.0], [x, -500.0, 300.0]);
+        let walls = Walls([side(200.0), side(260.0), side(900.0)].concat());
+        let (a, b) = ([0.0, 0.0, 64.0], [1000.0, 0.0, 64.0]);
+        for (x, to) in [(100.0, 100.0), (210.0, 192.0), (250.0, 268.0), (600.0, 600.0)] {
+            assert!((beyond(&walls, &a, &b, [x, 0.0, 64.0])[0] - to).abs() < 1e-6, "{x}");
         }
     }
 
@@ -607,7 +676,7 @@ mod tests {
         let sc = scene(&k, 900.0, &[]);
         let p = fly(Shot::Bullet, &sc, &Space::default(), 0).unwrap();
         let hit = p.iter().find(|p| p.0 == KILL).unwrap();
-        assert!(dist(&p[0].1, &sc.eye(KILL)) < 50.0 && dist(&hit.1, &sc.enemy(KILL)) < 60.0);
+        assert!(dist(&p[0].1, &sc.eye(KILL)) < 50.0 && dist(&hit.1, &sc.enemy(KILL)) < 95.0);
         for (k, far) in [(&k, 400.0), (&wall, 900.0), (&ak, 900.0)] { assert!(fly(Shot::Bullet, &scene(k, far, &[]), &Space::default(), 0).is_none()) }
     }
 

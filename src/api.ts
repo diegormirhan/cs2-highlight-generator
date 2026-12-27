@@ -6,6 +6,8 @@ export type Settings = {
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
   /** Order of the rounds of this video, with order "custom"; never saved. */
   rounds?: number[];
+  /** The big effect chosen for some rounds of this video, or none; never saved. */
+  chosen?: Record<number, Big | null>;
   /** The rounds of each Short of this video, instead of the best ones; never saved. */
   short_rounds?: number[][]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
   enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; feed: boolean; tall: number;
@@ -72,8 +74,8 @@ export type Players = { players: [string, string][]; own: string; me: string | n
 export type Kill = { tick: number; weapon: string; victim: string; tags: string[] };
 export type Moment = { match: number; round: number; badge: string; kills: Kill[]; seconds: number; best: boolean };
 export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
-/** A round of the video, in its place. `big`: its effect. */
-export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
+/** A round of the video, in its place. `big`: its effect; `can`: the ones it takes. */
+export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; can: Big[] | null; slow: boolean; clutch: number | null };
 export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
 /** A round Shorts can be made of, and the seconds it takes there. */
 export type Choice = { id: number; match: number; map: string; round: number; badge: string; kills: string[]; seconds: number };

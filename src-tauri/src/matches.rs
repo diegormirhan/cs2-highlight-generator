@@ -332,7 +332,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let to = dir.path().join("a.dem");
         let mut packed = vec![];
-        let demo: Vec<u8> = (0..300_000u32).map(|i| (i * i >> 7) as u8).collect();
+        let demo: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
         bzip2::read::BzEncoder::new(&demo[..], bzip2::Compression::best()).read_to_end(&mut packed).unwrap();
         let reply = |status: &str, body: &[u8]| {
             let mut r = format!("HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n", packed.len()).into_bytes();

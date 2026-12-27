@@ -50,6 +50,16 @@ const FULL_HUD: &[(&str, &str)] = &[
 /// The console says it when a demo is on the screen.
 const PLAYING: &str = "Host activate: Playing Demo";
 
+// The recorder can finish without the following echo reaching netcon. Only
+// accept its own end marker when it covers the requested span (two ticks of rounding).
+fn clip_done(line: &str, ticks: i32) -> bool {
+    if line.trim() == "HL_CLIP_DONE" { return true }
+    let Some(movie) = line.strip_prefix("Finishing movie: movie/").filter(|m| m.contains("/advancedfx-")) else { return false };
+    movie.rsplit_once(" == ").and_then(|(_, s)| s.strip_suffix(" seconds]"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .is_some_and(|s| s > 0.0 && (s * crate::demo::TICKRATE as f64 - ticks as f64).abs() <= 2.0)
+}
+
 fn steam_not_ready() -> &'static str {
     tr!("Steam is not signed in. Sign in to your account in Steam and try again.", "A Steam não está conectada. Entre na sua conta na Steam e tente de novo.")
 }
@@ -369,7 +379,6 @@ impl<'a> Session<'a> {
         }
         me.con.send("mirv_streams record screen enabled 1");
         me.con.send("mirv_streams record screen settings hl");
-        me.con.send("mirv_streams record startMovieWav 1");
         Ok(me)
     }
 
@@ -399,6 +408,7 @@ impl<'a> Session<'a> {
         let mark = self.con.mark();
         self.con.send(&format!("playdemo \"{}\"", address(&steam::find_cs2(&s.cs2_dir)?, demo)));
         loaded(&self.con, s, mark)?;
+        self.con.send("volume 0"); // loading another map can restore the game volume
         self.dirty = false;
         self.dress(s)
     }
@@ -470,6 +480,7 @@ impl<'a> Session<'a> {
 
     /// What `slot` sees at `tick`, without the HUD, as two pictures: with the weapon and without it.
     pub fn scene(&mut self, tick: i32, slot: i32, look: &str, with: &Path, without: &Path) -> Res<()> {
+        self.con.send("mirv_streams record startMovieWav 0");
         let hud = std::mem::replace(&mut self.pov_hud, false);
         let sought = self.seek(tick, slot);
         self.pov_hud = hud;
@@ -488,7 +499,14 @@ impl<'a> Session<'a> {
         }
         sleep(1.5); // let HLAE's ffmpeg finalize the mp4
         let video = walk(take.path()).into_iter().find(|f| f.ends_with("video.mp4")).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."))?;
-        let seconds = crate::post::probe(&self.ffmpeg, &video)?.0;
+        // On a busy PC the file can exist before FFmpeg has written its index.
+        let mut probe = crate::post::probe(&self.ffmpeg, &video);
+        for _ in 0..6 {
+            if probe.is_ok() { break }
+            sleep(0.5);
+            probe = crate::post::probe(&self.ffmpeg, &video);
+        }
+        let seconds = probe?.0;
         crate::post::grab(&self.ffmpeg, &video, seconds - 0.05, look, without)?;
         crate::post::grab(&self.ffmpeg, &video, 0.0, look, with)?;
         Ok(())
@@ -498,6 +516,7 @@ impl<'a> Session<'a> {
     /// on black (`out[1]`), for cutting him out. The camera stands still on a campath placed from his eyes.
     /// No particles: the matte would cut out the smoke of the shot as if it were him.
     pub fn portrait(&mut self, tick: i32, slot: i32, look: &str, out: &[PathBuf; 2]) -> Res<()> {
+        self.con.send("mirv_streams record startMovieWav 0");
         let hud = std::mem::replace(&mut self.pov_hud, false);
         let sought = self.seek(tick, slot);
         self.pov_hud = hud;
@@ -608,6 +627,7 @@ impl<'a> Session<'a> {
             self.con.send("mirv_cmd clear");
         }
         self.con.send(&format!("mirv_streams record name \"{}\"", take.display()));
+        self.con.send("mirv_streams record startMovieWav 1");
         // slow motion needs twice the frames, and a replay as many times as it is slowed
         self.con.send(&format!("host_framerate {}", self.fps * if job.slow { 2 } else { job.rate() } * if self.blur { BLUR } else { 1 }));
         self.con.send(&format!("mirv_streams record screen settings {}", if self.blur { "hlblur" } else { "hl" }));
@@ -618,15 +638,15 @@ impl<'a> Session<'a> {
             self.con.send(&format!("mirv_cmd addAtTick {t} spec_player {}", slot + 1));
         }
         self.con.send(&format!("mirv_cmd addAtTick {} mirv_streams record end", job.stop));
-        self.con.send(&format!("mirv_cmd addAtTick {} volume 0", job.stop));
+        self.con.send(&format!("mirv_cmd addAtTick {} volume 0", job.stop - 1)); // before the recording lets go of the sound, or a bit of it gets to the speakers
         self.con.send(&format!("mirv_cmd addAtTick {} echo HL_CLIP_DONE", job.stop));
         self.con.send(&format!("mirv_cmd addAtTick {} demo_pause", job.stop)); // not a moment later: the match may end there
-        for c in [format!("volume {}", self.volume), "mirv_streams record start".into()] {
+        for c in ["mirv_streams record start".into(), format!("volume {}", self.volume)] {
             self.con.send(&if job.lead < job.start { format!("mirv_cmd addAtTick {} {c}", job.start) } else { c });
         }
         self.con.send("demo_resume");
         // Normally faster than real time; 10x + margin covers a slow PC.
-        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| l.trim() == "HL_CLIP_DONE");
+        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| clip_done(l, job.stop - job.start));
         for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
@@ -697,6 +717,15 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_recording_can_lose_the_echo() {
+        let end = "Finishing movie: movie/2026_12_27/advancedfx-test.* [335 frames @ 60.000000 == 5.583333 seconds]";
+        assert!(clip_done(end, 358));
+        assert!(!clip_done(end, 400));
+        assert!(!clip_done(">>> mirv_cmd addAtTick 358 echo HL_CLIP_DONE", 358));
+        assert!(clip_done("HL_CLIP_DONE", 358));
+    }
 
     #[test]
     fn video_config_becomes_borderless() {

@@ -165,7 +165,7 @@ fn top<'a>(jobs: impl Iterator<Item = &'a Job>) -> f64 {
 pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>, free: &dyn Fn(&Job) -> bool, sky: &dyn Fn(&Job) -> bool, past: &History) -> Plan {
     const LONG: f64 = 6.0; // before the first kill of the video, for the title and the song to build up
     const SPARE: i32 = 16; // recorded around each cut: a quarter of a second
-    let mut plan = plan::build(info, s, skip);
+    let mut plan = plan::build(info, &Settings { include_victims: true, ..s.clone() }, skip); // `wanted` says whether they go in by themselves
     if plan.me.is_empty() {
         return plan;
     }
@@ -237,13 +237,21 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     let mut can: Vec<Vec<Big>> = rounds.iter().map(|r| {
         let (rd, (first, last)) = (&info.rounds[r], of(&plan, *r));
         let whole = plan.me[last].kills.last().map(|k| k.tick) == rd.kills.iter().map(|k| k.tick).max();
-        effects::ALL.into_iter().filter(|b| on(*b) && match b {
+        effects::ALL.into_iter().filter(|b| match b {
             Big::Death => views.iter().any(|j| j.round == *r),
             Big::Freeze | Big::Split => whole && !rd.label().is_empty(),
             b if b.opens() => free(&with(&plan.me[first], *b)),
             b => again(&plan, *b, *r).is_some(),
         }).collect()
     }).collect();
+    plan.can = can.clone();
+    // What the person chose for a round stays there, and the others make room for it.
+    let fixed: effects::Used = rounds.iter().enumerate().filter_map(|(i, r)| Some((s.chosen.get(r).copied().flatten().filter(|b| can[i].contains(b))?, i))).collect();
+    for (i, r) in rounds.iter().enumerate() {
+        can[i].retain(|b| on(*b));
+        let beside = !s.auto_effects && fixed.iter().any(|f| f.1.abs_diff(i) == 1);
+        if beside || fixed.iter().any(|f| f.1 == i) || s.chosen.get(r) == Some(&None) { can[i].clear() }
+    }
     // The dive is for the rounds under the open sky; the ones under a roof are for when those are not enough.
     let (open, roofed): (Vec<usize>, Vec<usize>) = (0..can.len()).filter(|i| can[*i].contains(&Big::Dive)).partition(|i| sky(&with(&plan.me[of(&plan, rounds[*i]).0], Big::Dive)));
     if open.len() >= if s.auto_effects { 2 } else { s.dives } {
@@ -251,8 +259,13 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     }
     plan.big = if s.auto_effects {
         let weight: Vec<usize> = rounds.iter().map(|r| info.rounds[r].kills.len() + if info.rounds[r].clutch > 0 { 2 } else { 0 }).collect();
-        effects::fill(&can, &weight, &past.videos)
-    } else { effects::pick(&wanted, &can, &past.videos) };
+        effects::fill(&can, &weight, &past.videos, &fixed)
+    } else {
+        let left = wanted.map(|(b, n)| (b, n.saturating_sub(fixed.iter().filter(|f| f.0 == b).count())));
+        let mut all = [effects::pick(&left, &can, &past.videos), fixed].concat();
+        all.sort_by_key(|b| b.1);
+        all
+    };
     for (big, place) in plan.big.clone() {
         let (first, last) = of(&plan, rounds[place]);
         match big {
@@ -527,15 +540,15 @@ pub fn run(
     let copies = tempfile::tempdir().map_err(err)?; // before `idle`: CS2 leaves them first
     let mut idle: Option<Session> = None;
     for (m, (demo, home)) in demos.iter().zip(&roots).enumerate() {
-        let mut extras = vec![];
+        let (mut extras, mut wet) = (vec![], vec![]);
         let todo: Vec<Job> = todo.iter().filter(|j| j.of() == m).map(|j| {
             let (mut j, moved) = (j.local(), j.start - j.local().start);
             let kills: Vec<_> = j.before.iter().copied().filter(|_| s.feed && j.kind == Kind::Me).collect();
-            let rain = if s.weather == "rain" { std::iter::once(j.slot).chain(j.kills.first().filter(|_| j.cine.is_some()).map(|k| k.victim_slot)).collect() } else { vec![] };
-            if !kills.is_empty() || !rain.is_empty() {
+            if !kills.is_empty() || s.weather == "rain" {
                 j.lead = j.lead.min(plan::lead(info, j.start + moved - EARLY, j.slot) - moved);
-                extras.push(Extra { at: j.lead + 8, slot: j.slot, kills: kills.into_iter().filter(|k| k.0 < j.lead).collect(), rain });
+                extras.push(Extra { at: j.lead + 8, slot: j.slot, kills: kills.into_iter().filter(|k| k.0 < j.lead).collect(), ..Default::default() });
             }
+            if s.weather == "rain" { wet.push(j.clone()) }
             j
         }).collect();
         let scenes: Vec<&Scene> = scenes.iter().filter(|s| s.of == m && !portrait_files(&s.files[0])[1].is_file()).collect();
@@ -548,6 +561,12 @@ pub fn run(
         crate::skins::write(s, &info.me_id, &info.me_name)?;
         let mut session: Option<Session> = None;
         let mut played = demo.clone();
+        if !wet.is_empty() {
+            match rain(demo, &info.maps[m], &crate::cine::kills(info, m), &wet) {
+                Ok(rain) => extras.extend(rain),
+                Err(e) => say(&t!("Warning: without the rain in this match. {e}", "Aviso: sem a chuva nesta partida. {e}")),
+            }
+        }
         if !extras.is_empty() {
             let copy = copies.path().join(format!("{m}.dem"));
             match crate::extra::copy(demo, &copy, &extras) {
@@ -658,6 +677,27 @@ pub fn run(
     Ok(outcome(videos, None, failed))
 }
 
+/// The rain for these clips (local ticks), around wherever the camera is in each: my eyes, or a camera that flies.
+fn rain(demo: &Path, map: &str, kills: &[i32], jobs: &[Job]) -> Res<Vec<Extra>> {
+    const EACH: usize = 8; // ticks
+    let walls = crate::cams::walls_of(map).ok_or(tr!("The map is not in this CS2.", "O mapa não está neste CS2."))?;
+    let ticks: std::collections::BTreeSet<i32> = jobs.iter().flat_map(|j| (j.lead + 8..=j.end).step_by(EACH)).collect();
+    let all = crate::cine::tracks(demo, ticks.into_iter().collect())?;
+    let clips: Vec<_> = jobs.iter().map(|j| {
+        let flight = j.cine.and_then(|b| crate::cine::camera(b, demo, kills, j)).unwrap_or_default();
+        (j.lead + 8..=j.end).step_by(EACH).filter_map(|t| {
+            // until a camera starts it waits where it will be, and a replay ends where it stopped
+            let far = flight.first().filter(|p| t < p.0).or_else(|| flight.iter().find(|p| p.0 >= t)).or(flight.last().filter(|_| j.kind == Kind::Replay));
+            let slot = j.switches.iter().rev().find(|s| s.0 <= t).map_or(j.slot, |s| s.1);
+            let (ticks, at) = all.get(&i64::from(slot))?;
+            let i = ticks.partition_point(|x| *x < f64::from(t)).min(ticks.len() - 1);
+            let eye = [at[i][0], at[i][1], at[i][2] + crate::cine::EYE];
+            Some((t, slot, eye, far.map_or(eye, |p| p.1)))
+        }).collect()
+    }).collect();
+    Ok(crate::extra::rains(&walls, &clips))
+}
+
 /// Makes videos of the clips already recorded.
 struct Studio<'a> {
     s: &'a Settings, ffmpeg: &'a Path, encoder: &'a str, roots: &'a [PathBuf], root: &'a Path, demos: &'a [PathBuf], info: &'a Info, music: Option<&'a Music>, past: &'a History,
@@ -675,7 +715,8 @@ impl Studio<'_> {
         // lets "Videos" suggest the texts of this video, and make Shorts of it later
         let meta = library::Meta { credit: crate::songs::credit(song), music: song.into(), demos: self.demos.to_vec(), ..meta };
         std::fs::write(out.with_extension("json"), serde_json::to_string(&meta).map_err(err)?).map_err(err)?;
-        if kind != Kind::Match { History::add(short, big)? }
+        // Offline test recordings must not change the next automatic selection.
+        if !cfg!(test) && kind != Kind::Match { History::add(short, big)? }
         (self.step)();
         Ok(out)
     }
@@ -1211,6 +1252,21 @@ mod tests {
         // a camera that cannot be made is left out, and said
         let p = plan(&info, &s, &HashSet::new(), None, &|j| j.cine != Some(Big::Orbit), &|_| true, &History::default());
         assert!(p.big.len() == 8 && effects::notice(&effects::wanted(&s), &p.big, p.rounds.len()).is_some());
+    }
+
+    #[test]
+    fn the_effect_chosen_for_a_round_stays_in_it() {
+        let info = rounds(9);
+        for auto_effects in [true, false] {
+            let s = Settings { auto_effects, order: "match".into(), intro: false, include_victims: false, chosen: [(3, Some(Big::Death)), (4, Some(Big::Orbit)), (5, None), (6, Some(Big::Dive))].into(), ..Default::default() };
+            let p = plan(&info, &s, &HashSet::new(), None, &|j| j.cine != Some(Big::Dive), &|_| true, &History::default());
+            let of = |r: i32| p.big.iter().find(|b| p.rounds[b.1] == r).map(|b| b.0);
+            assert_eq!((of(3), of(4), of(5)), (Some(Big::Death), Some(Big::Orbit), None));
+            assert_ne!(of(6), Some(Big::Dive), "no camera for it: the app chooses");
+            assert!(p.big.iter().map(|b| b.1).collect::<HashSet<_>>().len() == p.big.len() && p.big.windows(2).all(|w| w[0].1 < w[1].1));
+            assert!(p.can.len() == 9 && p.can[0].contains(&Big::Orbit) && !p.can[0].contains(&Big::Dive));
+            assert!(p.victim.iter().any(|j| j.round == 3) && p.replay.iter().any(|j| j.round == 4 && j.cine == Some(Big::Orbit)));
+        }
     }
 
     /// With a song: a kill shown again falls on a hit too, and is recorded whole.

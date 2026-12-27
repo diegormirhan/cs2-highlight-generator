@@ -17,73 +17,113 @@
 
 ## What it does
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/plays.webp" alt="Chooses the best plays"></td>
-    <td width="50%"><img src="assets/readme/recording.webp" alt="Records without getting in the way"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Chooses the best plays</strong><br>Each round is scored by its kills, clutch, health, weapons and moment of the match. You pick what goes in.</td>
-    <td valign="top"><strong>Records without getting in the way</strong><br>CS2 runs hidden: it does not show on the screen, take the focus or make a sound.</td>
-  </tr>
-</table>
+Click any screenshot to open its walkthrough. The matches, names and statistics are examples.
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/thumbnails.webp" alt="Draws the thumbnails"></td>
-    <td width="50%"><img src="assets/readme/shorts.webp" alt="Makes the Shorts"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Draws the thumbnails</strong><br>More than 15 styles, with your player and your weapon, in the color you like. The title, description and tags come written.</td>
-    <td valign="top"><strong>Makes the Shorts</strong><br>Vertical videos of the rounds you choose, with thumbnails in 9:16. <strong>Post</strong> publishes on YouTube and opens Instagram or TikTok.</td>
-  </tr>
-</table>
+### Choose the plays
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/clips.webp" alt="Records while you play"></td>
-    <td width="50%"><img src="assets/readme/replay.webp" alt="Keeps the last minutes"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Records while you play</strong><br>Multikills become clips by themselves in Competitive and Premier. F8 saves any play, and the list is separated by day.</td>
-    <td valign="top"><strong>Keeps the last minutes</strong><br>Replay Buffer films the window of Discord, or of another app. F9 saves what just happened, with your voice if you want.</td>
-  </tr>
-</table>
+Open a match and pick the kills to keep. Drag a round along the timeline to move it in the video.
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/stats.webp" alt="Shows your progress"></td>
-    <td width="50%"><img src="assets/readme/skins.webp" alt="Changes the skins of the video"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Shows your progress</strong><br>Rating 3.0, K/D, maps, times of day and weapons, with the whole history of your account.</td>
-    <td valign="top"><strong>Changes the skins of the video</strong><br>Knives, gloves, weapons and agents, only in the video. Nothing changes in your account.</td>
-  </tr>
-</table>
+[![Match review with the kill list and round timeline](assets/readme/plays.webp)](assets/readme/plays.mp4)
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/music.webp" alt="Finds the music"></td>
-    <td width="50%"><img src="assets/readme/optimize.webp" alt="Prepares the PC"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Finds the music</strong><br>Listen on YouTube Music or NCS and use the song with one click, or paste a link to get it in MP3 or MP4.</td>
-    <td valign="top"><strong>Prepares the PC</strong><br>Shows how busy the PC is and what holds your FPS, and frees memory and disk. It never touches CS2.</td>
-  </tr>
-</table>
+[Watch the video](assets/readme/plays.mp4)
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/readme/publish.webp" alt="Publishes on YouTube"></td>
-    <td width="50%"><img src="assets/readme/glass.webp" alt="Looks like glass"></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Publishes on YouTube</strong><br>Check the thumbnail, the texts and who can watch, and the app sends the video. If the internet drops, it goes on from where it was.</td>
-    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes, eight colors and zoom from 80% to 150%.</td>
-  </tr>
-</table>
+### Preview an effect for each round
 
-And also:
+Click a round or press **Enter**. Hover over a camera or move with the arrow keys to preview it. Choose **Automatic** to let the app decide or **None** to skip the effect for that round.
+
+[![Round menu showing a preview of the dive and the effects available for that play](assets/readme/effects.webp)](assets/readme/effects.mp4)
+
+[Watch the video](assets/readme/effects.mp4)
+
+### Record in the background
+
+Click **Make the video**. The app opens the demo in a hidden CS2 window, records the clips and cuts them to the beat. Follow the progress from the recording screen.
+
+[![Recording progress for a match](assets/readme/recording.webp)](assets/readme/recording.mp4)
+
+[Watch the video](assets/readme/recording.mp4)
+
+### Design a thumbnail
+
+Pick a frame, try different layouts and change the accent color. The app draws the title over your player and weapon.
+
+[![Thumbnail editor with the selected layout and color swatches](assets/readme/thumbnails.webp)](assets/readme/thumbnails.mp4)
+
+[Watch the video](assets/readme/thumbnails.mp4)
+
+### Make vertical Shorts
+
+Select rounds from a finished video. Turn each one into a Short or join several in one vertical edit with a matching cover.
+
+[![Vertical Short and its cover](assets/readme/shorts.webp)](assets/readme/shorts.mp4)
+
+[Watch the video](assets/readme/shorts.mp4)
+
+### Review a YouTube post
+
+Check the title, description, thumbnail and visibility before you upload. The app can resume an interrupted upload.
+
+[![YouTube review screen and visibility choices](assets/readme/publish.webp)](assets/readme/publish.mp4)
+
+[Watch the video](assets/readme/publish.mp4)
+
+### Save plays while you play
+
+Automatic clips capture multikills in Competitive and Premier. Press **F8** to save a play yourself, then browse clips by day.
+
+[![Clips grouped by recording date](assets/readme/clips.webp)](assets/readme/clips.mp4)
+
+[Watch the video](assets/readme/clips.mp4)
+
+### Save the last few minutes
+
+Select an app window in Replay Buffer and choose how far back to keep. Press **F9** to save what just happened, optionally with your microphone.
+
+[![Replay Buffer with a window selected and previously saved replays](assets/readme/replay.webp)](assets/readme/replay.mp4)
+
+[Watch the video](assets/readme/replay.mp4)
+
+### Track your progress
+
+Compare rating, K/D and results across maps, weapons and times of day in your match history.
+
+[![Player statistics and performance charts](assets/readme/stats.webp)](assets/readme/stats.mp4)
+
+[Watch the video](assets/readme/stats.mp4)
+
+### Change the look of a recording
+
+Preview weapons, gloves, knives and agents for demo recordings. Your inventory stays the same.
+
+[![Skin picker for a rifle](assets/readme/skins.webp)](assets/readme/skins.mp4)
+
+[Watch the video](assets/readme/skins.mp4)
+
+### Find a soundtrack
+
+Search by link in **Download music** and follow the queue. You can also choose a song from the music panel when editing a match.
+
+[![Music search results and download queue](assets/readme/music.webp)](assets/readme/music.mp4)
+
+[Watch the video](assets/readme/music.mp4)
+
+### Check performance
+
+See CPU, GPU and memory usage before recording. Review the suggested actions and choose what to clean up.
+
+[![Performance charts and optimization options](assets/readme/optimize.webp)](assets/readme/optimize.mp4)
+
+[Watch the video](assets/readme/optimize.mp4)
+
+### Personalize the app
+
+Choose a light, dark or glass theme, pick an accent color and adjust the zoom.
+
+[![Appearance settings with themes and accent colors](assets/readme/glass.webp)](assets/readme/glass.mp4)
+
+[Watch the video](assets/readme/glass.mp4)
+
+### More editing options
 
 - **Synced music:** the best round lands on the drop, and the kills and cuts fall on the beat.
 - **Cameras of a movie:** dives, orbits, the path of the bullet, the victim's view, split screen and more.
@@ -104,7 +144,7 @@ You need Windows 10 or 11, Steam open and CS2 installed. FFmpeg, HLAE and DemoTo
 ## Use
 
 1. In **Matches**, choose a downloaded match or download one from the history.
-2. Select the rounds, choose the music and click **Make the video**.
+2. Select the rounds, click a round to preview its effects, choose the music and click **Make the video**.
 3. In **Videos**, choose the thumbnail, check the texts and click **Post**.
 
 The videos are saved in `Videos\CS2 Highlights`.

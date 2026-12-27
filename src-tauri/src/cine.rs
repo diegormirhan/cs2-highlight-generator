@@ -40,11 +40,10 @@ pub(crate) fn seen(demo_path: &Path, kills: &[i32]) -> Res<Arc<Seen>> {
     Ok(new)
 }
 
-fn read(demo_path: &Path, kills: &[i32]) -> Res<Seen> {
-    let ticks: Vec<i32> = kills.iter().flat_map(|k| (k - 576..=k + AFTER).filter(|t| t % 2 == 0).chain([*k])).collect::<BTreeSet<_>>().into_iter().collect();
+/// Where everyone was at `ticks`, by slot.
+pub(crate) fn tracks(demo_path: &Path, ticks: Vec<i32>) -> Res<HashMap<i64, Track>> {
     let cols = ["X", "Y", "Z", "pitch", "yaw"];
     let out = demo::scan(demo_path, demo::Query { player: &["X", "Y", "Z", "pitch", "yaw", "user_id"], ticks, ..Default::default() })?;
-    let grenades = demo::scan(demo_path, demo::Query { events: &["smokegrenade_detonate", "smokegrenade_expired"], ..Default::default() })?; // with the ticks the parser leaves the positions out
     let ints = demo::rows(&out, &["tick", "user_id"]);
     let f: Vec<Vec<Option<f32>>> = cols.iter().map(|c| {
         let p = out.prop_controller.prop_infos.iter().find(|p| p.prop_friendly_name == *c);
@@ -61,6 +60,13 @@ fn read(demo_path: &Path, kills: &[i32]) -> Res<Seen> {
             }
         }
     }
+    Ok(players)
+}
+
+fn read(demo_path: &Path, kills: &[i32]) -> Res<Seen> {
+    let ticks: Vec<i32> = kills.iter().flat_map(|k| (k - 576..=k + AFTER).filter(|t| t % 2 == 0).chain([*k])).collect::<BTreeSet<_>>().into_iter().collect();
+    let players = tracks(demo_path, ticks)?;
+    let grenades = demo::scan(demo_path, demo::Query { events: &["smokegrenade_detonate", "smokegrenade_expired"], ..Default::default() })?; // with the ticks the parser leaves the positions out
     let events: Vec<demo::Event> = grenades.game_events.iter().map(demo::Event).collect();
     let gone = |e: &demo::Event| events.iter().filter(|x| x.0.name == "smokegrenade_expired" && x.int("entityid") == e.int("entityid") && x.0.tick > e.0.tick).map(|x| x.0.tick).min();
     let smokes = events.iter().filter(|e| e.0.name == "smokegrenade_detonate")
@@ -135,6 +141,8 @@ pub(crate) fn smooth<const D: usize>(x: &[[f64; D]], n: usize) -> Vec<[f64; D]> 
         o
     }).collect()
 }
+
+pub(crate) fn ease(q: f64) -> f64 { let q = q.clamp(0.0, 1.0); q * q * (3.0 - 2.0 * q) }
 
 pub(crate) fn angles(d: [f64; 3]) -> [f64; 2] {
     [-d[2].atan2(d[0].hypot(d[1])).to_degrees(), d[1].atan2(d[0]).to_degrees()]
@@ -223,9 +231,9 @@ pub fn path(demo_path: &Path, kills: &[i32], job: &Job) -> Option<Vec<Point>> {
         let w = ((j as f64 - (len as f64 - 1.0 - span)) / span).clamp(0.0, 1.0);
         *a = lerp(*a, mine, w * w * (3.0 - 2.0 * w));
     }
-    let mut ang = smooth(&ang, 15);
+    let mut ang = smooth(&ang, 41); // he may drop from a ledge or jump right in front of it
     let last = ang[len - 1];
-    for (j, a) in ang[len - 8..].iter_mut().enumerate() { *a = lerp(*a, [a[0] + mine[0] - last[0], a[1] + mine[1] - last[1]], 0.1 + 0.9 * j as f64 / 7.0) }
+    for (j, a) in ang[len - 24..].iter_mut().enumerate() { *a = lerp(*a, [a[0] + mine[0] - last[0], a[1] + mine[1] - last[1]], ease((j + 1) as f64 / 24.0)) }
     // A smoke the camera would fly into: grey screen.
     if cam.iter().any(|c| smokes.iter().any(|s| (c[0] - s[0]).hypot(c[1] - s[1]) < 190.0 && (c[2] - s[2]).abs() < 160.0)) {
         return None;

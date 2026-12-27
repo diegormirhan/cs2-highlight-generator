@@ -1,7 +1,8 @@
-import { Check, ChevronLeft, Clapperboard, Star } from "lucide-react";
+import { Check, ChevronLeft, ChevronsUpDown, Clapperboard, Pin, Star } from "lucide-react";
 import { Reorder } from "motion/react";
 import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Big, type Card, type Demo, mmss, type Players, type Preview, type Settings, type Summary, when } from "./api";
+import { about, BIG, EffectMenu } from "./Effects";
 import { MapTile } from "./Matches";
 import { Songs } from "./Songs";
 import { VideoSettings } from "./SettingsPage";
@@ -19,33 +20,32 @@ const ORDER: Record<Settings["order"], string> = {
   auto: tr("The best round opens, and the music places the others", "O melhor round abre, e a música decide o lugar dos outros"), match: tr("In the order they happened", "Na ordem em que aconteceram"), best_last: tr("From the simplest to the best", "Do mais simples ao melhor"),
 };
 
-const BIG: Record<Big, string> = {
-  death: tr("Victims' views", "Visão das vítimas"), path: tr("Camera path", "Caminho de câmera"), freeze: tr("Freeze frame", "Imagem congelada"),
-  dive: tr("Dive from above", "Mergulho do alto"), travel: tr("Tracking shot", "Travelling lateral"), dolly: tr("Dolly zoom", "Dolly zoom"), xray: tr("Behind the wall", "Atrás da parede"),
-  orbit: tr("Orbit", "Órbita"), bullet: tr("Bullet camera", "Câmera da bala"), angle: tr("Another angle", "Outro ângulo"), enemy: tr("Replay by the enemy", "Replay do inimigo"), split: tr("Split screen", "Tela dividida"),
-};
-
-/** The other big effects, off at first: setting, kind, what it shows. In the order that settles a tie (`effects::ALL`). */
+/** The other big effects, off at first: setting, kind. In the order that settles a tie (`effects::ALL`). */
 const CAMERAS = [
-  ["dives", "dive", tr("From high over the map into your eyes", "Do alto do mapa até os seus olhos")],
-  ["travels", "travel", tr("Beside you as you move, before the first kill", "Ao seu lado enquanto você anda, antes da primeira kill")],
-  ["dollies", "dolly", tr("The background stretches, before the first kill", "O fundo se estica, antes da primeira kill")],
-  ["xrays", "xray", tr("The enemy behind the wall, before your shot", "O inimigo atrás da parede, antes do seu tiro")],
-  ["orbits", "orbit", tr("Around you, with time almost stopped, at the last kill", "Em volta de você, com o tempo quase parado, na última kill")],
-  ["bullets", "bullet", tr("The kill again, following the bullet", "A kill de novo, seguindo a bala")],
-  ["angles", "angle", tr("The kill again, from outside", "A kill de novo, vista de fora")],
-  ["enemy_replays", "enemy", tr("A flick or a kill through a wall, as the enemy saw it", "Um flick ou uma kill pela parede, como o inimigo viu")],
-  ["splits", "split", tr("You and the enemy side by side, at the last kill", "Você e o inimigo lado a lado, na última kill")],
+  ["dives", "dive"],
+  ["travels", "travel"],
+  ["dollies", "dolly"],
+  ["xrays", "xray"],
+  ["orbits", "orbit"],
+  ["bullets", "bullet"],
+  ["angles", "angle"],
+  ["enemy_replays", "enemy"],
+  ["splits", "split"],
 ] as const;
 
-/** The rounds as they come in the video. Dragging one, or moving it with the arrow keys, changes the order. */
-function Strip({ cards, demos, set }: { cards: Card[]; demos: Demo[]; set: (rounds: number[]) => void }) {
+type Chosen = Record<number, Big | null>;
+
+/** The rounds as they come in the video. Dragging one, or moving it with the arrow keys, changes the order; a click, its effect. */
+function Strip({ cards, demos, set, chosen, choose }: { cards: Card[]; demos: Demo[]; set: (rounds: number[]) => void; chosen: Chosen; choose: (id: number, big?: Big | null) => void }) {
+  const [open, setOpen] = useState<number | null>(null);
   const [order, setOrder] = useState(cards.map((c) => c.id));
   const now = useRef(order);
   const move = (ids: number[]) => { now.current = ids; setOrder(ids); };
   useEffect(() => move(cards.map((c) => c.id)), [cards]);
   const drop = () => { if (now.current.some((id, i) => id !== cards[i]?.id)) set(now.current); };
   const key = (e: KeyboardEvent, id: number) => {
+    if (e.target !== e.currentTarget) return; // in the menu
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(id); return; }
     const at = order.indexOf(id), to = at + ({ ArrowLeft: -1, ArrowRight: 1 }[e.key] ?? 0);
     if (to === at || to < 0 || to >= order.length) return;
     e.preventDefault();
@@ -57,15 +57,17 @@ function Strip({ cards, demos, set }: { cards: Card[]; demos: Demo[]; set: (roun
       {order.map((id) => {
         const c = cards.find((c) => c.id === id);
         if (!c) return null;
+        const selected = chosen[id] === c.big ? chosen[id] : undefined;
         const extras = [c.clutch && `1x${c.clutch}`, c.slow && tr("Slow motion", "Câmera lenta")].filter(Boolean).join(" · ");
         return (
-          <Reorder.Item key={id} value={id} tabIndex={0} onKeyDown={(e) => key(e, id)} onDragEnd={drop} whileDrag={{ scale: 1.04, zIndex: 2 }}
-            aria-label={tr(`Round ${c.round}, place ${order.indexOf(id) + 1} of ${order.length}. The arrow keys move it.`, `Round ${c.round}, posição ${order.indexOf(id) + 1} de ${order.length}. As setas mudam o lugar.`)}>
+          <Reorder.Item key={id} value={id} data-round={id} tabIndex={0} onKeyDown={(e) => key(e, id)} onDragEnd={drop} onTap={() => setOpen(id)} aria-haspopup="menu" whileDrag={{ scale: 1.04, zIndex: 2 }}
+            aria-label={tr(`Round ${c.round}, place ${order.indexOf(id) + 1} of ${order.length}. The arrow keys move it, and Enter changes its effect.`, `Round ${c.round}, posição ${order.indexOf(id) + 1} de ${order.length}. As setas mudam o lugar, e Enter muda o efeito.`)}>
             <span><strong>Round {c.round}</strong><small>{mmss(c.seconds)}</small></span>
             {demos.length > 1 && <small>{demos[c.match]?.info?.map}</small>}
             <small>{c.badge || tr("1 kill", "1 kill")}</small>
             {extras && <small>{extras}</small>}
-            {c.big && <b>{BIG[c.big]}</b>}
+            <b className={c.big ? "" : "none"}>{c.big ? BIG[c.big] : tr("No effect", "Sem efeito")}{selected !== undefined && <Pin size={11} aria-label={tr("chosen by you", "escolhido por você")} />}<ChevronsUpDown size={12} aria-hidden /></b>
+            {open === id && <EffectMenu card={c} chosen={selected} choose={(big) => choose(id, big)} close={() => { setOpen(null); requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-round="${id}"]`)?.focus()); }} />}
           </Reorder.Item>
         );
       })}
@@ -78,8 +80,9 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
   const demo = demos[0], several = demos.length > 1, paths = demos.map((d) => d.path);
   const [dragged, setDragged] = useState<number[] | null>(null); // the order of this video only
   const [chosen, setShorts] = useState<number[][] | null>(null); // the rounds of each Short of this video only
+  const [effects, setEffects] = useState<Chosen>({}); // the big effects chosen for this video only
   const [choosing, setChoosing] = useState(false);
-  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }), ...(chosen && { short_rounds: chosen }) }), [several, saved, dragged, chosen]);
+  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }), ...(chosen && { short_rounds: chosen }), chosen: effects }), [several, saved, dragged, chosen, effects]);
   const [players, setPlayers] = useState<Players | null>(null);
   const [player, setPlayer] = useState("");
   const [songs, setSongs] = useState(false);
@@ -108,6 +111,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
     setSkip(new Set());
     setDragged(null);
     setShorts(null);
+    setEffects({});
     api.analyze(paths, player).then(() => live && setReady((n) => n + 1), (e) => live && setProblem(String(e)));
     return () => { live = false; };
   }, [player]);
@@ -188,9 +192,11 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             {!!view.strip.length && <>
               <div className="list-head">
                 <h2>{tr("In the video", "No vídeo")}</h2>
-                {dragged && <Button look="plain" onClick={() => setDragged(null)}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
+                {(dragged || Object.keys(effects).length > 0) && <Button look="plain" onClick={() => { setDragged(null); setEffects({}); }}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
               </div>
-              <Strip cards={view.strip} demos={demos} set={setDragged} />
+              <p className="note">{tr("Click a round to change its effect. Drag it to change its place.", "Clique em um round para trocar o efeito. Arraste para mudar de lugar.")}</p>
+              <Strip cards={view.strip} demos={demos} set={setDragged} chosen={effects}
+                choose={(id, big) => setEffects((e) => { const next = { ...e }; if (big === undefined) delete next[id]; else next[id] = big; return next; })} />
             </>}
           </>}
         </section>
@@ -221,8 +227,8 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
                 <Stepper label={tr("Rounds with a freeze frame", "Rounds com imagem congelada")} value={settings.freezes} set={(freezes) => change({ freezes })} min={0} max={10} />
               </Row>
               <Fold label={tr("More cameras", "Mais câmeras")} hint={CAMERAS.filter(([key]) => settings[key]).map(([key, big]) => `${BIG[big]} ${settings[key]}`).join(" · ") || tr("None on", "Nenhuma ligada")}>
-                {CAMERAS.map(([key, big, hint]) => (
-                  <Row key={key} label={BIG[big]} hint={hint}>
+                {CAMERAS.map(([key, big]) => (
+                  <Row key={key} label={BIG[big]} hint={about(big)}>
                     <Stepper label={tr(`Rounds with: ${BIG[big]}`, `Rounds com: ${BIG[big]}`)} value={settings[key]} set={(n) => change({ [key]: n })} min={0} max={10} />
                   </Row>
                 ))}

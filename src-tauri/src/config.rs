@@ -29,6 +29,8 @@ pub struct Settings {
     pub rounds: Vec<i32>, // of this video, as dragged on its page
     pub intro: bool,  // title and numbers over the best round, which opens the video
     pub slowmo: bool, // last kill of a 4K, ACE or clutch
+    #[serde(skip_serializing, default)]
+    pub chosen: std::collections::BTreeMap<i32, Option<crate::effects::Big>>, // of this video: the big effect of these rounds, or none
     // The big effects: how many rounds get each (`effects`).
     pub auto_effects: bool, // the app chooses the big effects; the counts below are for when it does not
     pub death_screens: usize,
@@ -106,6 +108,7 @@ impl Default for Settings {
             join_gap: 3.0,
             order: "auto".into(),
             rounds: vec![],
+            chosen: Default::default(),
             intro: true,
             slowmo: true,
             auto_effects: true,
