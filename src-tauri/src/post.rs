@@ -13,7 +13,7 @@ pub fn cancelled() -> &'static str {
 }
 /// Where the game keeps the kill feed (5 lines): x, y, width and height, in parts of the picture.
 const FEED: [f64; 4] = [0.666, 0.069, 0.314, 0.155];
-const RAIN: i32 = -16; // dB: far under the shots and the song
+const RAIN: i32 = -19; // dB: far under the shots and the song
 const FEED_H: u32 = 300; // of a Short: it goes across the top
 const FADE_OUT: f64 = 0.8;
 pub const SLOW: f64 = 0.8; // seconds of game shown at half speed

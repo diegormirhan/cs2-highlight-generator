@@ -15,7 +15,7 @@ const EVENTS: u32 = 205; // what each game event has
 const EVENT: u32 = 207;
 const PARTICLE: u32 = 145;
 const RAIN: &str = "particles/rain_fx/rain_single_800.vpcf";
-const RAINS: u32 = 16; // at once, or it is only a drizzle
+const RAINS: u32 = 12; // at once, or it is only a drizzle
 const RAIN_OVER: f32 = 720.0; // units over the feet: it falls from there and stops at a roof
 const FOLLOW: i32 = 1; // PATTACH_ABSORIGIN_FOLLOW
 
