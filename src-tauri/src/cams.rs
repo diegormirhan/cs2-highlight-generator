@@ -10,6 +10,7 @@ use crate::cine::{self, angles, ease, interp, lerp, smooth, Point, Seen, Smoke, 
 use crate::config::{Res, Settings};
 use crate::demo::{self, Kill, TICKRATE};
 use crate::plan::Job;
+use crate::effects::Big;
 use crate::steam;
 use crate::walls::{self, Walls, Way};
 use parser::second_pass::variants::VarVec;
@@ -51,7 +52,8 @@ impl Shot {
     pub fn span(self) -> (i32, i32) {
         match self {
             Shot::Dive => (314, 58), // 4 s: faster it would be a blur
-            Shot::Travel | Shot::Xray => (230, 58),
+            Shot::Travel => (230, 58),
+            Shot::Xray => (230, 18), // join the player as they peek
             Shot::Dolly => (158, 58),
             Shot::Orbit => (24, 24),
             Shot::Bullet => (48, 24),
@@ -79,6 +81,61 @@ pub fn path(shot: Shot, demo: &Path, kills: &[i32], job: &Job) -> Option<Vec<Poi
     let seen = cine::seen(demo, kills).ok()?;
     let sc = Scene::new(&seen, k)?;
     fly(shot, &sc, &*space(demo).ok()?, job.start)
+}
+
+/// A manual choice can be a stationary player or a very short shot. Keep the motion local
+/// when the longer route used by the automatic editor did not fit.
+pub fn requested(big: Big, demo: &Path, kills: &[i32], job: &Job) -> Option<Vec<Point>> {
+    let seen = cine::seen(demo, kills).ok()?;
+    let sc = Scene::new(&seen, job.kills.first()?)?;
+    compact(big, &sc, &*space(demo).ok()?, job.start)
+}
+
+fn compact(big: Big, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
+    let (before, after) = big.span();
+    let k = sc.kill.tick;
+    let end = if big.opens() { k - after } else { k + after };
+    let ticks: Vec<_> = (start.max(k - before)..=end).collect();
+    if ticks.len() < 2 { return None }
+    if big == Big::Bullet { return projectile(sc, &ticks, true) }
+    let (mut cam, mut ang, mut zoom) = (vec![], vec![], vec![]);
+    let yaw = look(&sc.eye(k), &sc.enemy(k))[1];
+    for (i, &t) in ticks.iter().enumerate() {
+        let q = ease(i as f64 / (ticks.len() - 1) as f64);
+        let (me, foe) = (sc.eye(t), sc.enemy(t));
+        let (center, dir, radius, target) = match big {
+            Big::Dive => (me, [0.0, 0.0, 1.0], 330.0 - 240.0*q, add(&me, &flat(yaw), 32.0)),
+            Big::Travel => (me, flat(yaw + 115.0 - 50.0*q), 100.0, me),
+            Big::Dolly => (me, flat(yaw + 180.0), 150.0 - 100.0*q, me),
+            Big::Orbit => (me, flat(yaw + 110.0 + 140.0*q), 120.0, me),
+            Big::Angle => (me, flat(yaw + 125.0), 130.0, lerp(me, foe, 0.25)),
+            Big::Xray => (foe, flat(yaw), 75.0, me),
+            Big::Path => (foe, flat(yaw + 65.0 + 50.0*q), 88.0, foe),
+            _ => return None,
+        };
+        let r = match &sp.walls {
+            Some(w) => w.hits(&center, &add(&center, &dir, radius)).first().map_or(radius, |h| (radius*h - 10.0).max(0.0)),
+            None => sp.reach(&center, &dir, radius),
+        };
+        let pos = add(&center, &dir, r);
+        cam.push(pos);
+        ang.push(look(&pos, &target));
+        zoom.push(if big == Big::Dolly { 38.0 + 52.0*q } else { FOV });
+    }
+    let cam = smooth(&cam, 7);
+    if big.opens() {
+        let n = (ticks.len() / 2).max(1);
+        let mut out = land(sc, &ticks, &cam, &ang, &zoom, n, n.min(36));
+        if let Some(w) = sp.walls.as_ref().filter(|_| matches!(big, Big::Path | Big::Xray)) {
+            for (i, p) in out.iter_mut().enumerate().skip(ticks.len() - n) {
+                p.1 = beyond(w, &cam[i], &sc.eye(p.0), p.1);
+            }
+        }
+        Some(out)
+    } else {
+        for i in 1..ang.len() { ang[i][1] = near(ang[i][1], ang[i-1][1]) }
+        Some((0..ticks.len()).map(|i| (ticks[i], cam[i], ang[i], zoom[i])).collect())
+    }
 }
 
 /// Whether there is only sky over me where the dive of `job` arrives.
@@ -401,7 +458,7 @@ fn xray(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
         if gap < 60.0 { break }
         let cam: Vec<V3> = foe.iter().zip(&away).map(|(c, a)| add(c, &flat(a[0] + side), gap)).collect();
         let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, m)).collect();
-        let mut out = land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], n, n);
+        let mut out = land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], n, n.min(80));
         if let Some(w) = &sp.walls {
             for (p, c) in out.iter_mut().zip(&cam) { p.1 = beyond(w, c, &sc.eye(p.0), p.1) }
         }
@@ -460,16 +517,20 @@ fn orbit(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
 }
 
 fn bullet(sc: &Scene, ticks: &[i32]) -> Option<Vec<Point>> {
+    projectile(sc, ticks, false)
+}
+
+fn projectile(sc: &Scene, ticks: &[i32], manual: bool) -> Option<Vec<Point>> {
     let k = sc.kill;
     let (eye, foe) = (sc.eye(k.tick), sc.enemy(k.tick));
     let far = dist(&eye, &foe);
     // Through a wall or a smoke the line is not free; otherwise the shot itself proves it is.
-    if k.wallbang || k.thrusmoke || far < if SNIPERS.contains(&k.weapon.as_str()) { 500.0 } else { 1100.0 } {
+    if !manual && (k.wallbang || k.thrusmoke || far < if SNIPERS.contains(&k.weapon.as_str()) { 500.0 } else { 1100.0 }) {
         return None;
     }
     let hit = add(&foe, &[0.0, 0.0, 1.0], if k.headshot { 0.0 } else { -14.0 });
     let l = dist(&eye, &hit);
-    let (a, b) = (lerp(eye, hit, 45.0 / l), lerp(eye, hit, 1.0 - 90.0 / l));
+    let (a, b) = (lerp(eye, hit, (45.0 / l).min(0.18)), lerp(eye, hit, 1.0 - (90.0 / l).min(0.32)));
     let n = f64::from(k.tick - ticks[0]);
     Some(ticks.iter().map(|t| {
         let q = f64::from(t - ticks[0]) / n;
@@ -573,6 +634,21 @@ mod tests {
     }
 
     fn start(shot: Shot) -> i32 { KILL - shot.span().0 }
+
+    #[test]
+    fn manual_shots_cover_short_distances() {
+        let k = kill("awp");
+        let sc = scene(&k, 120.0, &[]);
+        let sp = square();
+        for b in crate::effects::ALL.into_iter().filter(|b| b.opens() || b.shot().is_some()) {
+            let path = compact(b, &sc, &sp, k.tick - b.span().0).unwrap();
+            assert!(path.iter().all(|p| p.1.iter().chain(&p.2).all(|v| v.is_finite())));
+            if b.opens() {
+                let p = path.last().unwrap();
+                assert!(dist(&p.1, &sc.eye(p.0)) < 0.01);
+            }
+        }
+    }
 
     #[test]
     fn every_shot_flies_softly_and_ends_where_it_must() {

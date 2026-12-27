@@ -194,7 +194,6 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
                 <h2>{tr("In the video", "No vídeo")}</h2>
                 {(dragged || Object.keys(effects).length > 0) && <Button look="plain" onClick={() => { setDragged(null); setEffects({}); }}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
               </div>
-              <p className="note">{tr("Click a round to change its effect. Drag it to change its place.", "Clique em um round para trocar o efeito. Arraste para mudar de lugar.")}</p>
               <Strip cards={view.strip} demos={demos} set={setDragged} chosen={effects}
                 choose={(id, big) => setEffects((e) => { const next = { ...e }; if (big === undefined) delete next[id]; else next[id] = big; return next; })} />
             </>}
@@ -217,7 +216,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <Group title={tr("Big effects", "Efeitos grandes")} note={settings.auto_effects ? undefined : view?.notice ?? tr("One for each round at most, with a round free between two of them.", "No máximo um por round, com um round livre entre dois deles.")}>
               <SwitchRow label={tr("Automatic", "Automático")} hint={tr("In at least 8 of each 10 rounds, each time a different one, and in all with 3 kills or more", "Em pelo menos 8 de cada 10 rounds, cada vez um diferente, e em todos com 3 kills ou mais")} on={settings.auto_effects} set={(auto_effects) => change({ auto_effects })} />
               {!settings.auto_effects && <>
-              <Row label={tr("Victims' views", "Visão das vítimas")} hint={tr("In how many rounds: only 2 kills or more, never a clutch", "Em quantos rounds: só com 2 kills ou mais, nunca em clutch")}>
+              <Row label={tr("Victims' views", "Visão das vítimas")} hint={tr("How many rounds the app should choose", "Quantos rounds o app deve escolher")}>
                 <Stepper label={tr("Rounds with the victims' views", "Rounds com a visão das vítimas")} value={settings.include_victims ? settings.death_screens : 0} set={(n) => change({ death_screens: n, include_victims: n > 0 })} min={0} max={10} />
               </Row>
               <Row label={tr("Camera path", "Caminho de câmera")} hint={tr("From in front of the victim to your eyes", "Da frente da vítima até os seus olhos")}>
@@ -237,7 +236,8 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             </Group>
           )}
           {!whole && (
-            <Group title={tr("Length of each kill", "Duração de cada kill")} note={settings.music ? tr("This is the most: the music decides how much of each play to show.", "É o máximo: a música escolhe quanto mostrar de cada jogada.") : tr("A single kill gets up to 4 s.", "Uma kill sozinha fica com até 4 s.")}>
+            <Group title={tr("Play length", "Duração da jogada")} note={settings.uncut ? tr("Before and after apply to the first and last selected kills. Everything in between stays in the video.", "Antes e depois valem para a primeira e a última kill selecionadas. Tudo entre elas fica no vídeo.") : settings.music ? tr("This is the most: the music decides how much of each play to show.", "É o máximo: a música escolhe quanto mostrar de cada jogada.") : tr("A single kill gets up to 4 s.", "Uma kill sozinha fica com até 4 s.")}>
+              <SwitchRow label={tr("Uncut plays", "Jogadas sem cortes")} hint={tr("Keep each round in one take", "Mantenha a jogada de cada round em um único trecho")} on={settings.uncut} set={(uncut) => change({ uncut })} />
               <Row label={tr("Before", "Antes")}><Stepper label={tr("Seconds before the kill", "Segundos antes da kill")} value={settings.pre} set={(pre) => change({ pre })} min={1} max={15} step={0.5} unit=" s" /></Row>
               <Row label={tr("After", "Depois")}><Stepper label={tr("Seconds after the kill", "Segundos depois da kill")} value={settings.post} set={(post) => change({ post })} min={0.5} max={10} step={0.5} unit=" s" /></Row>
             </Group>
@@ -247,7 +247,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <SwitchRow label={tr("Intro", "Abertura")} hint={tr("Title over your best round, which opens the video", "Título sobre o seu melhor round, que abre o vídeo")} on={settings.intro} set={(v) => change({ intro: v })} />
             {!whole && <SwitchRow label={tr("Slow motion", "Câmera lenta")} hint={tr("On the last kill of a 4K, ACE or clutch", "Na última kill de 4K, ACE ou clutch")} on={settings.slowmo} set={(v) => change({ slowmo: v })} />}
           </Group>
-          <Group title={tr("Music", "Música")} note={settings.music ? tr("The app listens to the song before recording: the best play lands on the drop, and the other kills and the cuts fall on the beat.", "O app ouve a música antes de gravar: a melhor jogada entra no drop, e as outras kills e os cortes caem na batida.") : undefined}>
+          <Group title={tr("Music", "Música")} note={settings.music && !whole && settings.uncut ? tr("The music plays without shortening your plays.", "A música toca sem encurtar as jogadas.") : settings.music ? tr("The app listens to the song before recording: the best play lands on the drop, and the other kills and the cuts fall on the beat.", "O app ouve a música antes de gravar: a melhor jogada entra no drop, e as outras kills e os cortes caem na batida.") : undefined}>
             <Row label={tr("Find a song", "Procurar música")} hint={tr("On YouTube Music or NCS", "No YouTube Music ou na NCS")}>
               <Button onClick={() => setSongs(true)}>{tr("Browse songs…", "Ver músicas…")}</Button>
             </Row>

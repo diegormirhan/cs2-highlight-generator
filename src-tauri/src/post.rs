@@ -351,7 +351,10 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
     let n = clips.len();
     let shortest = clips.iter().map(Clip::length).fold(f64::MAX, f64::min);
     let fades = fades(&clips, if shortest > 2.0 * s.crossfade { s.crossfade } else { 0.0 });
-    let cues = music.map_or(vec![], |m| music::arrange(&mut clips, m, &fades, !vertical));
+    let cues = music.map_or(vec![], |m| {
+        if s.uncut && s.mode != "match" && !vertical { vec![(0.0, 0.0)] }
+        else { music::arrange(&mut clips, m, &fades, !vertical) }
+    });
     if let (Some(_), false, Some(k)) = (&lines, vertical, clips[0].kills.first().copied()) {
         if let Some(card) = &mut clips[0].card { card.0 = k } // as late as it can be: the title comes first
     }

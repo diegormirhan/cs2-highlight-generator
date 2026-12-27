@@ -67,7 +67,11 @@ impl Big {
 
     /// End of the name of its clips, so that one is never taken for another.
     pub fn tag(self) -> String {
-        if self == Big::Path { "cena".into() } else { format!("{self:?}").to_lowercase() }
+        match self {
+            Big::Path => "cena".into(),
+            Big::Xray => "xray2".into(), // do not reuse the earlier handoff behind the wall
+            _ => format!("{self:?}").to_lowercase(),
+        }
     }
 
     fn name(self) -> &'static str {

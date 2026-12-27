@@ -97,7 +97,7 @@ fn at(j: &Job, tick: i32) -> f64 {
 /// What the video may show of the clip: with a song all that was recorded, as `music::arrange` chooses.
 fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let kills: Vec<f64> = j.kills.iter().map(|k| at(j, k.tick)).collect();
-    let (from, to) = if s.music.is_empty() { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
+    let (from, to) = if s.music.is_empty() || s.uncut && s.mode != "match" { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
     let slow = kills.last().copied().filter(|_| s.slowmo && j.slow && j.freeze.is_none());
     let cam = j.cine.filter(|b| b.opens());
     let least = match j.kind {
@@ -163,6 +163,7 @@ fn top<'a>(jobs: impl Iterator<Item = &'a Job>) -> f64 {
 /// order, in which of its parts each round comes; only that is recorded. The big effects go in once the order is known.
 /// `free`: whether the camera of a clip (`Job::cine`) can be made.
 pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>, free: &dyn Fn(&Job) -> bool, sky: &dyn Fn(&Job) -> bool, past: &History) -> Plan {
+    let song = song.filter(|_| !s.uncut || s.mode == "match"); // no beat cuts or rounds dropped to fit the song
     const LONG: f64 = 6.0; // before the first kill of the video, for the title and the song to build up
     const SPARE: i32 = 16; // recorded around each cut: a quarter of a second
     let mut plan = plan::build(info, &Settings { include_victims: true, ..s.clone() }, skip); // `wanted` says whether they go in by themselves
@@ -246,7 +247,7 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     }).collect();
     plan.can = can.clone();
     // What the person chose for a round stays there, and the others make room for it.
-    let fixed: effects::Used = rounds.iter().enumerate().filter_map(|(i, r)| Some((s.chosen.get(r).copied().flatten().filter(|b| can[i].contains(b))?, i))).collect();
+    let fixed: effects::Used = rounds.iter().enumerate().filter_map(|(i, r)| Some((s.chosen.get(r).copied().flatten()?, i))).collect();
     for (i, r) in rounds.iter().enumerate() {
         can[i].retain(|b| on(*b));
         let beside = !s.auto_effects && fixed.iter().any(|f| f.1.abs_diff(i) == 1);
@@ -270,10 +271,28 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
         let (first, last) = of(&plan, rounds[place]);
         match big {
             Big::Death => plan.victim.extend(views.iter().filter(|j| j.round == rounds[place]).cloned()),
-            Big::Freeze => (plan.me[last].freeze, plan.me[last].slow) = (Some(word(&info.rounds[&rounds[place]])), false),
+            Big::Freeze => {
+                let label = word(&info.rounds[&rounds[place]]);
+                plan.me[last].freeze = Some(if label.is_empty() { "1K".into() } else { label });
+                plan.me[last].slow = false;
+            }
             Big::Split => plan.me[last].split = true,
-            b if b.opens() => fly(info, &mut plan.me[first], b),
-            b => { let job = again(&plan, b, rounds[place]); plan.replay.extend(job) }
+            b if b.opens() => {
+                let j = &mut plan.me[first];
+                let start = j.start;
+                fly(info, j, b);
+                if s.uncut && start < j.start {
+                    j.start = start;
+                    j.cut.0 = start;
+                    plan::finish(info, j);
+                }
+            }
+            b => {
+                let j = &plan.me[last];
+                // Prefer a fitting kill. For a manual replay any selected kill works.
+                let job = again(&plan, b, rounds[place]).unwrap_or_else(|| replay(info, s, b, j.kills.last().unwrap(), j));
+                plan.replay.push(job);
+            }
         }
     }
     plan.rounds = rounds;
@@ -481,7 +500,7 @@ pub fn run(
     say(tr!("Choosing the effects…", "Escolhendo os efeitos…"));
     let past = History::load(s);
     let mut plan = self::plan(info, s, skip, music.as_deref(), &|j| crate::cine::free(demos, info, j), &|j| crate::cine::outdoors(demos, info, j), &past);
-    if let Some(text) = effects::notice(&effects::wanted(s), &plan.big, plan.rounds.len()) { say(&text) }
+    if let Some(text) = plan.notice(s) { say(&text) }
     let roots = demos.iter().zip(&info.maps).map(|(d, m)| output_folder(s, d, m)).collect::<Res<Vec<_>>>()?;
     if script {
         plan.replay.retain(|j| j.cine == Some(Big::Enemy)); // the others need the free camera of HLAE
@@ -562,7 +581,7 @@ pub fn run(
         let mut session: Option<Session> = None;
         let mut played = demo.clone();
         if !wet.is_empty() {
-            match rain(demo, &info.maps[m], &crate::cine::kills(info, m), &wet) {
+            match rain(s, demo, &info.maps[m], &crate::cine::kills(info, m), &wet) {
                 Ok(rain) => extras.extend(rain),
                 Err(e) => say(&t!("Warning: without the rain in this match. {e}", "Aviso: sem a chuva nesta partida. {e}")),
             }
@@ -608,8 +627,11 @@ pub fn run(
             std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
             tried += 1;
             say(&t!("{map}Recording clip {tried} of {missing}", "{map}Gravando clipe {tried} de {missing}"));
-            let camera = j.cine.and_then(|b| crate::cine::camera(b, demo, &crate::cine::kills(info, m), j));
+            let camera = recording_camera(s, demo, &crate::cine::kills(info, m), j);
             if camera.is_none() && j.cine.is_some_and(|b| b != Big::Enemy) {
+                if s.chosen.get(&j.round) == Some(&j.cine) {
+                    return Err(t!("Round {} lacks camera data in the demo.", "Faltam dados de câmera na demo do round {}.", j.round));
+                }
                 say(tr!("Warning: the camera path was left out of this play.", "Aviso: o caminho da câmera ficou de fora nesta jogada."));
                 if j.kind == Kind::Replay {
                     done += 1; // nothing of it to show
@@ -677,14 +699,24 @@ pub fn run(
     Ok(outcome(videos, None, failed))
 }
 
-/// The rain for these clips (local ticks), around wherever the camera is in each: my eyes, or a camera that flies.
-fn rain(demo: &Path, map: &str, kills: &[i32], jobs: &[Job]) -> Res<Vec<Extra>> {
+/// Recording and rain use the same path, including when a manual shot needs a tighter route.
+fn recording_camera(s: &Settings, demo: &Path, kills: &[i32], j: &Job) -> Option<Vec<crate::cine::Point>> {
+    let b = j.cine?;
+    if b == Big::Enemy { return None }
+    let mut shot = j.clone();
+    shot.start = shot.start.max(j.kills.first()?.tick - b.span().0);
+    crate::cine::camera(b, demo, kills, &shot).or_else(|| {
+        if s.chosen.get(&j.round) == Some(&Some(b)) { crate::cams::requested(b, demo, kills, &shot) } else { None }
+    })
+}
+
+fn rain(s: &Settings, demo: &Path, map: &str, kills: &[i32], jobs: &[Job]) -> Res<Vec<Extra>> {
     const EACH: usize = 8; // ticks
     let walls = crate::cams::walls_of(map).ok_or(tr!("The map is not in this CS2.", "O mapa não está neste CS2."))?;
     let ticks: std::collections::BTreeSet<i32> = jobs.iter().flat_map(|j| (j.lead + 8..=j.end).step_by(EACH)).collect();
     let all = crate::cine::tracks(demo, ticks.into_iter().collect())?;
     let clips: Vec<_> = jobs.iter().map(|j| {
-        let flight = j.cine.and_then(|b| crate::cine::camera(b, demo, kills, j)).unwrap_or_default();
+        let flight = recording_camera(s, demo, kills, j).unwrap_or_default();
         (j.lead + 8..=j.end).step_by(EACH).filter_map(|t| {
             // until a camera starts it waits where it will be, and a replay ends where it stopped
             let far = flight.first().filter(|p| t < p.0).or_else(|| flight.iter().find(|p| p.0 >= t)).or(flight.last().filter(|_| j.kind == Kind::Replay));
@@ -1255,6 +1287,40 @@ mod tests {
     }
 
     #[test]
+    fn manual_effects_on_a_single_kill() {
+        let mut info = rounds(1);
+        info.kills.truncate(1);
+        info.rounds.get_mut(&1).unwrap().kills.truncate(1);
+        for b in crate::effects::ALL {
+            let s = Settings { only_highlights: false, intro: false, shorts: 0, chosen: [(1, Some(b))].into(), ..Default::default() };
+            let p = plan(&info, &s, &HashSet::new(), None, &|_| false, &|_| false, &History::default());
+            assert_eq!(p.big, vec![(b, 0)]);
+            if b == Big::Death { assert_eq!(p.victim.len(), 1) }
+            if b.opens() { assert_eq!(p.me[0].cine, Some(b)) }
+            if matches!(b, Big::Orbit | Big::Bullet | Big::Angle | Big::Enemy) { assert_eq!(p.replay[0].cine, Some(b)) }
+        }
+    }
+
+    #[test]
+    fn uncut_keeps_the_gap() {
+        let mut info = rounds(1);
+        let rd = info.rounds.get_mut(&1).unwrap();
+        rd.kills[1].tick = rd.kills[0].tick + 20 * TICKRATE;
+        info.kills = rd.kills.clone();
+        for uncut in [false, true] {
+            let s = Settings { uncut, only_highlights: false, intro: false, shorts: 0, chosen: [(1, None)].into(), ..Default::default() };
+            let p = plan(&info, &s, &HashSet::new(), None, &|_| false, &|_| false, &History::default());
+            assert_eq!(p.me.len(), if uncut { 1 } else { 2 });
+            if uncut {
+                assert!(p.me[0].cut.0 < info.kills[0].tick && p.me[0].cut.1 > info.kills[1].tick);
+                let music = Settings { music: "x".into(), ..s };
+                let with_song = plan(&info, &music, &HashSet::new(), Some(&music::tests::drums()), &|_| false, &|_| false, &History::default());
+                assert_eq!(with_song.me[0].cut, p.me[0].cut);
+            }
+        }
+    }
+
+    #[test]
     fn the_effect_chosen_for_a_round_stays_in_it() {
         let info = rounds(9);
         for auto_effects in [true, false] {
@@ -1262,7 +1328,7 @@ mod tests {
             let p = plan(&info, &s, &HashSet::new(), None, &|j| j.cine != Some(Big::Dive), &|_| true, &History::default());
             let of = |r: i32| p.big.iter().find(|b| p.rounds[b.1] == r).map(|b| b.0);
             assert_eq!((of(3), of(4), of(5)), (Some(Big::Death), Some(Big::Orbit), None));
-            assert_ne!(of(6), Some(Big::Dive), "no camera for it: the app chooses");
+            assert_eq!(of(6), Some(Big::Dive), "manual choices override the automatic filters");
             assert!(p.big.iter().map(|b| b.1).collect::<HashSet<_>>().len() == p.big.len() && p.big.windows(2).all(|w| w[0].1 < w[1].1));
             assert!(p.can.len() == 9 && p.can[0].contains(&Big::Orbit) && !p.can[0].contains(&Big::Dive));
             assert!(p.victim.iter().any(|j| j.round == 3) && p.replay.iter().any(|j| j.round == 4 && j.cine == Some(Big::Orbit)));

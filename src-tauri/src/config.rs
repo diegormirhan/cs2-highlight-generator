@@ -19,6 +19,8 @@ pub struct Settings {
     pub steamid: String, // empty = logged-in Steam account
     pub mode: String,    // "kills" | "match"
     pub only_highlights: bool,
+    #[serde(default)]
+    pub uncut: bool, // keep the entire play between selected kills
     pub include_victims: bool,
     pub match_spectate_when_dead: bool,
     pub pre: f64,
@@ -101,6 +103,7 @@ impl Default for Settings {
             steamid: String::new(),
             mode: "kills".into(),
             only_highlights: false,
+            uncut: false,
             include_victims: true,
             match_spectate_when_dead: true,
             pre: 4.0,

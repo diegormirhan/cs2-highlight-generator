@@ -25,7 +25,14 @@ pub struct Extra {
     pub at: i32,
     pub slot: i32,
     pub kills: Vec<(i32, i32)>, // (tick, victim's slot) of the ones of `slot` to show again, all before `at`
-    pub rain: Option<(u32, bool)>, // first particle number and whether to start or stop the group
+    pub rain: Option<(u32, Rain)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Rain {
+    Start([f32; 3]),
+    Move([f32; 3]),
+    Stop,
 }
 
 /// The sound of the rain, as an MP3, from the files of the installed CS2.
@@ -177,51 +184,71 @@ fn id(name: &str) -> u64 {
 // ---------- what is added ----------
 
 /// The rain around the player whose body is `pawn`.
-fn rain(pawn: u32, first: u32) -> Messages {
+fn rain(pawn: Option<u32>, first: u32, offset: [f32; 3]) -> Messages {
     let mut out = vec![];
     for i in 0..RAINS {
         let mut send = |what: ParticleMessage, m: CUserMsgParticleManager| {
             out.push((PARTICLE, CUserMsgParticleManager { r#type: Some(what as i32), index: Some(first + i), ..m }.encode_to_vec()))
         };
-        send(ParticleMessage::GameParticleManagerEventCreate, CUserMsgParticleManager {
-            create_particle: Some(CreateParticle { particle_name_index: Some(id(RAIN)), attach_type: Some(FOLLOW), entity_handle: Some(pawn), ..Default::default() }), ..Default::default()
-        });
-        for point in 0..3 {
-            send(ParticleMessage::GameParticleManagerEventUpdateEnt, CUserMsgParticleManager {
-                update_particle_ent: Some(UpdateParticleEnt { control_point: Some(point), entity_handle: Some(pawn), attach_type: Some(FOLLOW), ..Default::default() }), ..Default::default()
+        if let Some(pawn) = pawn {
+            send(ParticleMessage::GameParticleManagerEventCreate, CUserMsgParticleManager {
+                create_particle: Some(CreateParticle { particle_name_index: Some(id(RAIN)), attach_type: Some(FOLLOW), entity_handle: Some(pawn), ..Default::default() }), ..Default::default()
             });
-            if point < 2 { // the third one is who sees it
-                send(ParticleMessage::GameParticleManagerEventUpdateOffset, CUserMsgParticleManager {
-                    update_particle_offset: Some(UpdateParticleOffset { control_point: Some(point), origin_offset: Some(CMsgVector { x: Some(0.0), y: Some(0.0), z: Some(RAIN_OVER), w: None }), angle_offset: None }), ..Default::default()
+            for point in 0..3 {
+                send(ParticleMessage::GameParticleManagerEventUpdateEnt, CUserMsgParticleManager {
+                    update_particle_ent: Some(UpdateParticleEnt { control_point: Some(point), entity_handle: Some(pawn), attach_type: Some(FOLLOW), ..Default::default() }), ..Default::default()
                 });
             }
+        }
+        let [x, y, z] = offset;
+        for point in 0..2 { // the third one stays on the viewer
+            send(ParticleMessage::GameParticleManagerEventUpdateOffset, CUserMsgParticleManager {
+                update_particle_offset: Some(UpdateParticleOffset { control_point: Some(point), origin_offset: Some(CMsgVector { x: Some(x), y: Some(y), z: Some(RAIN_OVER + z), w: None }), angle_offset: None }), ..Default::default()
+            });
         }
     }
     out
 }
 
-/// Rain follows the recorded player only while both the player and the camera have open sky.
-/// End the whole group before entering cover, including drops already in flight.
+/// Keep emitting outside a doorway even after the viewer walks inside. The native particle
+/// follows the pawn, so move its source by the difference between the pawn and the open patch.
 pub fn rains(walls: &Walls, clips: &[Vec<(i32, i32, [f64; 3], [f64; 3])>]) -> Vec<Extra> {
-    let sky = |p: &[f64; 3]| walls.clear(p, &[p[0], p[1], p[2] + 4096.0]);
+    let mut sky = HashMap::new();
     let (mut out, mut next) = (vec![], 900_000);
     for clip in clips {
         let mut active = None;
-        for (i, &(at, slot, eye, camera)) in clip.iter().enumerate() {
-            let wet = sky(&eye) && (eye == camera || sky(&camera));
-            if let Some((who, first)) = active {
-                if wet && who == slot { continue }
-                out.push(Extra { at: clip[i - 1].0, rain: Some((first, false)), ..Default::default() });
+        for &(at, slot, eye, camera) in clip {
+            let open = |p: &[f64; 3]| walls.clear(p, &[p[0], p[1], p[2] + 4096.0]);
+            let source = if open(&camera) { Some(camera) } else {
+                let [x, y, z] = camera.map(|v| (v / 96.0).round() as i32);
+                *sky.entry((x, y, z)).or_insert_with(|| {
+                    // Leave the radius of the particle outside the room.
+                    [384.0, 480.0, 288.0, 576.0, 192.0].into_iter().flat_map(|r| (0..12).map(move |i| {
+                        let angle = i as f64 * std::f64::consts::PI / 6.0;
+                        [camera[0] + r * angle.cos(), camera[1] + r * angle.sin(), camera[2]]
+                    })).find(|p| open(p) && walls.clear(&camera, p))
+                })
+            };
+            let offset = source.map(|p| std::array::from_fn(|i| (p[i] - eye[i]) as f32));
+            if let Some((who, first, old)) = active {
+                if let Some(pos) = offset.filter(|_| who == slot) {
+                    if old != pos {
+                        out.push(Extra { at, slot, rain: Some((first, Rain::Move(pos))), ..Default::default() });
+                        active = Some((slot, first, pos));
+                    }
+                    continue;
+                }
+                out.push(Extra { at, rain: Some((first, Rain::Stop)), ..Default::default() });
                 active = None;
             }
-            if wet {
-                out.push(Extra { at, slot, rain: Some((next, true)), ..Default::default() });
-                active = Some((slot, next));
+            if let Some(pos) = offset {
+                out.push(Extra { at, slot, rain: Some((next, Rain::Start(pos))), ..Default::default() });
+                active = Some((slot, next, pos));
                 next += RAINS;
             }
         }
-        if let (Some((_, first)), Some(end)) = (active, clip.last()) {
-            out.push(Extra { at: end.0 + 1, rain: Some((first, false)), ..Default::default() });
+        if let (Some((_, first, _)), Some(end)) = (active, clip.last()) {
+            out.push(Extra { at: end.0 + 1, rain: Some((first, Rain::Stop)), ..Default::default() });
         }
     }
     out
@@ -275,8 +302,9 @@ fn edits(b: &[u8], extras: &[Extra]) -> Option<Vec<(usize, usize, Vec<u8>)>> {
         while let Some(e) = wait.next_if(|e| kind == 7 && tick as i32 >= e.at) {
             let mut all: Messages = e.kills.iter().filter_map(|k| Some((EVENT, deaths.get(&(k.0, e.slot, k.1))?.clone()))).collect();
             match e.rain {
-                Some((first, true)) => if let Some(pawn) = pawns.get(&e.slot) { all.extend(rain(*pawn, first)) },
-                Some((first, false)) => for index in first..first + RAINS {
+                Some((first, Rain::Start(pos))) => if let Some(pawn) = pawns.get(&e.slot) { all.extend(rain(Some(*pawn), first, pos)) },
+                Some((first, Rain::Move(pos))) => all.extend(rain(None, first, pos)),
+                Some((first, Rain::Stop)) => for index in first..first + RAINS {
                     all.push((PARTICLE, CUserMsgParticleManager {
                         r#type: Some(ParticleMessage::GameParticleManagerEventDestroy as i32), index: Some(index),
                         destroy_particle: Some(DestroyParticle { destroy_immediately: Some(true) }), ..Default::default()
@@ -360,9 +388,12 @@ mod tests {
         let run = vec![(0, 1, outside, outside), (8, 1, outside, outside), (16, 1, outside, inside),
             (24, 1, inside, outside), (32, 1, outside, outside), (40, 1, outside, outside)];
         let all = rains(&walls, &[run]);
-        assert_eq!(all.iter().map(|e| (e.at, e.rain.unwrap().1)).collect::<Vec<_>>(), [(0, true), (8, false), (32, true), (41, false)]);
-        assert_eq!(all[0].rain.unwrap().0, all[1].rain.unwrap().0);
-        assert_ne!(all[0].rain.unwrap().0, all[2].rain.unwrap().0);
+        assert_eq!(all.len(), 5);
+        assert!(matches!(all[0].rain, Some((_, Rain::Start(_)))));
+        assert!(matches!(all[1].rain, Some((_, Rain::Move(p))) if outside[0] + (p[0] as f64) < 0.0));
+        assert!(matches!(all[2].rain, Some((_, Rain::Move(p))) if inside[0] + (p[0] as f64) < 0.0));
+        assert!(matches!(all[4].rain, Some((_, Rain::Stop))));
+        assert!(all.iter().all(|e| e.rain.unwrap().0 == all[0].rain.unwrap().0));
     }
 
     /// cargo test --release real_rain -- --ignored

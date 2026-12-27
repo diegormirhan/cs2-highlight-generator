@@ -25,6 +25,7 @@ pub struct Entry {
     pub thumbnail: String, // once saved by the user: a copy next to the video (redrawing thumbnails won't change it)
     pub saved: String,     // "YYYY-MM-DD HH:MM"
     pub published: bool,
+    pub youtube_id: String,
     pub hidden: bool, // removed from the list: kept so the folder scan doesn't bring it back
     pub auto: bool,   // listed by the folder scan and never saved by the user: its texts follow the suggestions
 }
@@ -102,6 +103,11 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
     }
     (entry.hidden, entry.auto) = (false, false);
     let mut all = load();
+    // A pending autosave can arrive after an upload finishes.
+    if let Some(old) = all.iter().find(|e| key(&e.video) == key(&entry.video)) {
+        entry.youtube_id.clone_from(&old.youtube_id);
+        entry.published = old.published;
+    }
     all.retain(|e| key(&e.video) != key(&entry.video));
     all.insert(0, entry.clone());
     store(&all)?;
@@ -112,6 +118,13 @@ fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
     let mut all = load();
     all.iter_mut().filter(|e| key(&e.video) == key(video)).for_each(change);
     store(&all)
+}
+
+pub fn link_youtube(video: &str, id: &str) -> Res<()> {
+    update(video, |e| {
+        e.youtube_id = id.into();
+        e.published = true;
+    })
 }
 
 pub fn set_published(video: &str, on: bool) -> Res<()> {
@@ -254,7 +267,7 @@ pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
     for video in files.filter(|f| kind_of(f).is_some() && f.is_file()) {
         let name = key(&video.to_string_lossy());
         match all.iter_mut().find(|e| key(&e.video) == name) {
-            Some(e) if e.auto => *e = Entry { hidden: e.hidden, published: e.published, ..fresh(&video) },
+            Some(e) if e.auto => *e = Entry { hidden: e.hidden, published: e.published, youtube_id: e.youtube_id.clone(), ..fresh(&video) },
             Some(_) => {}
             None => all.push(fresh(&video)),
         }
@@ -365,10 +378,13 @@ mod tests {
 
         let saved = save(Entry { video: me.clone(), title: "My title".into(), thumbnail: thumb.clone(), ..Default::default() }).unwrap();
         assert!(saved.thumbnail.ends_with("meus_highlights_thumbnail.jpg") && Path::new(&saved.thumbnail).is_file());
-        set_published(&second, true).unwrap();
+        link_youtube(&second, "ABC-123_xyz").unwrap();
+        link_youtube(&me, "ABC-123_xyz").unwrap();
+        assert_eq!(save(saved).unwrap().youtube_id, "ABC-123_xyz");
         set_hidden(&nuke, true).unwrap();
         let all = sync(&out).unwrap();
         assert_eq!((all.len(), of(&me, &all).unwrap().title.as_str()), (2, "My title")); // the scan keeps edits
+        assert_eq!(of(&second, &all).unwrap().youtube_id, "ABC-123_xyz");
         assert!(of(&second, &all).unwrap().published && of(&nuke, &all).is_none());
         set_hidden(&nuke, false).unwrap();
         assert_eq!(sync(&out).unwrap().len(), 3);

@@ -13,7 +13,7 @@ pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
 pub fn take(s: &Settings) -> String {
     let (w, h) = s.record_size();
-    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "wet" } else { "" }, crate::skins::tag(s))
+    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "shower" } else { "" }, crate::skins::tag(s))
 }
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
@@ -105,10 +105,15 @@ pub struct Plan {
     pub short: Vec<Job>, // clips only the Shorts use: a clutch again, now with a camera before it
     pub rounds: Vec<i32>, // in the order of the video
     pub big: crate::effects::Used, // the places are of `rounds`
-    pub can: Vec<Vec<Big>>, // the big effects each of `rounds` takes
+    pub can: Vec<Vec<Big>>, // candidates for automatic editing
 }
 
 impl Plan {
+    pub fn notice(&self, s: &Settings) -> Option<String> {
+        if self.rounds.iter().all(|r| s.chosen.contains_key(r)) { return None }
+        crate::effects::notice(&crate::effects::wanted(s), &self.big, self.rounds.len())
+    }
+
     pub fn all(&self) -> impl Iterator<Item = &Job> {
         self.me.iter().chain(&self.victim).chain(&self.replay).chain(&self.whole)
     }
@@ -235,7 +240,7 @@ pub fn finish(info: &Info, j: &mut Job) {
 /// Plans the clips. With a song each has the most it may show: `pipeline::plan` cuts them to it. `skip`: kill ticks the user unchecked (their moments and victim POVs are left out).
 pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
     let tr = TICKRATE as f64;
-    let song = !s.music.is_empty();
+    let song = !s.music.is_empty() && (!s.uncut || s.mode == "match");
     let (pre, post, gap) = ((s.pre * tr) as i32, (s.post * tr) as i32, (s.join_gap * tr) as i32);
     let gap = if song { gap.min((APART * tr) as i32 - pre - post) } else { gap };
     // Clips recorded without the HUD are never reused with it. ("" = older clips, with players visible through walls.)
@@ -279,17 +284,22 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
         while alone > 0 && alone < ks.len() && ks[alone].tick - ks[alone - 1].tick < 3 * TICKRATE { alone -= 1 }
         let calm: Vec<_> = merge(&windows[alone..], (CALM * tr) as i32).into_iter().map(|g| g.start + alone..g.end + alone).collect();
         let mut before = i32::MIN; // the end of the clip before it
-        for g in merge(&windows[..alone], gap).into_iter().chain(calm.iter().cloned()) {
-            let opens = g.start == alone && alone < ks.len();
+        let groups = if s.uncut {
+            (!ks.is_empty()).then_some(0..ks.len()).into_iter().collect()
+        } else {
+            merge(&windows[..alone], gap).into_iter().chain(calm).collect::<Vec<_>>()
+        };
+        for g in groups {
+            let opens = g.contains(&alone);
             let group = ks[g].to_vec();
             let (first, end) = (&group[0], &group[group.len() - 1]);
             let climax = Some(end.tick) == last; // this clip ends the round's multikill/clutch
             let badge = if climax { rd.label() } else { String::new() };
-            let (pre, post) = if ks.len() == 1 && badge.is_empty() { around(LONE) } else { (pre, post) };
+            let (pre, post) = if !s.uncut && ks.len() == 1 && badge.is_empty() { around(LONE) } else { (pre, post) };
             let mut start = (first.tick - pre).max(before);
             // the text comes in when it became 1 against N, or a while before the first kill of a long wait; never on it
-            let card = opens.then(|| rd.alone_at.max(first.tick - (CARD_WAIT * tr) as i32).min(first.tick - (CARD_ROOM * tr) as i32));
-            if let Some(c) = card {
+            let card = opens.then(|| rd.alone_at.max(ks[alone].tick - (CARD_WAIT * tr) as i32).min(ks[alone].tick - (CARD_ROOM * tr) as i32));
+            if let Some(c) = card.filter(|_| !s.uncut) {
                 start = start.min(c - tr as i32).max(before).min(first.tick - (CARD_ROOM * tr) as i32 - 10);
                 if let Some(j) = out.me.last_mut().filter(|j| j.round == rd.num) { j.end = j.end.min(start) } // the clip before it makes room
             }
@@ -309,9 +319,10 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                 score: score(&group, if climax { rd.clutch } else { 0 }), impact: impact(rd), kills: group.clone(),
             });
         }
-        if s.include_victims && !rd.label().is_empty() {
+        let requested = s.chosen.get(&rd.num) == Some(&Some(Big::Death));
+        if requested || (s.include_victims && !rd.label().is_empty() && !(rd.clutch > 0 && rd.alone_at > 0)) {
             let (pre, post) = around(if song { VICTIM_SONG } else { VICTIM });
-            for k in ks.into_iter().filter(|_| !(rd.clutch > 0 && rd.alone_at > 0)) { // a clutch round has none: it would come after the take
+            for k in ks {
                 out.victim.push(Job {
                     name: safe(&format!("R{:02}_{}_{}", rd.num % ROUNDS, k.weapon, k.victim)) + &hud,
                     kind: Kind::Victim, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: k.tick - pre, end: k.tick + post, slot: k.victim_slot,

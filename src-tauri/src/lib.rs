@@ -235,14 +235,13 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
         let of = || used.me.iter().filter(|j| j.round == *r);
         json!({
             "id": r, "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": info.rounds[r].label(), "seconds": seconds(&used, *r),
-            "can": used.can.get(place),
             "big": used.big.iter().find(|b| b.1 == place).map(|b| b.0), "slow": settings.slowmo && of().any(|j| j.slow), "clutch": of().find_map(|j| j.card).map(|c| c.1),
         })
     }).collect();
     let count = used.me.iter().chain(&used.whole).map(|j| j.round).collect::<HashSet<_>>().len();
     Ok(json!({
         "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
-        "notice": effects::notice(&effects::wanted(&settings), &used.big, used.rounds.len()),
+        "notice": used.notice(&settings),
         "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
     }))
 }
@@ -682,6 +681,28 @@ fn stop_publishing(state: State<youtube::Youtube>) {
     state.stop()
 }
 
+#[tauri::command(async)]
+fn youtube_dashboard(days: u32, video: String) -> Res<Value> {
+    youtube::dashboard(days, &video)
+}
+
+#[tauri::command(async)]
+fn youtube_reach(days: u32, enable: bool) -> Res<Value> {
+    youtube::reach(days, enable)
+}
+
+#[tauri::command]
+fn youtube_visit(video: String, studio: bool) -> Res<()> {
+    youtube::visit(&video, studio)
+}
+
+#[tauri::command(async)]
+fn link_youtube(video: String, url: String) -> Res<String> {
+    let id = youtube::video_id(&url)?;
+    library::link_youtube(&video, &id)?;
+    Ok(id)
+}
+
 #[tauri::command]
 fn open_published(state: State<youtube::Youtube>) -> Res<()> {
     youtube::open(&state)
@@ -863,7 +884,7 @@ pub fn main() {
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
-            open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
+            open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_dashboard, youtube_reach, youtube_visit, link_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
         .expect("could not open the window");

@@ -1,0 +1,218 @@
+//! Channel data uses the same desktop sign-in as publishing. Only reach needs daily CSV reports.
+use super::*;
+use chrono::{Days, Local};
+use std::collections::BTreeMap;
+
+fn valid(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+pub fn video_id(link: &str) -> Res<String> {
+    let link = link.trim();
+    if valid(link) { return Ok(link.into()) }
+    let id = Url::parse(link).ok().and_then(|u| {
+        let path = u.path().trim_matches('/');
+        match u.host_str()? {
+            "youtu.be" => Some(path.into()),
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" => {
+                if path == "watch" { u.query_pairs().find(|p| p.0 == "v").map(|p| p.1.into_owned()) }
+                else { path.split_once('/').filter(|(prefix, _)| matches!(*prefix, "shorts" | "live" | "embed")).map(|p| p.1.into()) }
+            }
+            _ => None,
+        }
+    });
+    id.filter(|id| valid(id)).ok_or_else(|| tr!("Paste a YouTube video link.", "Cole um link de vídeo do YouTube.").into())
+}
+
+pub fn visit(video: &str, studio: bool) -> Res<()> {
+    if video.is_empty() && studio { return win::browse("https://studio.youtube.com/") }
+    let id = video_id(video)?;
+    win::browse(&if studio { format!("https://studio.youtube.com/video/{id}/analytics/tab-overview/period-default") }
+        else { format!("https://www.youtube.com/watch?v={id}") })
+}
+
+fn period(days: u32) -> (String, String) {
+    let end = Local::now().date_naive() - Days::new(1);
+    ((end - Days::new(days.clamp(1, 90) as u64 - 1)).to_string(), end.to_string())
+}
+
+fn get(key: &str, url: &str) -> Res<Value> {
+    let r = ask(&[("url", url), ("header", &bearer(key)), ("header", "Accept-Encoding: identity")])?;
+    if r.code == 403 && url.starts_with(REPORTING) {
+        return Err(tr!("Check the YouTube Reporting API and the permissions of this account.", "Confira a YouTube Reporting API e as permissões dessa conta.").into());
+    }
+    if r.code != 200 { return Err(problem(&r)) }
+    Ok(r.body)
+}
+
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+pub fn dashboard(days: u32, video: &str) -> Res<Value> {
+    let (start, end) = period(days);
+    if !video.is_empty() && !valid(video) { return Err(tr!("Invalid video.", "Vídeo inválido.").into()) }
+    let filter = if video.is_empty() { String::new() } else { format!("&filters=video=={video}") };
+    let key = access()?;
+    let data = |path: &str| get(&key, &format!("{API}/youtube/v3/{path}"));
+    let mine = data("channels?mine=true&part=snippet,statistics,contentDetails")?;
+    let channel = &mine["items"][0];
+    let id = channel["id"].as_str().ok_or_else(no_channel)?;
+    let query = |params: &str| get(&key, &format!("https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==MINE&startDate={start}&endDate={end}&{params}"));
+    let metrics = "views,estimatedMinutesWatched,averageViewPercentage,likes,comments,subscribersGained,subscribersLost";
+    let total = query(&format!("metrics={metrics}{filter}"));
+    let daily = query(&format!("dimensions=day&metrics=views&sort=day{filter}"));
+    let top = query("dimensions=video&metrics=views,averageViewPercentage&sort=-views&maxResults=50");
+    let retention = if video.is_empty() { None } else {
+        Some(query(&format!("dimensions=elapsedVideoTimeRatio&metrics=audienceWatchRatio{filter}")))
+    };
+    let mut titles = BTreeMap::new();
+    if let Some(list) = channel["contentDetails"]["relatedPlaylists"]["uploads"].as_str() {
+        if let Ok(recent) = data(&format!("playlistItems?part=snippet&playlistId={list}&maxResults=50")) {
+            for item in rows(&recent["items"]) {
+                let sn = &item["snippet"];
+                if let Some(v) = sn["resourceId"]["videoId"].as_str() { titles.insert(v.to_string(), sn["title"].clone()); }
+            }
+        }
+    }
+    let top_rows = top.as_ref().ok().map(|t| rows(&t["rows"])).unwrap_or_default();
+    let missing: Vec<_> = top_rows.iter().filter_map(|r| r[0].as_str()).filter(|v| valid(v) && !titles.contains_key(*v)).collect();
+    if !missing.is_empty() {
+        if let Ok(names) = data(&format!("videos?part=snippet&id={}", missing.join(","))) {
+            for item in rows(&names["items"]) {
+                if let Some(v) = item["id"].as_str() { titles.insert(v.into(), item["snippet"]["title"].clone()); }
+            }
+        }
+    }
+    // Older upload grants still have the public counters, even before Analytics is authorized.
+    let mut lifetime = vec![];
+    if total.is_err() && !titles.is_empty() {
+        let ids = titles.keys().filter(|v| valid(v)).take(50).cloned().collect::<Vec<_>>().join(",");
+        if let Ok(stats) = data(&format!("videos?part=statistics&id={ids}")) {
+            for item in rows(&stats["items"]) {
+                let s = &item["statistics"];
+                lifetime.push(json!([item["id"], s["viewCount"], s["likeCount"], s["commentCount"]]));
+            }
+        }
+    }
+    let which = if video.is_empty() { format!("allThreadsRelatedToChannelId={id}") } else { format!("videoId={video}") };
+    let threads = data(&format!("commentThreads?part=snippet&{which}&order=time&textFormat=plainText&maxResults=20"));
+    let comments = threads.as_ref().ok().map(|v| rows(&v["items"]).iter().map(|item| {
+        let sn = &item["snippet"]["topLevelComment"]["snippet"];
+        json!({"video": sn["videoId"], "author": sn["authorDisplayName"], "text": sn["textDisplay"], "at": sn["publishedAt"]})
+    }).collect::<Vec<_>>());
+    let issue = total.as_ref().err().or(daily.as_ref().err()).or(top.as_ref().err()).or_else(|| retention.as_ref()?.as_ref().err());
+    Ok(json!({
+        "channelId": id, "channel": channel["snippet"]["title"], "subscribers": channel["statistics"]["subscriberCount"],
+        "start": start, "end": end, "titles": titles, "lifetime": lifetime, "top": top_rows, "comments": comments,
+        "total": total.as_ref().ok().and_then(|v| rows(&v["rows"]).first()), "issue": issue,
+        "daily": daily.as_ref().ok().map(|v| rows(&v["rows"])).unwrap_or_default(),
+        "retention": retention.as_ref().and_then(|r| r.as_ref().ok()).map(|v| rows(&v["rows"])).unwrap_or_default()
+    }))
+}
+
+const REPORTING: &str = "https://youtubereporting.googleapis.com/v1/jobs";
+const KIND: &str = "channel_reach_basic_a1";
+
+fn reports(key: &str, url: &str, field: &str) -> Res<Vec<Value>> {
+    let mut items = vec![];
+    let mut page = url.to_string();
+    loop {
+        let v = get(key, &page)?;
+        items.extend_from_slice(rows(&v[field]));
+        let Some(next) = v["nextPageToken"].as_str().filter(|s| !s.is_empty()) else { return Ok(items) };
+        let mut u = Url::parse(url).map_err(err)?;
+        u.query_pairs_mut().append_pair("pageToken", next);
+        page = u.into();
+    }
+}
+
+// The basic report contains only dates, IDs and numbers. Combine rates by impressions, never by day.
+fn add_csv(csv: &str, totals: &mut BTreeMap<String, (u64, f64)>) -> Option<()> {
+    let mut lines = csv.trim_start_matches('\u{feff}').lines();
+    let header: Vec<_> = lines.next()?.split(',').map(|s| s.trim_matches('"')).collect();
+    let col = |name| header.iter().position(|&h| h == name);
+    let (video, count, ctr) = (col("video_id")?, col("video_thumbnail_impressions")?, col("video_thumbnail_impressions_ctr")?);
+    for line in lines.filter(|s| !s.is_empty()) {
+        let r: Vec<_> = line.split(',').map(|s| s.trim_matches('"')).collect();
+        let n = r.get(count)?.parse::<u64>().ok()?;
+        if n == 0 { continue }
+        let clicks = n as f64 * r.get(ctr)?.parse::<f64>().ok()?;
+        for id in ["all", *r.get(video)?] {
+            let entry = totals.entry(id.into()).or_default();
+            entry.0 += n;
+            entry.1 += clicks;
+        }
+    }
+    Some(())
+}
+
+pub fn reach(days: u32, enable: bool) -> Res<Value> {
+    let key = access()?;
+    let jobs = reports(&key, REPORTING, "jobs")?;
+    let Some(job) = jobs.iter().find(|j| j["reportTypeId"] == KIND && j["expireTime"].is_null()) else {
+        if !enable { return Ok(json!({"state":"off"})) }
+        let payload = json!({"reportTypeId":KIND, "name":"CS2 Highlights reach"}).to_string();
+        let r = ask(&[("url", REPORTING), ("header", &bearer(&key)), ("header", "Content-Type: application/json"), ("data", &payload)])?;
+        if !(200..300).contains(&r.code) { return Err(problem(&r)) }
+        return Ok(json!({"state":"pending"}))
+    };
+    let (start, end) = period(days);
+    let url = format!("{REPORTING}/{}/reports", job["id"].as_str().unwrap_or_default());
+    let mut list = reports(&key, &url, "reports")?;
+    list.sort_by_key(|v| v["createTime"].as_str().unwrap_or_default().to_string());
+    let mut files = BTreeMap::new();
+    for v in &list {
+        if let Some(date) = v["startTime"].as_str().and_then(|s| s.get(..10)).filter(|d| *d >= start.as_str() && *d <= end.as_str()) {
+            files.insert(date, v);
+        }
+    }
+    if files.is_empty() { return Ok(json!({"state":"pending"})) }
+    let mut totals = BTreeMap::new();
+    let problem = tr!("Could not read the reach report.", "Não foi possível ler o relatório de alcance.");
+    for v in files.values() {
+        let url = Url::parse(v["downloadUrl"].as_str().ok_or(problem)?).map_err(err)?;
+        if url.scheme() != "https" || url.host_str() != Some("youtubereporting.googleapis.com") { return Err(problem.into()) }
+        let csv = get(&key, url.as_str())?;
+        add_csv(csv.as_str().ok_or(problem)?, &mut totals).ok_or(problem)?;
+    }
+    Ok(json!({"state":"ready", "days":files.len(), "totals":totals}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read only. A channel previously connected for uploads may lack Analytics permission.
+    #[test]
+    #[ignore]
+    fn real_dashboard() {
+        let data = dashboard(28, "").unwrap();
+        assert!(data["channel"].is_string());
+        eprintln!("videos: {}, comments available: {}, analytics: {}", data["titles"].as_object().unwrap().len(), data["comments"].is_array(), data["issue"].is_null());
+        eprintln!("period available: {}, daily rows: {}", data["total"].is_array(), rows(&data["daily"]).len());
+        if let Some(id) = data["top"][0][0].as_str() {
+            let single = dashboard(7, id).unwrap();
+            eprintln!("video comments available: {}, retention: {}", single["comments"].is_array(), rows(&single["retention"]).len());
+        }
+        eprintln!("reach: {}", reach(28, false).map_or("unavailable".into(), |v| v["state"].to_string()));
+    }
+
+    #[test]
+    fn links_are_only_video_ids() {
+        for link in ["https://www.youtube.com/watch?v=ABC-123_xyz&t=1", "https://youtu.be/ABC-123_xyz", "https://youtube.com/shorts/ABC-123_xyz?si=123"] {
+            assert_eq!(video_id(link).unwrap(), "ABC-123_xyz");
+        }
+        assert!(video_id("https://example.org/watch?v=ABC-123_xyz").is_err());
+        assert!(video_id("https://youtu.be/abc?x=12345678").is_err());
+    }
+
+    #[test]
+    fn impressions_weight_the_rate() {
+        let mut totals = BTreeMap::new();
+        add_csv("video_id,video_thumbnail_impressions_ctr,video_thumbnail_impressions\r\na,0.1,100\r\nb,0.2,20\na,0.3,10", &mut totals).unwrap();
+        assert_eq!(totals["all"], (130, 17.0));
+        assert_eq!(totals["a"], (110, 13.0));
+        assert!(add_csv("views\n7", &mut totals).is_none());
+    }
+}

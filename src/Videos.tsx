@@ -1,5 +1,5 @@
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronDown, ChevronLeft, EyeOff, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, EyeOff, ExternalLink, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type Site, type ThumbSource, type Texts, type Upload as Sent, when } from "./api";
@@ -139,6 +139,7 @@ function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputEle
 
 export function VideoPage({ entry, settings, changeSettings, refresh, back, play, busy, makeShorts, upload, publishing, setPublishing }: Props) {
   const [e, setE] = useState(entry);
+  const [link, setLink] = useState("");
   const [tags, setTags] = useState(entry.tags.join(", "));
   const [texts, setTexts] = useState<Texts | null>(null);
   const [source, setSource] = useState<ThumbSource | null>(null);
@@ -237,7 +238,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
     if ((await api.youtube()).ready) setPublishing(true);
     else post("youtube", `${SITES[0][3]} ${tr("To publish from the app, put your Google keys in Settings.", "Para publicar pelo app, coloque suas chaves do Google em Ajustes.")}`);
   });
-  useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true })); }, [upload?.id]);
+  useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true, youtube_id: upload.id })); }, [upload?.id]);
   const editTags = (text: string) => { setTags(text); edit({ tags: text.split(",").map((t) => t.trim()).filter(Boolean) }); };
   const ownImage = () => attempt(async () => {
     const p = await pickFile({ filters: [{ name: tr("Image", "Imagem"), extensions: ["jpg", "jpeg", "png"] }] });
@@ -356,11 +357,23 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
           <div className="rows">
             <div className="row">
               <div className="row-text"><span>{tr("I already published it", "Já publiquei")}</span></div>
+              {e.youtube_id && <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.visit(e.youtube_id!))}>{tr("Watch on YouTube", "Ver no YouTube")}</Button>}
               <Switch label={tr("I already published it", "Já publiquei")} on={e.published} set={(on) => {
                 setE({ ...e, published: on });
                 attempt(() => api.setPublished(entry.video, on).then(refresh));
               }} />
             </div>
+            {e.published && !e.youtube_id && <form className="row" onSubmit={(event) => {
+              event.preventDefault();
+              attempt(async () => {
+                const youtube_id = await api.linkYoutube(entry.video, link);
+                setE((old) => ({ ...old, youtube_id }));
+                refresh();
+              });
+            }}>
+              <input aria-label={tr("YouTube link", "Link do YouTube")} placeholder={tr("Paste the YouTube link", "Cole o link do YouTube")} value={link} onChange={(event) => setLink(event.target.value)} />
+              <Button type="submit" disabled={!link.trim()}>{tr("Link video", "Vincular vídeo")}</Button>
+            </form>}
           </div>
           <p className="file-name">{parentName(entry.video)} · {baseName(entry.video)}</p>
         </section>

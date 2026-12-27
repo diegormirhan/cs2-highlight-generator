@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { locale, tr } from "./i18n";
 
 export type Settings = {
-  sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; include_victims: boolean;
+  sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; uncut: boolean; include_victims: boolean;
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
   /** Order of the rounds of this video, with order "custom"; never saved. */
   rounds?: number[];
@@ -53,6 +53,14 @@ export type Career = { numbers: Record<string, number>; weapons: Record<string, 
 export type Accounts = { steam: boolean; ncs: boolean; youtube: boolean; youtube_dl: boolean; instagram: boolean; tiktok: boolean };
 /** Where a video can be posted. */
 export type Site = "youtube" | "instagram" | "tiktok";
+export type Dashboard = {
+  channelId: string; channel: string; subscribers: string | null; start: string; end: string; issue: string | null;
+  lifetime: [string, string | null, string | null, string | null][];
+  titles: Record<string, string>; top: [string, number, number][]; daily: [string, number][]; retention: [number, number][];
+  total: [number, number, number, number, number, number, number] | null;
+  comments: { video: string; author: string; text: string; at: string }[] | null;
+};
+export type Reach = { state: "off" | "pending" } | { state: "ready"; totals: Record<string, [number, number]>; days: number };
 /** A video on its way to YouTube, or the last one. "thumbnail": the video is there already. `problem` with "done": why it has no thumbnail. */
 export type Upload = { video: string; state: "" | "sending" | "thumbnail" | "done" | "error"; percent: number; id: string; problem: string };
 export type Clip = { path: string; map: string; label: string; date: number };
@@ -75,7 +83,7 @@ export type Kill = { tick: number; weapon: string; victim: string; tags: string[
 export type Moment = { match: number; round: number; badge: string; kills: Kill[]; seconds: number; best: boolean };
 export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
 /** A round of the video, in its place. `big`: its effect; `can`: the ones it takes. */
-export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; can: Big[] | null; slow: boolean; clutch: number | null };
+export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
 export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
 /** A round Shorts can be made of, and the seconds it takes there. */
 export type Choice = { id: number; match: number; map: string; round: number; badge: string; kills: string[]; seconds: number };
@@ -87,7 +95,7 @@ export type Download = { id: number; title: string; format: string; state: "wait
 export type Outcome = { folder: string; videos: string[]; script: string | null; failed: string[] };
 export type Entry = {
   video: string; title: string; description: string; tags: string[]; thumbnail: string; saved: string;
-  published: boolean; hidden: boolean; auto: boolean;
+  published: boolean; youtube_id?: string; hidden: boolean; auto: boolean;
 };
 export type Skin = { paint: number; name: string; en: string; rarity: string; wear: number; image: string };
 export type Item = { def: number; kind: "gun" | "knife" | "gloves"; group: string; name: string; image: string; skins: Skin[] };
@@ -165,6 +173,10 @@ export const api = {
   youtubeSignOut: () => invoke<void>("youtube_sign_out"),
   publish: (entry: Entry, privacy: string, kids: boolean) => invoke<void>("publish", { entry, privacy, kids }),
   stopPublishing: () => invoke<void>("stop_publishing"),
+  dashboard: (days: number, video: string) => invoke<Dashboard>("youtube_dashboard", { days, video }),
+  reach: (days: number, enable = false) => invoke<Reach>("youtube_reach", { days, enable }),
+  visit: (video: string, studio = false) => invoke<void>("youtube_visit", { video, studio }),
+  linkYoutube: (video: string, url: string) => invoke<string>("link_youtube", { video, url }),
   openPublished: () => invoke<void>("open_published"),
   openMusic: (page: string, area: Area) => invoke<void>("open_music", { page, area }),
   placeMusic: (area: Area) => invoke<void>("place_music", { area }),

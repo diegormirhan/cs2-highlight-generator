@@ -93,6 +93,13 @@ pub fn open(handle: &AppHandle, page: &str, area: Area) -> Res<()> {
         place(handle, area)?; // NCS has a row more above it
         return w.navigate(url).map_err(err);
     }
+    // Studio shares the signed-in WebView2 profile but needs no music scripts or download handler.
+    if url.host_str() == Some("studio.youtube.com") {
+        let rect = area.rect();
+        let view = WebviewBuilder::new("music", WebviewUrl::External(url));
+        handle.get_window("main").ok_or("main")?.add_child(view, rect.position, rect.size).map_err(err)?;
+        return Ok(());
+    }
     std::fs::create_dir_all(folder()).map_err(err)?;
     let app = handle.clone();
     let say = move |s: Song| drop(app.emit("song", s));

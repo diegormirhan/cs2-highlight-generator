@@ -1,5 +1,5 @@
 //! Publishes a video on YouTube by its API, once the person has looked at everything in Publish.tsx. The sign-in is on Google's page,
-//! in the browser of the person, as Google asks of desktop apps. What comes back can only send videos and read the channel, and it
+//! in the browser of the person, as Google asks of desktop apps. What comes back can only send videos and read channel data and analytics, and it
 //! stays on this PC, encrypted by Windows.
 use crate::config::{app_dir, err, Res};
 use crate::library::{self, Entry};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Url};
 
 const API: &str = "https://www.googleapis.com";
-const SCOPES: &str = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly";
+const SCOPES: &str = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly";
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 
 /// The video on its way, or the last one. `state`: "" (none), "sending", "thumbnail" (the video is there already), "done" or "error".
@@ -83,7 +83,7 @@ impl Answer {
             (head, body) = (h, b);
         }
         let code = head.split(' ').nth(1).and_then(|c| c.parse().ok()).filter(|c| *c >= 200).unwrap_or(0); // only a "100 Continue": the connection dropped after it
-        Answer { code, head: head.into(), body: serde_json::from_str(body).unwrap_or_default() }
+        Answer { code, head: head.into(), body: serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.into())) }
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -148,7 +148,7 @@ fn problem(r: &Answer) -> String {
         "quotaExceeded" | "uploadLimitExceeded" => tr!("YouTube reached its limit of videos for today. Try again tomorrow.", "O YouTube chegou ao limite de vídeos por hoje. Tente de novo amanhã.").into(),
         "accessNotConfigured" => tr!("The YouTube Data API v3 is off in the project of the keys. Turn it on in Google Cloud, wait a few minutes and try again.", "A YouTube Data API v3 está desligada no projeto das chaves. Ative no Google Cloud, espere alguns minutos e tente de novo.").into(),
         "youtubeSignupRequired" => no_channel(),
-        "insufficientPermissions" | "authError" => tr!("A permission is missing. Sign out, sign in again and tick both permissions on Google's page.", "Falta uma permissão. Saia, entre de novo e marque as duas permissões na página do Google.").into(),
+        "insufficientPermissions" | "authError" => tr!("A permission is missing. Sign out, sign in again and tick all permissions on Google's page.", "Falta uma permissão. Saia, entre de novo e marque todas as permissões na página do Google.").into(),
         "invalidTitle" | "invalidDescription" | "invalidTags" => tr!("YouTube does not take < or > in the texts, a description over 5,000 characters nor tags over 500.", "O YouTube não aceita < ou > nos textos, descrição com mais de 5.000 caracteres nem tags com mais de 500.").into(),
         _ if r.code == 0 => tr!("YouTube did not answer. Check your internet and try again.", "O YouTube não respondeu. Veja sua internet e tente de novo.").into(),
         _ => t!("YouTube did not accept it: {}", "O YouTube não aceitou: {}", e["message"].as_str().map_or(r.code.to_string(), str::to_string)),
@@ -389,10 +389,10 @@ fn send(handle: &AppHandle, entry: &Entry, privacy: &str, kids: bool) -> Res<Str
     let key = access()?;
     let session = begin(API, &key, &about(entry, privacy, kids), size)?;
     let id = upload(&session, key, &access, video, size, &state, &|percent| tell(handle, |u| u.percent = percent))?;
-    tell(handle, |u| (u.state, u.percent, u.id) = ("thumbnail", 100.0, id.clone()));
-    if let Err(e) = library::set_published(&entry.video, true) {
+    if let Err(e) = library::link_youtube(&entry.video, &id) {
         log(&format!("YouTube: the video is there, but the list was not saved: {e}")); // never a failure: the person would publish it twice
     }
+    tell(handle, |u| (u.state, u.percent, u.id) = ("thumbnail", 100.0, id.clone()));
     Ok(if entry.thumbnail.is_empty() { String::new() } else { thumbnail(&id, entry, &state).err().unwrap_or_default() })
 }
 
@@ -482,6 +482,9 @@ fn thumbnail(id: &str, entry: &Entry, state: &Youtube) -> Res<()> {
 pub fn open(state: &Youtube) -> Res<()> {
     win::browse(&format!("https://youtu.be/{}", state.now().id))
 }
+
+mod analytics;
+pub use analytics::{dashboard, reach, video_id, visit};
 
 #[cfg(test)]
 mod tests {

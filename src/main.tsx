@@ -1,10 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChartNoAxesColumn, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, isShort, type Demo, type Entry, type Outcome, type Settings, type Summary, type Upload } from "./api";
+import { Analytics } from "./Analytics";
 import { Clips } from "./Clips";
 import { Downloads } from "./Downloads";
 import { glass } from "./glass";
@@ -33,8 +34,8 @@ const OFFER = {
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "stats" | "skins" | "optimize" | "download" | "settings";
-const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
@@ -202,6 +203,7 @@ function App({ first }: { first: Settings }) {
           {tab("videos", ["videos", "video"], tr("Videos", "Vídeos"), Film, entries?.length)}
           {tab("clips", ["clips"], "Clips", Scissors)}
           {tab("replay", ["replay"], "Replay Buffer", History)}
+          {tab("analytics", ["analytics"], "YouTube", ChartLine)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
           {tab("skins", ["skins"], "Skins", Palette)}
           {tab("optimize", ["optimize"], tr("Optimization", "Otimização"), Gauge)}
@@ -255,6 +257,7 @@ function App({ first }: { first: Settings }) {
             {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
             {view === "clips" && <Clips settings={settings} change={change} play={play} />}
             {view === "replay" && <Replay settings={settings} change={change} play={play} />}
+            {view === "analytics" && <Analytics settings={() => go("settings")} />}
             {view === "stats" && <Stats matches={() => go("matches")} />}
             {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
             {view === "optimize" && <Optimize settings={settings} change={change} />}
