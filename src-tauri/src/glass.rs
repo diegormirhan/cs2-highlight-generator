@@ -81,6 +81,17 @@ fn behind(app: HWND) -> Vec<Behind> {
     found.2
 }
 
+fn thumbnail(bounds: RECT, desktop: bool) -> DWM_THUMBNAIL_PROPERTIES {
+    let size = RECT { left: 0, top: 0, right: bounds.right - bounds.left, bottom: bounds.bottom - bounds.top };
+    // DWM may default to the primary monitor for a desktop spanning several displays.
+    // Sample the entire virtual desktop 1:1. Its negative origin is applied by the visual.
+    let source = if desktop { DWM_TNP_RECTSOURCE } else { 0 };
+    DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | source,
+        rcSource: size, rcDestination: size, opacity: 255, fVisible: true.into(), ..Default::default()
+    }
+}
+
 impl Glass {
     unsafe fn open(app: HWND, dark: bool) -> Result<Glass> {
         let live = GetProcAddress(LoadLibraryW(w!("dwmapi.dll"))?, PCSTR(147 as *const u8)).ok_or(windows::core::Error::from(E_NOTIMPL))?;
@@ -126,10 +137,10 @@ impl Glass {
 
     unsafe fn add(&self, window: Behind) -> Result<Live> {
         let r = window.1;
-        let size = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
-        let how = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY, rcDestination: size, opacity: 255, fVisible: true.into(), ..Default::default() };
+        let source = HWND(window.0 as *mut c_void);
+        let how = thumbnail(r, source == GetShellWindow());
         let (mut picture, mut id) = (std::ptr::null_mut(), 0);
-        (self.live)(self.app, HWND(window.0 as *mut c_void), 2, &how, self.composer.as_raw(), &mut picture, &mut id).ok()?;
+        (self.live)(self.app, source, 2, &how, self.composer.as_raw(), &mut picture, &mut id).ok()?;
         let picture = IDCompositionVisual2::from_raw(picture);
         picture.SetOffsetX2(r.left as f32)?;
         picture.SetOffsetY2(r.top as f32)?;
@@ -227,6 +238,17 @@ pub fn follow() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_spans_the_portrait_display_above_and_left_of_the_primary() {
+        let bounds = RECT { left: -1080, top: -1111, right: 2560, bottom: 1449 };
+        let desktop = thumbnail(bounds, true);
+        let (src, dst) = (desktop.rcSource, desktop.rcDestination);
+        assert_ne!(desktop.dwFlags & DWM_TNP_RECTSOURCE, 0);
+        assert_eq!(src, RECT { left: 0, top: 0, right: 3640, bottom: 2560 });
+        assert_eq!(dst, src);
+        assert_eq!(thumbnail(bounds, false).dwFlags & DWM_TNP_RECTSOURCE, 0);
+    }
 
     #[test]
     fn only_what_hides_the_text_is_held_back() {
