@@ -13,7 +13,7 @@ pub fn cancelled() -> &'static str {
 }
 /// Where the game keeps the kill feed (5 lines): x, y, width and height, in parts of the picture.
 const FEED: [f64; 4] = [0.666, 0.069, 0.314, 0.155];
-const RAIN: i32 = -19; // dB: far under the shots and the song
+const RAIN: i32 = -22; // dB: far under the shots and the song
 const FEED_H: u32 = 300; // of a Short: it goes across the top
 const FADE_OUT: f64 = 0.8;
 pub const SLOW: f64 = 0.8; // seconds of game shown at half speed
@@ -397,6 +397,12 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             sound += &format!("{}concat=n={}:v=0:a=1", names("o"), pieces.len());
         }
         let time = f.join(",");
+        // Apply the wet finish in the existing render pass, before cropping and graphics.
+        let matte = c.path.with_extension("wet");
+        if s.weather == "rain" && matte.is_file() {
+            let mi = input([part.clone(), args!["-i", matte.display()]].concat());
+            f.insert(0, format!("format=yuv420p,split[base{i}][light{i}];[light{i}]unsharp=5:5:1.15,eq=contrast=1.25:brightness=-0.012[shine{i}];[{mi}:v]scale=iw*2:ih*2,format=yuv420p,lutyuv=y=(clipval-16)*255/219[wet{i}];[base{i}][shine{i}][wet{i}]maskedmerge=planes=1"));
+        }
         if vertical {
             let [x, y, fw, fh] = FEED;
             f.push(format!("fps={fps},split[z{i}][y{i}];[y{i}]crop=iw*{fw}:ih*{fh}:iw*{x}:ih*{y},scale=1080:{FEED_H}:out_range=tv,setsar=1,eq=saturation={},format=yuv420p[feed{i}];[z{i}]null", s.saturation));
@@ -770,7 +776,10 @@ pub mod tests {
         let dur = probe(&ff, &out).unwrap().0;
         assert!(dur > 2.5 && dur < 5.9, "{dur}");
         assert!(Music::load(&ff, &out.with_extension("txt")).is_err());
-        for (filter, weather, vertical) in [("cinema", "rain", false), ("noir", "snow", true), ("warm", "", false), ("cold", "", false)] {
+        // The viewmodel matte travels through the same cuts and slow motion as the clip.
+        make(&ff, &d.path().join("matte.mp4"), "320x180", 3.0, false);
+        std::fs::rename(d.path().join("matte.mp4"), a.with_extension("wet")).unwrap();
+        for (filter, weather, vertical) in [("cinema", "rain", false), ("", "rain", true), ("noir", "snow", true), ("warm", "", false), ("cold", "", false)] {
             go(&Settings { filter: filter.into(), weather: weather.into(), ..s.clone() }, Edit { vertical, ..Default::default() }).unwrap();
         }
         // the snow is only light: it once turned the whole video pink

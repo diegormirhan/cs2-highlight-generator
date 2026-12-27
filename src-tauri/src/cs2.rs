@@ -435,20 +435,15 @@ impl<'a> Session<'a> {
     fn seek(&mut self, tick: i32, slot: i32) -> Res<()> {
         if self.pov_on {
             // it stays locked on the last clip's player
+            let mark = self.con.mark();
             self.con.send("dt2_pov 0");
             self.pov_on = false;
-            sleep(3.0); // it reloads the view with a seek of its own, which must not land after ours
+            self.settle(mark)?; // turning off the HUD starts its own seek
         }
         let mark = self.con.mark();
         self.con.send("demo_pause");
         self.con.send(&format!("demo_gototick {}", tick.max(0)));
-        sleep(3.0); // the seek resets TrueView (and may restore the previous camera), so choose it afterwards
-        // on a busy PC it takes longer, and a player chosen before its end is forgotten
-        let seen = |text: &str| self.con.last(mark, |l| l.contains(text)).is_some();
-        if seen("Demo Skipping: skipping") && !seen("Demo Skipping finished") {
-            self.con.wait_for("Demo Skipping finished", 30.0, mark)?;
-            sleep(1.0);
-        }
+        self.settle(mark)?; // seeking resets TrueView, choose the camera afterwards
         self.con.send(&format!("spec_player {}", slot + 1));
         let want = format!("TrueView active for slot {slot}");
         let t = Instant::now();
@@ -478,6 +473,17 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    // A seek finishes before the camera is restored. Allow a few frames after the confirmation.
+    fn settle(&self, mark: usize) -> Res<()> {
+        if self.con.wait_for("Demo Skipping finished", 3.0, mark)? {
+            sleep(0.25);
+        } else if self.con.last(mark, |l| l.contains("Demo Skipping: skipping")).is_some() {
+            self.con.wait_for("Demo Skipping finished", 30.0, mark)?;
+            sleep(1.0);
+        }
+        Ok(())
+    }
+
     /// What `slot` sees at `tick`, without the HUD, as two pictures: with the weapon and without it.
     pub fn scene(&mut self, tick: i32, slot: i32, look: &str, with: &Path, without: &Path) -> Res<()> {
         self.con.send("mirv_streams record startMovieWav 0");
@@ -497,8 +503,7 @@ impl<'a> Session<'a> {
         for c in ["r_drawviewmodel 1", "host_framerate 0", "cl_drawhud 1"] {
             self.con.send(c);
         }
-        sleep(1.5); // let HLAE's ffmpeg finalize the mp4
-        let video = walk(take.path()).into_iter().find(|f| f.ends_with("video.mp4")).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."))?;
+        let video = finalized(take.path(), 1, false).into_iter().find(|f| f.ends_with("video.mp4")).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."))?;
         // On a busy PC the file can exist before FFmpeg has written its index.
         let mut probe = crate::post::probe(&self.ffmpeg, &video);
         for _ in 0..6 {
@@ -552,7 +557,7 @@ impl<'a> Session<'a> {
         ] {
             self.con.send(&c);
         }
-        sleep(3.0); // the seek must settle before playing
+        self.settle(mark)?;
         self.con.send("demo_resume");
         let done = self.con.wait_line(40.0, mark, |l| l.trim() == "HL_PORTRAIT");
         for c in ["demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_campath enabled 0", "mirv_campath clear", "mirv_streams remove hlme", "cl_drawhud 1", "r_drawparticles 1", "spec_mode 1"] {
@@ -561,8 +566,7 @@ impl<'a> Session<'a> {
         if !done? {
             return Err(tr!("CS2 did not reach the moment of the picture.", "O CS2 não chegou ao momento da foto.").into());
         }
-        sleep(1.5); // let HLAE's ffmpeg finalize the mp4s
-        let files = walk(take.path());
+        let files = finalized(take.path(), 2, false);
         let video = |matte: bool| files.iter().find(|f| f.ends_with("video.mp4") && f.parent().is_some_and(|d| d.ends_with("hlme")) == matte).ok_or(tr!("CS2 did not give the picture.", "O CS2 não entregou a foto."));
         crate::post::grab(&self.ffmpeg, video(false)?, 0.0, look, &out[0])?;
         crate::post::grab(&self.ffmpeg, video(true)?, 0.0, "scale=1280:720", &out[1])?;
@@ -584,7 +588,12 @@ impl<'a> Session<'a> {
 
     /// Records `job` into `out`; false if CS2 or HLAE didn't deliver the clip. `points`: its campath, which in an opener
     /// hands over to my first person where it ends.
+    #[cfg(test)]
     pub fn record(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>) -> Res<bool> {
+        self.record_wet(job, out, points, "")
+    }
+
+    pub fn record_wet(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>, wet: &str) -> Res<bool> {
         if std::mem::replace(&mut self.dirty, job.stop >= job.round_end) {
             // Seeking leaves it there; seeing a round start takes it away.
             self.con.send("demo_pause");
@@ -634,6 +643,19 @@ impl<'a> Session<'a> {
         if self.focus {
             FOCUS.iter().for_each(|c| self.con.send(c));
         }
+        if !wet.is_empty() {
+            // Viewmodel matte is the weapon and arms on black. Discard color and keep half resolution.
+            self.con.send("mirv_streams settings remove hlmatte");
+            // CS2 truncates long console commands. Append the exposure intervals in small parts.
+            self.con.send("mirv_streams settings add ffmpeg hlmatte \"-vf scale=iw/2:ih/2:flags=fast_bilinear,format=gray,lut=y='if(gt(val,26),255,0)',drawbox=t=fill:color=black:enable='not(\"");
+            for part in wet.as_bytes().chunks(150) {
+                self.con.send(&format!("mirv_streams settings edit hlmatte options+ \"{}\"", std::str::from_utf8(part).unwrap()));
+            }
+            self.con.send("mirv_streams settings edit hlmatte options+ \")' -c:v libx264 -preset ultrafast -crf 12 {QUOTE}{AFX_STREAM_PATH}/mask.mp4{QUOTE}\"");
+            for c in ["mirv_streams add viewModelMatte hlwet", "mirv_streams edit hlwet settings hlmatte", "mirv_streams edit hlwet record 1"] {
+                self.con.send(c);
+            }
+        }
         for (t, slot) in &job.switches {
             self.con.send(&format!("mirv_cmd addAtTick {t} spec_player {}", slot + 1));
         }
@@ -655,9 +677,9 @@ impl<'a> Session<'a> {
                 self.con.send(c);
             }
         }
+        if !wet.is_empty() { self.con.send("mirv_streams remove hlwet"); }
         let done = done?;
-        sleep(2.0); // let HLAE's ffmpeg finalize the mp4
-        let files = walk(&take);
+        let files = finalized(&take, if wet.is_empty() { 1 } else { 2 }, true);
         let find = |end: &str| {
             files.iter().find(|f| f.to_string_lossy().ends_with(end) && f.metadata().is_ok_and(|m| m.len() > 0))
         };
@@ -676,6 +698,13 @@ impl<'a> Session<'a> {
         a.push(out.display().to_string());
         let (ok, _) = crate::post::run(&self.ffmpeg, &a, &AtomicBool::new(false))?;
         if ok {
+            let matte = out.with_extension("wet");
+            if let Some(file) = find("mask.mp4") {
+                fs::rename(file, matte).map_err(err)?;
+            } else {
+                let _ = fs::remove_file(matte);
+                if !wet.is_empty() { (self.say)(tr!("The rain matte was unavailable.", "Não foi possível recortar a arma na chuva.")); }
+            }
             let _ = fs::remove_dir_all(&take);
         }
         Ok(ok)
@@ -701,6 +730,20 @@ impl Drop for Session<'_> {
             }
             sleep(0.5);
         }
+    }
+}
+
+// Wait for the writers to close their handles instead of sleeping after every take.
+fn finalized(dir: &Path, count: usize, audio: bool) -> Vec<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let start = Instant::now();
+    loop {
+        let files = walk(dir);
+        let ready = |p: &&PathBuf| p.metadata().is_ok_and(|m| m.len() > 0) &&
+            fs::OpenOptions::new().read(true).share_mode(0).open(p).is_ok();
+        let closed = |ext: &str| files.iter().filter(|p| p.extension().is_some_and(|e| e == ext)).filter(ready).count();
+        if (closed("mp4") >= count && (!audio || closed("wav") > 0)) || start.elapsed().as_secs() >= 4 { return files }
+        sleep(0.05);
     }
 }
 

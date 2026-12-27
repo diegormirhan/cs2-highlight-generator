@@ -559,7 +559,7 @@ pub fn run(
     let copies = tempfile::tempdir().map_err(err)?; // before `idle`: CS2 leaves them first
     let mut idle: Option<Session> = None;
     for (m, (demo, home)) in demos.iter().zip(&roots).enumerate() {
-        let (mut extras, mut wet) = (vec![], vec![]);
+        let mut extras = vec![];
         let todo: Vec<Job> = todo.iter().filter(|j| j.of() == m).map(|j| {
             let (mut j, moved) = (j.local(), j.start - j.local().start);
             let kills: Vec<_> = j.before.iter().copied().filter(|_| s.feed && j.kind == Kind::Me).collect();
@@ -567,7 +567,6 @@ pub fn run(
                 j.lead = j.lead.min(plan::lead(info, j.start + moved - EARLY, j.slot) - moved);
                 extras.push(Extra { at: j.lead + 8, slot: j.slot, kills: kills.into_iter().filter(|k| k.0 < j.lead).collect(), ..Default::default() });
             }
-            if s.weather == "rain" { wet.push(j.clone()) }
             j
         }).collect();
         let scenes: Vec<&Scene> = scenes.iter().filter(|s| s.of == m && !portrait_files(&s.files[0])[1].is_file()).collect();
@@ -580,9 +579,12 @@ pub fn run(
         crate::skins::write(s, &info.me_id, &info.me_name)?;
         let mut session: Option<Session> = None;
         let mut played = demo.clone();
-        if !wet.is_empty() {
-            match rain(s, demo, &info.maps[m], &crate::cine::kills(info, m), &wet) {
-                Ok(rain) => extras.extend(rain),
+        let kills = crate::cine::kills(info, m);
+        let cameras: Vec<_> = todo.iter().map(|j| recording_camera(s, demo, &kills, j)).collect();
+        let mut exposure = vec![];
+        if s.weather == "rain" && !todo.is_empty() {
+            match rain(demo, &info.maps[m], &todo, &cameras) {
+                Ok((rain, times)) => { extras.extend(rain); exposure = times; }
                 Err(e) => say(&t!("Warning: without the rain in this match. {e}", "Aviso: sem a chuva nesta partida. {e}")),
             }
         }
@@ -627,7 +629,7 @@ pub fn run(
             std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
             tried += 1;
             say(&t!("{map}Recording clip {tried} of {missing}", "{map}Gravando clipe {tried} de {missing}"));
-            let camera = recording_camera(s, demo, &crate::cine::kills(info, m), j);
+            let camera = &cameras[n];
             if camera.is_none() && j.cine.is_some_and(|b| b != Big::Enemy) {
                 if s.chosen.get(&j.round) == Some(&j.cine) {
                     return Err(t!("Round {} lacks camera data in the demo.", "Faltam dados de câmera na demo do round {}.", j.round));
@@ -639,7 +641,8 @@ pub fn run(
                     continue;
                 }
             }
-            if !session.record(j, &path, camera.as_deref())? {
+            let wet = exposure.get(n).filter(|_| played != *demo).map_or("", String::as_str);
+            if !session.record_wet(j, &path, camera.as_deref(), wet)? {
                 let _ = std::fs::remove_file(&path);
                 say(&t!("Warning: clip {} failed.", "Aviso: o clipe {} falhou.", j.name));
                 failed.push(j.name.clone());
@@ -710,13 +713,13 @@ fn recording_camera(s: &Settings, demo: &Path, kills: &[i32], j: &Job) -> Option
     })
 }
 
-fn rain(s: &Settings, demo: &Path, map: &str, kills: &[i32], jobs: &[Job]) -> Res<Vec<Extra>> {
+fn rain(demo: &Path, map: &str, jobs: &[Job], cameras: &[Option<Vec<crate::cine::Point>>]) -> Res<(Vec<Extra>, Vec<String>)> {
     const EACH: usize = 8; // ticks
     let walls = crate::cams::walls_of(map).ok_or(tr!("The map is not in this CS2.", "O mapa não está neste CS2."))?;
     let ticks: std::collections::BTreeSet<i32> = jobs.iter().flat_map(|j| (j.lead + 8..=j.end).step_by(EACH)).collect();
     let all = crate::cine::tracks(demo, ticks.into_iter().collect())?;
-    let clips: Vec<_> = jobs.iter().map(|j| {
-        let flight = recording_camera(s, demo, kills, j).unwrap_or_default();
+    let clips: Vec<Vec<_>> = jobs.iter().zip(cameras).map(|(j, camera)| {
+        let flight = camera.as_deref().unwrap_or_default();
         (j.lead + 8..=j.end).step_by(EACH).filter_map(|t| {
             // until a camera starts it waits where it will be, and a replay ends where it stopped
             let far = flight.first().filter(|p| t < p.0).or_else(|| flight.iter().find(|p| p.0 >= t)).or(flight.last().filter(|_| j.kind == Kind::Replay));
@@ -727,7 +730,21 @@ fn rain(s: &Settings, demo: &Path, map: &str, kills: &[i32], jobs: &[Job]) -> Re
             Some((t, slot, eye, far.map_or(eye, |p| p.1)))
         }).collect()
     }).collect();
-    Ok(crate::extra::rains(&walls, &clips))
+    // Keep a short residual sheen when stepping under cover. A free camera has no viewmodel.
+    let exposure = clips.iter().zip(jobs).map(|(clip, j)| {
+        let mut spans: Vec<(i32, i32)> = vec![];
+        for &(tick, _, eye, camera) in clip {
+            if tick < j.start || tick > j.stop || eye != camera || !walls.clear(&eye, &[eye[0], eye[1], eye[2] + 4096.0]) { continue }
+            match spans.last_mut() {
+                Some((_, end)) if *end >= tick => *end = tick + TICKRATE,
+                _ => spans.push((tick, tick + TICKRATE)),
+            }
+        }
+        // HLAE writes at the capture FPS. Slow motion only changes playback in post.
+        let time = |tick| (tick - j.start) as f64 / TICKRATE as f64;
+        spans.iter().map(|&(a,b)| format!("between(t,{:.3},{:.3})", time(a), time(b))).collect::<Vec<_>>().join("+")
+    }).collect();
+    Ok((crate::extra::rains(&walls, &clips), exposure))
 }
 
 /// Makes videos of the clips already recorded.

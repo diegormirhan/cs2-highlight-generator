@@ -42,7 +42,13 @@ const CSS: Record<Font["family"], (px: number) => string> = {
   serif: (px) => `italic 400 ${px}px 'DM Serif Display', Georgia, serif`,
   marker: (px) => `400 ${px}px 'Permanent Marker', 'Segoe Print', cursive`,
 };
+export const headlines = [
+  "HIGHLIGHTS", "BEST PLAYS", "ONE TAP", "CLUTCH TIME", "NO MERCY", "HEADSHOTS",
+  "LOCKED IN", "GAME ON", "FULL SEND", "LAST MAN STANDING", "ON FIRE", "ROUND MVP",
+];
+export const headlineKey = (video: string) => "headline:" + video;
 export type Data = {
+  headline?: string;
   player: string; map: string; kills: number; hs: number; clutches: number; best: string; pal: (typeof PALETTES)[string];
   img: ImageBitmap;
   scene: ImageBitmap[] | null; // no HUD: with the weapon, and without it
@@ -361,7 +367,8 @@ class Painter {
   }
 }
 
-const count = (d: Data) => `${d.kills} ${d.kills === 1 ? "KILL" : "KILLS"}`;
+const count = (d: Data) => d.headline || kills(d);
+const kills = (d: Data) => `${d.kills} ${d.kills === 1 ? "KILL" : "KILLS"}`;
 
 /** What the small title says: the best play, or how many kills. */
 const several = (d: { map: string }) => d.map.endsWith(" Matches"); // a compilation
@@ -441,6 +448,10 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     p.text(n[1], f, W - 70, y, "#fff", { align: "right", soft: 44 });
     p.stand(me, 1.42, W / 2 - 15, 120);
     p.shade(0, H * 0.6, 0, H * 0.95, 0.95);
+    if (d.headline) {
+      p.pile([[d.headline, 100, "#fff"]], ANTON, H - 140);
+      return;
+    }
     const x = (W - p.width(`KILLS ${rest}`, small)) / 2;
     p.text(rest, small, x + p.text("KILLS ", small, x, H - 36, "#fff", { soft: 20 }), H - 36, d.pal.solid, { soft: 20 });
   },
@@ -477,7 +488,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     for (const [at, a] of [[0, 0.94], [0.4, 0.78], [0.75, 0.12], [1, 0.3]]) g.addColorStop(at, `rgba(11,13,18,${a})`);
     p.rect(0, 0, W, H, g);
     p.picture(d.me.cut, t, `brightness(${Math.min(1.7, e)}) saturate(1.2) contrast(1.1) drop-shadow(0 0 34px rgba(0,0,0,.8))`);
-    const { rows } = p.stack([`${d.kills}`, d.kills === 1 ? "KILL" : "KILLS", matches(d)], { family: "anton", px: 100, spacing: 1 }, H - 150, 440, 30);
+    const { rows } = p.stack(d.headline ? [d.headline, matches(d)] : [`${d.kills}`, d.kills === 1 ? "KILL" : "KILLS", matches(d)], { family: "anton", px: 100, spacing: 1 }, H - 150, 440, 30);
     let y = (H - rows.reduce((n, r) => n + r.cap, 0) - 60) / 2;
     rows.forEach((r, i) => {
       y += r.cap;
@@ -496,7 +507,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     Object.assign(c, { globalAlpha: 0.35, globalCompositeOperation: "overlay", filter: "grayscale(1) contrast(1.4)" });
     p.cover(d.me.photo);
     Object.assign(c, { globalAlpha: 1, globalCompositeOperation: "source-over", filter: "none" });
-    const s = d.map.toUpperCase(), f = p.fit({ family: "anton", px: 270, spacing: 2 }, s, W - (p.tall ? 70 : 140));
+    const s = d.headline || d.map.toUpperCase(), f = p.fit({ family: "anton", px: 270, spacing: 2 }, s, W - (p.tall ? 70 : 140));
     p.text(s, f, W / 2, (p.tall ? 130 : 40) + p.cap(f), d.pal.ink, { align: "center" });
     p.picture(d.me.cut, p.place(1.06, 0.5, 0.3), `brightness(${e}) saturate(1.35) contrast(1.06) drop-shadow(0 0 34px rgba(30,0,4,.9))`);
   },
@@ -508,15 +519,15 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     Object.assign(c, { globalAlpha: 0.8, globalCompositeOperation: "color", fillStyle: "#0b1f4d" });
     c.fillRect(0, 0, W, H);
     Object.assign(c, { globalAlpha: 1, globalCompositeOperation: "source-over" });
-    const f = p.fit({ family: "serif", px: 290, spacing: -6 }, d.map, W - (p.tall ? 70 : 120)), line = `${(d.player || "CS2").toUpperCase()}  ·  ${count(d)}`;
-    p.text(d.map, f, W / 2, (p.tall ? 130 : 30) + p.cap(f), "#fff", { align: "center" });
+    const f = p.fit({ family: "serif", px: 290, spacing: -6 }, d.headline || d.map, W - (p.tall ? 70 : 120)), line = `${(d.player || "CS2").toUpperCase()}  ·  ${d.headline ? d.map : count(d)}`;
+    p.text(d.headline || d.map, f, W / 2, (p.tall ? 130 : 30) + p.cap(f), "#fff", { align: "center" });
     p.picture(d.me.cut, t, `brightness(${d.me.exposure}) saturate(1.5) contrast(1.06) drop-shadow(0 0 40px #000)`);
     p.text(line, p.fit({ family: "bold", px: 34, spacing: 10 }, line, W - 80), W / 2, H - (p.tall ? 90 : 48), "#fff", { align: "center", soft: 14 });
   },
   // The scenery rushing by, the name in neon over it and the weapon, sharp, in front of both.
   velocidade2(p, d) {
     if (!d.scene) return false;
-    const { c } = p, s = (d.player || "CS2").toUpperCase(), f = p.fit({ family: "italic", px: 270, spacing: 8 }, s, W - (p.tall ? 70 : 150)), steps = 90;
+    const { c } = p, s = d.headline || (d.player || "CS2").toUpperCase(), f = p.fit({ family: "italic", px: 270, spacing: 8 }, s, W - (p.tall ? 70 : 150)), steps = 90;
     c.filter = "brightness(1.02) contrast(1.15) saturate(1.6)";
     for (let i = 0; i < steps; i++) { // streaks opening to the left, as if turning
       const k = 1.04 + (0.34 * i) / steps;
@@ -540,7 +551,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   },
   // Montage title: the name in outlined letters, from warm to cold.
   contorno(p, d) {
-    const { c } = p, s = (d.player || "CS2").toUpperCase(), f = p.fit({ family: "italic", px: 310, spacing: -4 }, s, W - (p.tall ? 70 : 190));
+    const { c } = p, s = d.headline || (d.player || "CS2").toUpperCase(), f = p.fit({ family: "italic", px: 310, spacing: -4 }, s, W - (p.tall ? 70 : 190));
     p.rush(0.22, 0.4);
     const w = p.width(s, f), h = p.cap(f), x = (W - w) / 2 - 6, y = H / 2 - 8 + h / 2;
     const tint = (alpha: number) => {
@@ -560,7 +571,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   },
   // The name as a sheet of glass over the scenery.
   vidro(p, d) {
-    const { c } = p, s = (d.player || "cs2").toLowerCase(), f = p.fit({ family: "italic", px: 360, spacing: -2 }, s, W - (p.tall ? 80 : 220));
+    const { c } = p, s = d.headline || (d.player || "cs2").toLowerCase(), f = p.fit({ family: "italic", px: 360, spacing: -2 }, s, W - (p.tall ? 80 : 220));
     p.rush(0.1, 0.26);
     const w = p.width(s, f), x = (W - w) / 2 - 6, y = H / 2 + 40, layer = new OffscreenCanvas(W, H).getContext("2d")!;
     layer.font = CSS.italic(f.px);
@@ -583,13 +594,13 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   editorial(p, d) {
     p.rush(0.12, 0.42);
     const size = (s: string, max: number, px: number) => p.fit({ family: "serif", px }, s, max);
-    const side = p.tall ? 80 : 200, name = d.player || "CS2", a = size(name, W - side, 270), rest = `BEST ${several(d) ? "CS2" : d.map} PLAYS`, b = size(rest, W - side - 60, 120);
+    const side = p.tall ? 80 : 200, name = d.headline || d.player || "CS2", a = size(name, W - side, 270), rest = `BEST ${several(d) ? "CS2" : d.map} PLAYS`, b = size(rest, W - side - 60, 120);
     p.text(name, a, W / 2, H / 2 - 10, "#fff", { align: "center", soft: 26 });
     p.text(rest, b, W / 2, H / 2 - 10 + b.px * (p.tall ? 1.6 : 1.25), "#fff", { align: "center", soft: 20 });
   },
   // Only the weapon and the kills keep their color.
   chamada3(p, d) {
-    const { c } = p, s = count(d), word = s.slice(`${d.kills}`.length);
+    const { c } = p, s = count(d), first = d.headline ? s.split(" ")[0] : String(d.kills), word = s.slice(first.length);
     c.filter = "grayscale(1) contrast(1.25) brightness(.62)";
     p.clean();
     c.filter = "none";
@@ -597,7 +608,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     p.turned(W / 2, 285, tilt, () => {
       const w = p.width(s, f), h = p.cap(f);
       c.transform(1, 0, -0.14, 1, 0, 0);
-      const n = p.text(`${d.kills}`, f, -w / 2, h / 2, d.pal.solid, { soft: 40 });
+      const n = p.text(first, f, -w / 2, h / 2, d.pal.solid, { soft: 40 });
       p.text(word, f, -w / 2 + n, h / 2, "#fff", { soft: 40 });
     });
     p.weapon(1.12);
@@ -609,7 +620,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
     const x = 470, left = 46, right = x - 46, { ink, solid } = d.pal;
     p.cover(d.img, x, 0, W - x, H, 1.28);
     p.rect(0, 0, x, H, solid);
-    p.text(d.player || "CS2", p.fit({ family: "mont", px: 56, spacing: -2 }, d.player || "CS2", right - left), left, 88, ink);
+    p.text(d.headline || d.player || "CS2", p.fit({ family: "mont", px: 56, spacing: -2 }, d.headline || d.player || "CS2", right - left), left, 88, ink);
     const f: Font = { family: "anton", px: 340, spacing: -6 }, word = d.kills === 1 ? "KILL" : "KILLS", side: Font = { family: "anton", px: 100 };
     const ratio = p.cap(f) / p.width(word, side); // the word, on its side, as long as the number is tall
     const k = Math.min(1, (right - left - 22) / (p.width(`${d.kills}`, f) + p.cap(side) * ratio));
@@ -630,7 +641,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   // The map's name painted on the scenery.
   parede(p, d) {
     p.cover();
-    const s = d.map.toUpperCase(), layer = new OffscreenCanvas(W, H).getContext("2d")!;
+    const s = d.headline || d.map.toUpperCase(), layer = new OffscreenCanvas(W, H).getContext("2d")!;
     const f = p.fit({ family: "anton", px: 420 }, s, W - (p.tall ? 60 : 90)), above = p.tall ? 170 : 56;
     layer.font = CSS.anton(f.px);
     layer.textAlign = "center";
@@ -648,15 +659,15 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
       p.c.drawImage(layer.canvas, 0, 0);
     }
     Object.assign(p.c, { globalCompositeOperation: "source-over", globalAlpha: 1 });
-    if (p.tall) p.text(count(d), { family: "mont", px: 78, spacing: -1 }, W / 2, y + 96, "#fff", { align: "center", soft: 16 });
-    else p.text(count(d), { family: "mont", px: 52, spacing: -1 }, 48, H - 48, "#fff", { soft: 12 });
+    if (p.tall) p.text(kills(d), { family: "mont", px: 78, spacing: -1 }, W / 2, y + 96, "#fff", { align: "center", soft: 16 });
+    else p.text(kills(d), { family: "mont", px: 52, spacing: -1 }, 48, H - 48, "#fff", { soft: 12 });
   },
   // The game seen through the number.
   numero2(p, d) {
     const { c } = p, { ink, solid } = d.pal, s = `${d.kills}`;
     p.rect(0, 0, W, H, solid);
     const f = p.fit({ family: "anton", px: 740, spacing: -10 }, s, 760), w = p.width(s, f), h = p.cap(f), y = (H + h) / 2, name = d.player ? 92 : 0;
-    const { w: sw, rows } = p.stack([d.kills === 1 ? "KILL" : "KILLS", d.map.toUpperCase()], { family: "anton", px: 100 }, h - name, W - w - 120, 26);
+    const { w: sw, rows } = p.stack([d.kills === 1 ? "KILL" : "KILLS", d.headline || d.map.toUpperCase()], { family: "anton", px: 100 }, h - name, W - w - 120, 26);
     const x = (W - w - 40 - sw) / 2, tx = x + w + 40;
     const layer = new OffscreenCanvas(W, H).getContext("2d")!;
     layer.font = CSS.anton(f.px);
@@ -678,7 +689,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   marcador(p, d) {
     p.cover();
     p.turned(p.tall ? 50 : 70, p.tall ? 600 : 400, -7, () => {
-      const s = d.map.toLowerCase(), f = p.fit({ family: "marker", px: 230 }, s, Math.min(780, W - 100));
+      const s = d.headline || d.map.toLowerCase(), f = p.fit({ family: "marker", px: 230 }, s, Math.min(780, W - 100));
       const w = p.text(s, f, 0, 0, "#fff", { soft: 16 });
       p.text(`${d.kills} ${d.kills === 1 ? "kill" : "kills"}`, { family: "marker", px: 108 }, 70, 190, d.pal.solid, { soft: 12 });
       const { c } = p;
@@ -717,7 +728,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
   },
   // The word standing in the scenery, behind the weapon.
   classica2(p, d) {
-    const { c } = p, s = "HIGHLIGHTS", f = p.fit({ family: "anton", px: 420, spacing: 2 }, s, W - (p.tall ? 60 : 110)), h = p.cap(f), top = p.tall ? 280 : 132, y = top + h;
+    const { c } = p, s = d.headline || "HIGHLIGHTS", f = p.fit({ family: "anton", px: 420, spacing: 2 }, s, W - (p.tall ? 60 : 110)), h = p.cap(f), top = p.tall ? 280 : 132, y = top + h;
     c.filter = "brightness(1.06) contrast(1.12) saturate(1.3)";
     p.clean();
     c.filter = "none";
@@ -737,7 +748,7 @@ const DRAW: Record<string, (p: Painter, d: Data) => void | false> = {
 };
 
 /** What a Short says in large letters: its play, or how many kills. */
-const feats = (d: Data) => (d.kills <= ({ ACE: 5, "4K": 4, "3K": 3 }[d.best] ?? 0) ? [d.best] : [`${d.kills}`, d.kills === 1 ? "KILL" : "KILLS"]);
+const feats = (d: Data) => d.headline ? [d.headline] : (d.kills <= ({ ACE: 5, "4K": 4, "3K": 3 }[d.best] ?? 0) ? [d.best] : [`${d.kills}`, d.kills === 1 ? "KILL" : "KILLS"]);
 const large = (d: Data, fill: string | CanvasGradient = "#fff", first = fill) => feats(d).map((s, i): [string, number, string | CanvasGradient] => [s, 370, i ? fill : first]);
 const ANTON: Font = { family: "anton", px: 100, spacing: 2 };
 
@@ -792,7 +803,7 @@ const TALL: Record<string, (p: Painter, d: Data) => void | false> = {
     p.text(n[1], f, W - 34, y, "#fff", { align: "right", soft: 44 });
     p.stand(me, 1.42, W / 2, 330);
     p.shade(0, H * 0.62, 0, H * 0.92, 0.95);
-    p.pile([["KILLS", 170, "#fff"], [`IN ${matches(d)}`, 84, d.pal.solid]], ANTON, H - 370, { soft: 20 });
+    p.pile([[d.headline || "KILLS", 170, "#fff"], [`IN ${matches(d)}`, 84, d.pal.solid]], ANTON, H - 370, { soft: 20 });
   },
   mapastraco(p, d) {
     if (d.places.length < 2) return false;
@@ -842,7 +853,7 @@ const TALL: Record<string, (p: Painter, d: Data) => void | false> = {
     const top = 560, left = 46, right = W - 46, { ink, solid } = d.pal, rows = [[several(d) ? "From" : "Map", d.map], ["Headshots", d.hs ? `${d.hs}%` : ""], ["Best round", d.best], ["Clutches", d.clutches ? `${d.clutches}` : ""]].filter((r) => r[1]);
     p.cover(d.img, 0, 0, W, top, 1.28);
     p.rect(0, top, W, H - top, solid);
-    p.text(d.player || "CS2", p.fit({ family: "mont", px: 60, spacing: -2 }, d.player || "CS2", right - left), left, top + 80, ink);
+    p.text(d.headline || d.player || "CS2", p.fit({ family: "mont", px: 60, spacing: -2 }, d.headline || d.player || "CS2", right - left), left, top + 80, ink);
     const f: Font = p.fit({ family: "anton", px: 300, spacing: -4 }, `${d.kills}`, 420), y = top + 116 + p.cap(f), w = p.text(`${d.kills}`, f, left - 4, y, ink);
     p.pile([[d.kills === 1 ? "KILL" : "KILLS", p.cap(f), ink]], ANTON, y - p.cap(p.fit({ ...ANTON, px: 1000 }, "KILLS", right - left - w - 24)), { room: right - left - w - 24, x: left + w + 24, left: true, soft: 0 });
     rows.forEach(([k, v], i) => {
@@ -921,12 +932,22 @@ export const chosenPlaces = (video: string, all: ThumbSource["places"]): number[
 export const choosePlaces = (video: string, places: number[]) => localStorage.setItem(`maps:${video}`, JSON.stringify(places));
 
 /** Draws the thumbnails of `video` and saves them in its folder; returns the files. */
-export async function makeThumbs(video: string, { frames, existing, places, ...src }: ThumbSource, palette: string): Promise<string[]> {
+export async function makeThumbs(video: string, { frames, existing, places, ...src }: ThumbSource, palette: string, headline = localStorage.getItem(headlineKey(video)) ?? ""): Promise<string[]> {
   if (!frames.frame) return existing;
   const open = async (path: string) => createImageBitmap(new Blob([await api.image(path)]));
   const all = (paths: string[] | null) => paths && Promise.all(paths.map(open));
   const shown = several(src) ? chosenPlaces(video, places).map((i) => places[i]) : [];
   const [img, scene, me, pairs] = await Promise.all([open(frames.frame), all(frames.scene), all(frames.portrait), Promise.all(shown.map(async (x) => [await all(x.scene), await all(x.portrait)] as const))]);
-  const made = await drawThumbs({ ...src, pal: PALETTES[palette] ?? PALETTES.amarelo, img, scene, me: me && cutPlayer(me), places: pairs.map(([scene, me]) => placeOf(scene!, me)) }, isShort(video));
-  return api.saveThumbs(video, made.map(([style, canvas]) => [style, canvas.toDataURL("image/jpeg", 0.92).split(",")[1]]));
+  const made = await drawThumbs({ ...src, headline, pal: PALETTES[palette] ?? PALETTES.amarelo, img, scene, me: me && cutPlayer(me), places: pairs.map(([scene, me]) => placeOf(scene!, me)) }, isShort(video));
+  const pictures = await Promise.all(made.map(async ([style, canvas]): Promise<[string, string]> => {
+    const jpeg = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error("JPEG")), "image/jpeg", 0.92));
+    const data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",")[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(jpeg);
+    });
+    return [style, data];
+  }));
+  return api.saveThumbs(video, pictures);
 }

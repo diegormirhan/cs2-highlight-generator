@@ -63,7 +63,7 @@ output, .length, .score { font-variant-numeric: tabular-nums; }
 
 /* ---------- window ---------- */
 .window { height: 100%; display: grid; grid-template: minmax(0, 1fr) / 216px minmax(0, 1fr); background: var(--pane); }
-.sidebar { color: var(--text); display: flex; flex-direction: column; gap: 2px; margin: 8px; padding: 12px 8px 10px; border-radius: 24px; background: var(--tint); box-shadow: var(--rim), var(--glow), var(--drop); }
+.sidebar { color: var(--text); display: flex; flex-direction: column; gap: 2px; margin: 8px; padding: 12px 8px 10px; border-radius: 12px; background: var(--tint); box-shadow: var(--rim), var(--glow), var(--drop); }
 .brand { display: flex; align-items: center; gap: 9px; padding: 2px 8px 18px; letter-spacing: -.01em; }
 .brand > * { pointer-events: none; }
 .sidebar > button:not(.run-card) { position: relative; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 11px; border-radius: 99px; font-weight: 500; transition: transform .1s ease-out; }
@@ -304,6 +304,8 @@ main { position: relative; min-width: 0; }
 .strip img, .strip .no-picture { aspect-ratio: 16 / 9; height: auto; border-radius: 8px; margin-bottom: 5px; }
 .strip [aria-checked=true] { color: var(--text); font-weight: 600; }
 .strip [aria-checked=true] img { box-shadow: 0 0 0 2px var(--solid), 0 0 0 4.5px var(--accent); }
+fieldset.thumb-tools { padding: 0; border: 0; min-width: 0; margin-inline: 0; }
+.thumb-tools input { flex: 1 1 160px; min-width: 0; }
 .thumb-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; margin-top: 16px; }
 .swatches { display: flex; gap: 9px; }
 .swatches button { width: 24px; height: 24px; border-radius: 99px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .14); transition: transform .12s ease-out; }
@@ -596,8 +598,8 @@ html.liquid {
 }
 /* The engine already holds back what is too bright, or too dark on the light theme (glass.rs): with these tones every text is readable, even
    over a white window. The sidebar is the clearest: a pane of glass. Acrylic holds nothing back, so it takes stronger tones. */
-.liquid .window { background: light-dark(rgb(243 243 248 / var(--w, .3)), rgb(12 12 18 / var(--w, .2))); }
-.liquid main { background: light-dark(rgb(246 246 250 / var(--m, .3)), rgb(14 14 21 / var(--m, .2))); }
+.liquid .window { background: light-dark(rgb(243 243 248 / var(--w, .23)), rgb(12 12 18 / var(--w, .2))); }
+.liquid main { background: light-dark(rgb(246 246 250 / var(--m, .23)), rgb(14 14 21 / var(--m, .2))); }
 html.frosted { --w: .56; --m: .5; }
 .liquid :is(.generate, .toast, .offer, .menu, .alert, .sheet, .drawer) { background: var(--tint); box-shadow: var(--rim), var(--glow), var(--drop); backdrop-filter: blur(3px) saturate(150%); }
 .liquid :is(.menu, .toast, .offer, .generate) { --frost: 2.5; --tint: light-dark(rgb(250 250 253 / .58), rgb(26 26 36 / .5)); }

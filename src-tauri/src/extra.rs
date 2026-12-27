@@ -15,7 +15,7 @@ const EVENTS: u32 = 205; // what each game event has
 const EVENT: u32 = 207;
 const PARTICLE: u32 = 145;
 const RAIN: &str = "particles/rain_fx/rain_single_800.vpcf";
-const RAINS: u32 = 12; // at once, or it is only a drizzle
+const RAINS: u32 = 6; // at once, or it is only a drizzle
 const RAIN_OVER: f32 = 720.0; // units over the feet: it falls from there and stops at a roof
 const FOLLOW: i32 = 1; // PATTACH_ABSORIGIN_FOLLOW
 
@@ -223,12 +223,14 @@ pub fn rains(walls: &Walls, clips: &[Vec<(i32, i32, [f64; 3], [f64; 3])>]) -> Ve
                 let [x, y, z] = camera.map(|v| (v / 96.0).round() as i32);
                 *sky.entry((x, y, z)).or_insert_with(|| {
                     // Leave the radius of the particle outside the room.
-                    [384.0, 480.0, 288.0, 576.0, 192.0].into_iter().flat_map(|r| (0..12).map(move |i| {
+                    [480.0, 576.0, 672.0].into_iter().flat_map(|r| (0..12).map(move |i| {
                         let angle = i as f64 * std::f64::consts::PI / 6.0;
                         [camera[0] + r * angle.cos(), camera[1] + r * angle.sin(), camera[2]]
                     })).find(|p| open(p) && walls.clear(&camera, p))
                 })
             };
+            // A nearby cached patch may be behind a wall or too close after crossing a doorway.
+            let source = source.filter(|p| *p == camera || (crate::walls::len(&std::array::from_fn(|i| p[i] - camera[i])) >= 400.0 && walls.clear(&camera, p)));
             let offset = source.map(|p| std::array::from_fn(|i| (p[i] - eye[i]) as f32));
             if let Some((who, first, old)) = active {
                 if let Some(pos) = offset.filter(|_| who == slot) {
@@ -390,7 +392,10 @@ mod tests {
         let all = rains(&walls, &[run]);
         assert_eq!(all.len(), 5);
         assert!(matches!(all[0].rain, Some((_, Rain::Start(_)))));
-        assert!(matches!(all[1].rain, Some((_, Rain::Move(p))) if outside[0] + (p[0] as f64) < 0.0));
+        assert!(matches!(all[1].rain, Some((_, Rain::Move(p))) if outside[0] + (p[0] as f64) < 0.0 &&
+            (outside[0] + f64::from(p[0]) - inside[0]).hypot(f64::from(p[1])) >= 400.0));
+        let deep = [1200.0, 0.0, 64.0];
+        assert!(rains(&walls, &[vec![(0, 1, deep, deep)]]).is_empty());
         assert!(matches!(all[2].rain, Some((_, Rain::Move(p))) if inside[0] + (p[0] as f64) < 0.0));
         assert!(matches!(all[4].rain, Some((_, Rain::Stop))));
         assert!(all.iter().all(|e| e.rain.unwrap().0 == all[0].rain.unwrap().0));

@@ -6,7 +6,7 @@ import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentNa
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
 import { Publish } from "./Publish";
-import { choosePlaces, chosenPlaces, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
+import { choosePlaces, chosenPlaces, headlines, headlineKey, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
 import { VideoSettings } from "./SettingsPage";
 import { ShortsPicker } from "./Shorts";
 import { Button, Confirm, CopyButton, Options, Picture, Segmented, Select, Switch, useNotify, useTry } from "./ui";
@@ -145,6 +145,10 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
   const [source, setSource] = useState<ThumbSource | null>(null);
   const [files, setFiles] = useState<string[]>([]);
   const [round, setRound] = useState("0");
+  const key = headlineKey(entry.video);
+  const [headline, setHeadline] = useState(() => localStorage.getItem(key) ?? "");
+  const [custom, setCustom] = useState(() => headline && !headlines.includes(headline) ? headline : "");
+  const [writing, setWriting] = useState(!!custom);
   const [palette, setPalette] = useState(settings.thumb_palette);
   const [version, setVersion] = useState(0); // bumped when thumbnails are redrawn under the same names
   const [deleting, setDeleting] = useState(false);
@@ -199,23 +203,21 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
       refresh();
     });
   };
-  const redraw = (nextRound: string, nextPalette: string) => attempt(async () => {
+  const redraw = (nextRound: string, nextPalette: string, text = headline) => attempt(async () => {
     setRound(nextRound);
     setPalette(nextPalette);
     setDrawing(true);
     try {
       const s = nextRound === round && source ? source : await api.thumbSource(entry.video, Number(nextRound));
       setSource(s);
-      const made = await makeThumbs(entry.video, s, nextPalette);
+      const made = await makeThumbs(entry.video, s, nextPalette, text);
+      localStorage.setItem(key, text);
+      setHeadline(text);
       setFiles(made);
       setVersion((v) => v + 1);
       const same = made.find((f) => styleOf(f) === picked) ?? (latest.current.thumbnail ? undefined : made[0]);
       if (same) useThumb(same); // the chosen one follows the new colors
       else {
-        if (s.existing.includes(latest.current.thumbnail)) { // replaced with the others: the list moves on to the first one
-          setPicked(styleOf(made[0]));
-          setE((old) => ({ ...old, thumbnail: made[0] }));
-        }
         refresh();
       }
     } finally {
@@ -305,6 +307,21 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
             })}
           </div>
           {source?.frames.frame && (
+            <>
+            <fieldset className="thumb-tools" disabled={drawing}>
+              <Select label={tr("Thumbnail text", "Texto da thumbnail")} value={writing ? "custom" : headline || "auto"}
+                options={[["auto", tr("Automatic text", "Texto automático")], ...headlines.map((s): [string, string] => [s, s]), ["custom", tr("Custom text", "Texto personalizado")]]}
+                set={(v) => {
+                  setWriting(v === "custom");
+                  if (v !== "custom") redraw(round, palette, v === "auto" ? "" : v);
+                }} />
+              {writing && <>
+                <input autoFocus maxLength={48} aria-label={tr("Custom text", "Texto personalizado")} placeholder={tr("Your headline", "Seu texto")}
+                  value={custom} onChange={e => setCustom(e.target.value)}
+                  onKeyDown={e => { if (e.key === "Enter" && custom.trim() && !e.nativeEvent.isComposing) redraw(round, palette, custom.trim()); }} />
+                <Button disabled={!custom.trim() || custom.trim() === headline} onClick={() => redraw(round, palette, custom.trim())}>{tr("Apply", "Aplicar")}</Button>
+              </>}
+            </fieldset>
             <div className="thumb-tools">
               <div className="swatches" role="radiogroup" aria-label={tr("Thumbnail colors", "Cores da thumbnail")}>
                 {Object.entries(PALETTES).map(([key, p]) => (
@@ -324,6 +341,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
               )}
               <Button look="plain" onClick={() => attempt(() => api.reveal(e.thumbnail))} disabled={!e.thumbnail}>{tr("Show file", "Mostrar arquivo")}</Button>
             </div>
+            </>
           )}
         </section>
 

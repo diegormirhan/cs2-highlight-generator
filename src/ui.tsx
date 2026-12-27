@@ -3,7 +3,7 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronRight, ChevronsUpDown, Copy, Minus, Plus, Settings as Gear, X } from "lucide-react";
 import { motion, type Transition } from "motion/react";
 import { AlertDialog, Dialog, Select as RSelect, Slider as RSlider, Switch as RSwitch } from "radix-ui";
-import { type ButtonHTMLAttributes, createContext, type ReactNode, useContext, useEffect, useId, useState } from "react";
+import { type ButtonHTMLAttributes, createContext, type ReactNode, useContext, useEffect, useId, useRef, useState } from "react";
 import { api, day } from "./api";
 import { locale, tr } from "./i18n";
 
@@ -195,19 +195,27 @@ type PictureProps = { path: string; version?: number; alt?: string; load?: (path
 export function Picture({ path, version = 0, alt = "", load = api.image, keep = false }: PictureProps) {
   const id = `${path} ${version}`;
   const [url, setUrl] = useState(() => (keep && kept.get(id)) || "");
+  const placeholder = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const ready = keep && kept.get(id);
     if (ready) return setUrl(ready);
     let live = true, made = "";
-    if (path) load(path).then((b) => {
+    const read = () => load(path).then((b) => {
       if (!live) return;
       made = URL.createObjectURL(new Blob([b]));
       if (keep) kept.set(id, made);
       setUrl(made);
     }, () => live && setUrl(""));
-    return () => { live = false; if (made && !keep) URL.revokeObjectURL(made); };
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!live || !entry.isIntersecting) return;
+      observer.disconnect();
+      read();
+    }, { rootMargin: "320px" });
+    if (path && placeholder.current) observer.observe(placeholder.current);
+    else if (path) read();
+    return () => { live = false; observer.disconnect(); if (made && !keep) URL.revokeObjectURL(made); };
   }, [id]);
-  return url && path ? <img src={url} alt={alt} draggable={false} decoding="async" /> : <div className="no-picture" />;
+  return url && path ? <img src={url} alt={alt} draggable={false} decoding="async" /> : <div ref={placeholder} className="no-picture" />;
 }
 
 export function Confirm({ open, close, title, text, action, cancel, run, look = "danger" }: { open: boolean; close: () => void; title: string; text: string; action: string; cancel: string; run: () => void; look?: "primary" | "danger" }) {
