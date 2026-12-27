@@ -2,7 +2,7 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, ChevronLeft, EyeOff, ExternalLink, FolderOpen, Image as ImageIcon, Play, Smartphone, Trash2, Type, Upload } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
-import { api, baseName, type Choice, type Entry, isHighlights, isShort, parentName, type Settings, type Site, type ThumbSource, type Texts, type Upload as Sent, when } from "./api";
+import { api, type Choice, type Entry, isHighlights, isShort, type Settings, type Site, type ThumbSource, type Texts, type Upload as Sent, when } from "./api";
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
 import { Publish } from "./Publish";
@@ -23,6 +23,10 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
   const [deleting, setDeleting] = useState(false);
   const notify = useNotify(), attempt = useTry();
   lastTab = tab;
+  const missing = entries?.some((e) => e.published && !e.youtube_id);
+  useEffect(() => {
+    if (missing) api.syncYoutubeUploads().then((count) => { if (count) void refresh(); }, () => {});
+  }, [missing]);
   const of = (t: typeof tab) => entries?.filter((e) => isShort(e.video) === (t === "shorts")) ?? [];
   const shown = of(tab);
   const count = picked?.length ?? 0, shorts = tab === "shorts";
@@ -139,7 +143,6 @@ function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputEle
 
 export function VideoPage({ entry, settings, changeSettings, refresh, back, play, busy, makeShorts, upload, publishing, setPublishing }: Props) {
   const [e, setE] = useState(entry);
-  const [link, setLink] = useState("");
   const [tags, setTags] = useState(entry.tags.join(", "));
   const [texts, setTexts] = useState<Texts | null>(null);
   const [source, setSource] = useState<ThumbSource | null>(null);
@@ -240,6 +243,9 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
     if ((await api.youtube()).ready) setPublishing(true);
     else post("youtube", `${SITES[0][3]} ${tr("To publish from the app, put your Google keys in Settings.", "Para publicar pelo app, coloque suas chaves do Google em Ajustes.")}`);
   });
+  useEffect(() => {
+    if (entry.youtube_id) setE((old) => ({ ...old, youtube_id: entry.youtube_id }));
+  }, [entry.youtube_id]);
   useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true, youtube_id: upload.id })); }, [upload?.id]);
   const editTags = (text: string) => { setTags(text); edit({ tags: text.split(",").map((t) => t.trim()).filter(Boolean) }); };
   const ownImage = () => attempt(async () => {
@@ -309,6 +315,46 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
         </section>
 
         <section className="fields">
+          <div className="field">
+            <div className="field-head"><label htmlFor="title">{tr("Title", "Título")}</label>
+              <TitleFonts input={titleInput} title={e.title} set={(title) => edit({ title })} />
+              {texts && (
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild><Button look="plain">{tr("Variations", "Variações")}<ChevronDown size={14} /></Button></DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content className="menu" align="end" sideOffset={6}>
+                      {texts.titles.map((t) => <DropdownMenu.Item key={t} className="item" onSelect={() => edit({ title: t })}>{t}</DropdownMenu.Item>)}
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              )}
+              <CopyButton text={e.title} label={tr("title", "título")} />
+            </div>
+            <input id="title" ref={titleInput} value={e.title} maxLength={100} aria-invalid={!e.title.trim()} onChange={(x) => edit({ title: x.target.value })} />
+            {!e.title.trim() && <small role="alert">{tr("Write a title to save.", "Escreva um título para salvar.")}</small>}
+          </div>
+          <div className="field">
+            <div className="field-head"><label htmlFor="desc">{tr("Description", "Descrição")}</label><CopyButton text={e.description} label={tr("description", "descrição")} /></div>
+            <textarea id="desc" rows={5} value={e.description} onChange={(x) => edit({ description: x.target.value })} />
+          </div>
+          <div className="field">
+            <div className="field-head"><label htmlFor="tags">Tags</label><CopyButton text={tags} label="tags" /></div>
+            <input id="tags" value={tags} onChange={(x) => editTags(x.target.value)} />
+          </div>
+          <div className="rows">
+            <div className="row">
+              <div className="row-text"><span>{tr("I already published it", "Já publiquei")}</span></div>
+              {e.youtube_id && <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.visit(e.youtube_id!))}>{tr("Watch on YouTube", "Ver no YouTube")}</Button>}
+              <Switch label={tr("I already published it", "Já publiquei")} on={e.published} set={(on) => {
+                setE({ ...e, published: on });
+                attempt(async () => {
+                  await api.setPublished(entry.video, on);
+                  refresh();
+                  if (on && !e.youtube_id && await api.syncYoutubeUploads()) refresh();
+                });
+              }} />
+            </div>
+          </div>
           {source?.frames.frame && (
             <div className="thumb-settings">
               <h2>{tr("Thumbnail settings", "Ajustes da thumbnail")}</h2>
@@ -359,54 +405,6 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
               </div>
             </div>
           )}
-          <div className="field">
-            <div className="field-head"><label htmlFor="title">{tr("Title", "Título")}</label>
-              <TitleFonts input={titleInput} title={e.title} set={(title) => edit({ title })} />
-              {texts && (
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild><Button look="plain">{tr("Variations", "Variações")}<ChevronDown size={14} /></Button></DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content className="menu" align="end" sideOffset={6}>
-                      {texts.titles.map((t) => <DropdownMenu.Item key={t} className="item" onSelect={() => edit({ title: t })}>{t}</DropdownMenu.Item>)}
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              )}
-              <CopyButton text={e.title} label={tr("title", "título")} />
-            </div>
-            <input id="title" ref={titleInput} value={e.title} maxLength={100} aria-invalid={!e.title.trim()} onChange={(x) => edit({ title: x.target.value })} />
-            {!e.title.trim() && <small role="alert">{tr("Write a title to save.", "Escreva um título para salvar.")}</small>}
-          </div>
-          <div className="field">
-            <div className="field-head"><label htmlFor="desc">{tr("Description", "Descrição")}</label><CopyButton text={e.description} label={tr("description", "descrição")} /></div>
-            <textarea id="desc" rows={5} value={e.description} onChange={(x) => edit({ description: x.target.value })} />
-          </div>
-          <div className="field">
-            <div className="field-head"><label htmlFor="tags">Tags</label><CopyButton text={tags} label="tags" /></div>
-            <input id="tags" value={tags} onChange={(x) => editTags(x.target.value)} />
-          </div>
-          <div className="rows">
-            <div className="row">
-              <div className="row-text"><span>{tr("I already published it", "Já publiquei")}</span></div>
-              {e.youtube_id && <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.visit(e.youtube_id!))}>{tr("Watch on YouTube", "Ver no YouTube")}</Button>}
-              <Switch label={tr("I already published it", "Já publiquei")} on={e.published} set={(on) => {
-                setE({ ...e, published: on });
-                attempt(() => api.setPublished(entry.video, on).then(refresh));
-              }} />
-            </div>
-            {e.published && !e.youtube_id && <form className="row" onSubmit={(event) => {
-              event.preventDefault();
-              attempt(async () => {
-                const youtube_id = await api.linkYoutube(entry.video, link);
-                setE((old) => ({ ...old, youtube_id }));
-                refresh();
-              });
-            }}>
-              <input aria-label={tr("YouTube link", "Link do YouTube")} placeholder={tr("Paste the YouTube link", "Cole o link do YouTube")} value={link} onChange={(event) => setLink(event.target.value)} />
-              <Button type="submit" disabled={!link.trim()}>{tr("Link video", "Vincular vídeo")}</Button>
-            </form>}
-          </div>
-          <p className="file-name">{parentName(entry.video)} · {baseName(entry.video)}</p>
         </section>
       </div>
       {publishing && <Publish entry={e} version={version} tags={tags} edit={edit} editTags={editTags} settings={settings} change={changeSettings} upload={upload} site={() => post("youtube", SITES[0][3])} close={() => setPublishing(false)} />}

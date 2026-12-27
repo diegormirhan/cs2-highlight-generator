@@ -86,6 +86,7 @@ fn store(entries: &[Entry]) -> Res<()> {
 
 /// Adds or replaces the entry of `entry.video`. Its thumbnail is copied next to the video.
 pub fn save(mut entry: Entry) -> Res<Entry> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     if entry.title.trim().is_empty() {
         return Err(tr!("Write a title.", "Escreva um título.").into());
     }
@@ -115,9 +116,36 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
 }
 
 fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     all.iter_mut().filter(|e| key(&e.video) == key(video)).for_each(change);
     store(&all)
+}
+
+// Upload completion, recovery and editor autosaves share the same JSON file.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn missing_uploads() -> Vec<(String, String, u64)> {
+    load().into_iter().filter(|e| e.published && !e.hidden && e.youtube_id.is_empty()).filter_map(|e| {
+        let size = std::fs::metadata(&e.video).ok()?.len();
+        (size > 0).then_some((e.video, e.title, size))
+    }).collect()
+}
+
+pub fn restore_uploads(found: &[(String, String)]) -> Res<usize> {
+    if found.is_empty() { return Ok(0) }
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load();
+    let mut count = 0;
+    for (path, id) in found {
+        if all.iter().any(|e| &e.youtube_id == id) { continue }
+        if let Some(e) = all.iter_mut().find(|e| &e.video == path && e.published && !e.hidden && e.youtube_id.is_empty()) {
+            e.youtube_id.clone_from(id);
+            count += 1;
+        }
+    }
+    if count > 0 { store(&all)? }
+    Ok(count)
 }
 
 pub fn link_youtube(video: &str, id: &str) -> Res<()> {
@@ -138,6 +166,7 @@ pub fn set_hidden(video: &str, on: bool) -> Res<()> {
 
 /// To the recycle bin, with its summary and thumbnail, and off the list. The separate clips stay, for the next video.
 pub fn delete(video: &str) -> Res<()> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     let at = all.iter().position(|e| key(&e.video) == key(video)).ok_or(tr!("That video is not on the list.", "Esse vídeo não está na lista."))?;
     let file = Path::new(&all[at].video);
@@ -260,6 +289,7 @@ fn fresh(video: &Path) -> Entry {
 
 /// Lists every final video under `output_dir` and refreshes the ones the user never saved; returns the visible entries.
 pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     let before = all.clone();
     let dirs = std::fs::read_dir(output_dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
@@ -297,6 +327,7 @@ pub fn relocate(from: &Path, to: &Path, problems: &mut Vec<String>) -> usize {
 }
 
 fn follow(from: &Path, to: &Path) -> Res<()> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let there = |p: &str| Path::new(p).strip_prefix(from).ok().map(|p| to.join(p)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
     let (mut moved, mut others): (Vec<Entry>, Vec<Entry>) = load().into_iter().partition(|e| there(&e.video).is_some());
     for e in &mut moved {
@@ -378,7 +409,11 @@ mod tests {
 
         let saved = save(Entry { video: me.clone(), title: "My title".into(), thumbnail: thumb.clone(), ..Default::default() }).unwrap();
         assert!(saved.thumbnail.ends_with("meus_highlights_thumbnail.jpg") && Path::new(&saved.thumbnail).is_file());
-        link_youtube(&second, "ABC-123_xyz").unwrap();
+        set_published(&second, true).unwrap();
+        let links = [(second.clone(), "ABC-123_xyz".into()), (nuke.clone(), "not_sent_01".into())];
+        assert_eq!(restore_uploads(&links).unwrap(), 1);
+        assert_eq!(restore_uploads(&links).unwrap(), 0);
+        assert!(of(&nuke, &load()).unwrap().youtube_id.is_empty());
         link_youtube(&me, "ABC-123_xyz").unwrap();
         assert_eq!(save(saved).unwrap().youtube_id, "ABC-123_xyz");
         set_hidden(&nuke, true).unwrap();

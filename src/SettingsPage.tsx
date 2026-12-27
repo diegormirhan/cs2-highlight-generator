@@ -249,7 +249,6 @@ export function VideoSettings({ settings: s, change }: Props) {
         <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
       </Row>
     </Group>
-    <EffectsAndEditing settings={s} change={change} />
     <Group title={tr("Recording", "Gravação")}>
       <Row label={tr("Method", "Método")}>
         <Select label={tr("Recording method", "Método de gravação")} value={s.recorder} set={(v) => change({ recorder: v as Settings["recorder"] })} options={[["hlae", tr("In the background", "Em segundo plano")], ["script", tr("Script for OBS", "Roteiro para o OBS")]]} />

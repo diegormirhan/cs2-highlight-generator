@@ -49,6 +49,43 @@ fn rows(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// Match uploads made before we stored YouTube ids, or published via Studio.
+/// Only the owner can read the original file details. Never guess by title alone.
+pub fn sync_uploads() -> Res<usize> {
+    library::restore_uploads(&find_uploads()?)
+}
+
+fn find_uploads() -> Res<Vec<(String, String)>> {
+    let mut pending = library::missing_uploads();
+    if pending.is_empty() || channel().is_none() { return Ok(vec![]) }
+    let key = access()?;
+    let data = |path: &str| get(&key, &format!("{API}/youtube/v3/{path}"));
+    let mine = data("channels?mine=true&part=contentDetails")?;
+    let list = mine["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str().ok_or_else(no_channel)?;
+    let mut page = String::new();
+    let mut found = vec![];
+    for _ in 0..10 {
+        let items = data(&format!("playlistItems?part=contentDetails&playlistId={list}&maxResults=50{page}"))?;
+        let ids: Vec<_> = rows(&items["items"]).iter().filter_map(|i| i["contentDetails"]["videoId"].as_str()).filter(|v| valid(v)).collect();
+        if ids.is_empty() { break }
+        let videos = data(&format!("videos?part=snippet,fileDetails&fields=items(id,snippet/title,fileDetails(fileName,fileSize))&id={}", ids.join(",")))?;
+        for v in rows(&videos["items"]) {
+            let Some(id) = v["id"].as_str().filter(|id| valid(id)) else { continue };
+            let Some(size) = v["fileDetails"]["fileSize"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if let Some(i) = pending.iter().position(|(path, title, bytes)| *bytes == size &&
+                (Path::new(path).file_name().and_then(|n| n.to_str()) == v["fileDetails"]["fileName"].as_str()
+                    || (!title.is_empty() && v["snippet"]["title"] == title.as_str()))) {
+                let (path, _, _) = pending.swap_remove(i);
+                found.push((path, id.to_string()));
+            }
+        }
+        if pending.is_empty() { break }
+        let Some(token) = items["nextPageToken"].as_str() else { break };
+        page = format!("&pageToken={token}");
+    }
+    Ok(found)
+}
+
 pub fn dashboard(days: u32, video: &str) -> Res<Value> {
     let (start, end) = period(days);
     if !video.is_empty() && !valid(video) { return Err(tr!("Invalid video.", "Vídeo inválido.").into()) }
@@ -239,6 +276,20 @@ pub fn reach(days: u32, enable: bool) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn real_sync_uploads() {
+        let before = library::missing_uploads().len();
+        let found = find_uploads().unwrap();
+        let n = found.len();
+        if std::env::var("CS2HL_RESTORE_UPLOADS").as_deref() == Ok("yes") {
+            assert_eq!(library::restore_uploads(&found).unwrap(), n);
+            assert_eq!(library::missing_uploads().len(), before - n);
+        }
+        eprintln!("recovered {n} of {before}");
+        assert!(n <= before);
+    }
 
     /// Read only. A channel previously connected for uploads may lack Analytics permission.
     #[test]
