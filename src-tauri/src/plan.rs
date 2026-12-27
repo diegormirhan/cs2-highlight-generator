@@ -240,7 +240,7 @@ pub fn finish(info: &Info, j: &mut Job) {
 /// Plans the clips. With a song each has the most it may show: `pipeline::plan` cuts them to it. `skip`: kill ticks the user unchecked (their moments and victim POVs are left out).
 pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
     let tr = TICKRATE as f64;
-    let song = !s.music.is_empty() && (!s.uncut || s.mode == "match");
+    let song = !s.music.is_empty() && !s.continuous();
     let (pre, post, gap) = ((s.pre * tr) as i32, (s.post * tr) as i32, (s.join_gap * tr) as i32);
     let gap = if song { gap.min((APART * tr) as i32 - pre - post) } else { gap };
     // Clips recorded without the HUD are never reused with it. ("" = older clips, with players visible through walls.)
@@ -284,7 +284,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
         while alone > 0 && alone < ks.len() && ks[alone].tick - ks[alone - 1].tick < 3 * TICKRATE { alone -= 1 }
         let calm: Vec<_> = merge(&windows[alone..], (CALM * tr) as i32).into_iter().map(|g| g.start + alone..g.end + alone).collect();
         let mut before = i32::MIN; // the end of the clip before it
-        let groups = if s.uncut {
+        let groups = if s.continuous() {
             (!ks.is_empty()).then_some(0..ks.len()).into_iter().collect()
         } else {
             merge(&windows[..alone], gap).into_iter().chain(calm).collect::<Vec<_>>()
@@ -295,15 +295,23 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             let (first, end) = (&group[0], &group[group.len() - 1]);
             let climax = Some(end.tick) == last; // this clip ends the round's multikill/clutch
             let badge = if climax { rd.label() } else { String::new() };
-            let (pre, post) = if !s.uncut && ks.len() == 1 && badge.is_empty() { around(LONE) } else { (pre, post) };
+            let (pre, post) = if !s.continuous() && ks.len() == 1 && badge.is_empty() { around(LONE) } else { (pre, post) };
             let mut start = (first.tick - pre).max(before);
             // the text comes in when it became 1 against N, or a while before the first kill of a long wait; never on it
             let card = opens.then(|| rd.alone_at.max(ks[alone].tick - (CARD_WAIT * tr) as i32).min(ks[alone].tick - (CARD_ROOM * tr) as i32));
-            if let Some(c) = card.filter(|_| !s.uncut) {
+            if let Some(c) = card.filter(|_| !s.continuous()) {
                 start = start.min(c - tr as i32).max(before).min(first.tick - (CARD_ROOM * tr) as i32 - 10);
                 if let Some(j) = out.me.last_mut().filter(|j| j.round == rd.num) { j.end = j.end.min(start) } // the clip before it makes room
             }
             before = end.tick + post;
+            let mut switches = vec![];
+            if s.play_length == crate::config::PlayLength::FullRound {
+                (start, before) = (rd.start, rd.end);
+                if let (Some(death), Some(mate)) = (rd.my_death, rd.fallback_slot) {
+                    let switch = death + 2 * TICKRATE;
+                    if switch < rd.end { switches.push((switch, mate)) }
+                }
+            }
             let mut weapons: Vec<&str> = vec![];
             for k in &group {
                 if !weapons.contains(&k.weapon.as_str()) { weapons.push(&k.weapon) }
@@ -314,7 +322,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             out.me.push(Job {
                 before: earlier, name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + fed + &hud,
                 kind: Kind::Me, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start, end: before, slot: first.my_slot,
-                switches: vec![], title: title(info, rd, &badge), badge,
+                switches, title: title(info, rd, &badge), badge,
                 slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: None, split: false, freeze: None, card: card.map(|c| (c, rd.clutch)),
                 score: score(&group, if climax { rd.clutch } else { 0 }), impact: impact(rd), kills: group.clone(),
             });

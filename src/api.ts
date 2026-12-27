@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { locale, tr } from "./i18n";
 
 export type Settings = {
-  sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; uncut: boolean; include_victims: boolean;
+  sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; play_length: "cuts" | "uncut" | "full_round"; include_victims: boolean;
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
   /** Order of the rounds of this video, with order "custom"; never saved. */
   rounds?: number[];

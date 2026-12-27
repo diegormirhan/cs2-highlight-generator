@@ -72,13 +72,17 @@ fn steam_not_ready() -> &'static str {
 /// The commands of the free camera of `job`: now, and each at its tick. An opener hands over to my first person at
 /// `arrive`. The new cameras look at me from outside, which my first person would leave out of the picture; not with the
 /// player's HUD (`pov`), which stays locked on the first person.
-fn camera(job: &Job, arrive: i32, pov: bool) -> (Vec<String>, Vec<(i32, String)>) {
+fn camera(job: &Job, first: i32, arrive: i32, pov: bool) -> (Vec<String>, Vec<(i32, String)>) {
     let opens = job.kind != Kind::Replay;
     let outside = !pov && job.cine != Some(Big::Path);
     let mut now: Vec<String> = ["mirv_campath enabled 1", "r_drawviewmodel 0", "cl_drawhud 0"].map(String::from).into();
     if outside { now.insert(0, "spec_mode 4".into()) }
     let mut later = vec![];
     if opens {
+        // A continuous take starts in first person, sometimes a minute before the flight.
+        if first > job.start {
+            later.extend(now.drain(..).map(|cmd| (first, cmd)));
+        }
         // back a little before it arrives, or it ends inside my head
         if outside { later.extend(["spec_mode 1".into(), format!("spec_player {}", job.slot + 1)].map(|c| (arrive - 8, c))) }
         later.extend(["mirv_campath enabled 0", "r_drawviewmodel 1", "cl_drawhud 1"].map(|c| (arrive, c.into())));
@@ -630,7 +634,7 @@ impl<'a> Session<'a> {
             let held: Vec<_> = (0..if wait > 0 { 4 } else { 0 }).map(|i| (job.lead + wait * i / 4, first.1, first.2, first.3)).chain(points.iter().copied()).collect();
             fs::write(&file, crate::cine::xml(&held, |t| time + (t - now) as f64 / crate::demo::TICKRATE as f64)).map_err(err)?;
             let arrive = points.last().map_or(job.start, |p| p.0);
-            let (now, later) = camera(job, arrive, self.pov_hud);
+            let (now, later) = camera(job, first.0, arrive, self.pov_hud);
             self.con.send(&format!("mirv_campath load \"{}\"", file.display()));
             now.iter().for_each(|c| self.con.send(c));
             self.con.send("mirv_cmd clear");
@@ -823,12 +827,14 @@ mod tests {
         let job = crate::plan::build(&info, &Settings::default(), &Default::default()).me.remove(0);
         let has = |list: &[String], c: &str| list.iter().any(|x| x == c);
         // the camera path is as it was: my first person all the time
-        let (now, later) = camera(&Job { cine: Some(Big::Path), ..job.clone() }, 500, false);
+        let (now, later) = camera(&Job { cine: Some(Big::Path), ..job.clone() }, job.start, 500, false);
         assert!(!has(&now, "spec_mode 4") && later.len() == 3 && later.iter().all(|c| c.0 == 500));
-        let (now, later) = camera(&Job { cine: Some(Big::Travel), ..job.clone() }, 500, false);
+        let (now, later) = camera(&Job { cine: Some(Big::Travel), ..job.clone() }, job.start, 500, false);
         assert!(has(&now, "spec_mode 4") && later[1] == (492, "spec_player 2".into()) && later.len() == 5);
+        let (now, later) = camera(&Job { cine: Some(Big::Path), ..job.clone() }, 4000, 4100, false);
+        assert!(now.is_empty() && later[0] == (4000, "mirv_campath enabled 1".into()));
         // a replay never leaves it
-        let (now, later) = camera(&Job { cine: Some(Big::Orbit), kind: Kind::Replay, ..job }, 500, false);
+        let (now, later) = camera(&Job { cine: Some(Big::Orbit), kind: Kind::Replay, ..job }, 0, 500, false);
         assert!(has(&now, "spec_mode 4") && has(&now, "cl_drawhud 0") && has(&now, "r_drawviewmodel 0") && later.is_empty());
     }
 }

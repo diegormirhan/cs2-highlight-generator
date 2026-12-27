@@ -97,7 +97,7 @@ fn at(j: &Job, tick: i32) -> f64 {
 /// What the video may show of the clip: with a song all that was recorded, as `music::arrange` chooses.
 fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let kills: Vec<f64> = j.kills.iter().map(|k| at(j, k.tick)).collect();
-    let (from, to) = if s.music.is_empty() || s.uncut && s.mode != "match" { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
+    let (from, to) = if s.music.is_empty() || s.continuous() { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
     let slow = kills.last().copied().filter(|_| s.slowmo && j.slow && j.freeze.is_none());
     let cam = j.cine.filter(|b| b.opens());
     let least = match j.kind {
@@ -112,6 +112,7 @@ fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let hard = j.kills.iter().filter(|k| j.kind != Kind::Replay && ["awp", "deagle", "hegrenade"].contains(&k.weapon.as_str())).map(|k| at(j, k.tick)).collect();
     Clip {
         path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, rate: j.rate(),
+        camera_start: cam.map_or(0.0, |b| kills[0] - b.span().0 as f64 / TICKRATE as f64),
         cine: cam.map(|b| kills[0] - b.span().1 as f64 / TICKRATE as f64), beside: j.split.then(|| clip_path(roots, &Job { name: format!("{}_lado", j.name), kind: Kind::Victim, ..j.clone() })).filter(|p| p.is_file()),
         word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills, ..Default::default()
     }
@@ -163,7 +164,7 @@ fn top<'a>(jobs: impl Iterator<Item = &'a Job>) -> f64 {
 /// order, in which of its parts each round comes; only that is recorded. The big effects go in once the order is known.
 /// `free`: whether the camera of a clip (`Job::cine`) can be made.
 pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>, free: &dyn Fn(&Job) -> bool, sky: &dyn Fn(&Job) -> bool, past: &History) -> Plan {
-    let song = song.filter(|_| !s.uncut || s.mode == "match"); // no beat cuts or rounds dropped to fit the song
+    let song = song.filter(|_| !s.continuous()); // no beat cuts or rounds dropped to fit the song
     const LONG: f64 = 6.0; // before the first kill of the video, for the title and the song to build up
     const SPARE: i32 = 16; // recorded around each cut: a quarter of a second
     let mut plan = plan::build(info, &Settings { include_victims: true, ..s.clone() }, skip); // `wanted` says whether they go in by themselves
@@ -281,7 +282,7 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
                 let j = &mut plan.me[first];
                 let start = j.start;
                 fly(info, j, b);
-                if s.uncut && start < j.start {
+                if s.play_length == crate::config::PlayLength::FullRound || s.continuous() && start < j.start {
                     j.start = start;
                     j.cut.0 = start;
                     plan::finish(info, j);
@@ -722,7 +723,7 @@ pub(crate) fn rain(demo: &Path, map: &str, jobs: &[Job], cameras: &[Option<Vec<c
         let flight = camera.as_deref().unwrap_or_default();
         (j.lead + 8..=j.end).step_by(EACH).filter_map(|t| {
             // until a camera starts it waits where it will be, and a replay ends where it stopped
-            let far = flight.first().filter(|p| t < p.0).or_else(|| flight.iter().find(|p| p.0 >= t)).or(flight.last().filter(|_| j.kind == Kind::Replay));
+            let far = if flight.first().is_some_and(|p| t < p.0 && j.start < p.0 && j.kind == Kind::Me) { None } else { flight.first().filter(|p| t < p.0).or_else(|| flight.iter().find(|p| p.0 >= t)).or(flight.last().filter(|_| j.kind == Kind::Replay)) };
             let slot = j.switches.iter().rev().find(|s| s.0 <= t).map_or(j.slot, |s| s.1);
             let (ticks, at) = all.get(&i64::from(slot))?;
             let i = ticks.partition_point(|x| *x < f64::from(t)).min(ticks.len() - 1);
@@ -1319,13 +1320,42 @@ mod tests {
     }
 
     #[test]
+    fn full_round_keeps_selected_rounds_from_freeze_end_to_result() {
+        use crate::config::PlayLength;
+        let mut info = synthetic();
+        let rd = info.rounds.get_mut(&2).unwrap();
+        rd.my_death = Some(5100);
+        rd.fallback_slot = Some(3);
+        let skip = info.rounds[&1].kills.iter().map(|k| k.tick).collect();
+        let s = Settings { play_length: PlayLength::FullRound, pre: 1., post: 0.5, music: "x".into(),
+            shorts: 0, chosen: [(2, Some(Big::Path))].into(), ..Default::default() };
+        let p = plan(&info, &s, &skip, Some(&music::tests::drums()), &|_| true, &|_| true, &History::default());
+        assert_eq!(p.rounds, [2]);
+        assert_eq!(p.me.len(), 1);
+        let j = &p.me[0];
+        assert_eq!((j.start, j.stop, j.cut), (4000, 8000, (4000, 8000)));
+        assert_eq!(j.switches, [(5100 + 2 * TICKRATE, 3)]);
+        assert_eq!(j.cine, Some(Big::Path));
+        let clip = whole(&[PathBuf::new()], &s, j, 1.);
+        assert_eq!((clip.from, clip.to), (0., 62.5));
+        assert!(clip.camera_start > 0.);
+        let p = plan::build(&info, &s, &HashSet::new());
+        assert_eq!(p.me.len(), 2);
+        assert_eq!(p.me[0].cut, (0, 3000));
+        assert!(p.me[0].switches.is_empty());
+        let whole_match = Settings { mode: "match".into(), ..s };
+        assert!(!whole_match.continuous());
+        assert_eq!(plan::build(&info, &whole_match, &skip).whole.len(), 2);
+    }
+
+    #[test]
     fn uncut_keeps_the_gap() {
         let mut info = rounds(1);
         let rd = info.rounds.get_mut(&1).unwrap();
         rd.kills[1].tick = rd.kills[0].tick + 20 * TICKRATE;
         info.kills = rd.kills.clone();
         for uncut in [false, true] {
-            let s = Settings { uncut, only_highlights: false, intro: false, shorts: 0, chosen: [(1, None)].into(), ..Default::default() };
+            let s = Settings { play_length: if uncut { crate::config::PlayLength::Uncut } else { crate::config::PlayLength::Cuts }, only_highlights: false, intro: false, shorts: 0, chosen: [(1, None)].into(), ..Default::default() };
             let p = plan(&info, &s, &HashSet::new(), None, &|_| false, &|_| false, &History::default());
             assert_eq!(p.me.len(), if uncut { 1 } else { 2 });
             if uncut {

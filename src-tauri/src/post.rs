@@ -220,6 +220,7 @@ pub struct Clip {
     pub round: i32,
     pub weight: f64, // how good the round is, from 0 to 1
     pub hard: Vec<f64>, // the kills that shake the picture
+    pub camera_start: f64,
     pub cine: Option<f64>, // a camera opens it, and is in my eyes at this second of the file
     pub rate: u32, // a kill shown again: all of it this many times slower
     pub beside: Option<PathBuf>, // the same seconds as the victim of the last kill saw them, for the split screen
@@ -352,7 +353,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
     let shortest = clips.iter().map(Clip::length).fold(f64::MAX, f64::min);
     let fades = fades(&clips, if shortest > 2.0 * s.crossfade { s.crossfade } else { 0.0 });
     let cues = music.map_or(vec![], |m| {
-        if s.uncut && s.mode != "match" && !vertical { vec![(0.0, 0.0)] }
+        if s.continuous() && !vertical { vec![(0.0, 0.0)] }
         else { music::arrange(&mut clips, m, &fades, !vertical) }
     });
     if let (Some(_), false, Some(k)) = (&lines, vertical, clips[0].kills.first().copied()) {
@@ -465,7 +466,8 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             let bar = (h.saturating_sub((w as f64 / 2.39) as u32) / 2) & !1;
             if bar > 0 {
                 let bi = input(args!["-f", "lavfi", "-i", format!("color=black:s={w}x{bar}:r={fps}:d={:.3}", end + 0.1)]);
-                let out = format!("(1-pow(clip(t/0.45,0,1)*clip(({end:.3}-t)/0.35,0,1),0.5))*{bar}"); // how much of them is out of the screen
+                let start = c.shown(c.camera_start);
+                let out = format!("(1-pow(clip((t-{start:.3})/0.45,0,1)*clip(({end:.3}-t)/0.35,0,1),0.5))*{bar}"); // how much of them is out of the screen
                 f.push(format!(
                     "null[bar{i}];[{bi}:v]split[up{i}][down{i}];[bar{i}][up{i}]overlay=0:'-{out}':eof_action=pass:enable='lt(t,{end:.3})'[half{i}];\
                      [half{i}][down{i}]overlay=0:'H-h+{out}':eof_action=pass:enable='lt(t,{end:.3})',format=yuv420p"

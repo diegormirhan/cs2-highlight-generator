@@ -237,10 +237,13 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             </Group>
           )}
           {!whole && (
-            <Group title={tr("Play length", "Duração da jogada")} note={settings.uncut ? tr("Before and after apply to the first and last selected kills. Everything in between stays in the video.", "Antes e depois valem para a primeira e a última kill selecionadas. Tudo entre elas fica no vídeo.") : settings.music ? tr("This is the most: the music decides how much of each play to show.", "É o máximo: a música escolhe quanto mostrar de cada jogada.") : tr("A single kill gets up to 4 s.", "Uma kill sozinha fica com até 4 s.")}>
-              <SwitchRow label={tr("Uncut plays", "Jogadas sem cortes")} hint={tr("Keep each round in one take", "Mantenha a jogada de cada round em um único trecho")} on={settings.uncut} set={(uncut) => change({ uncut })} />
-              <Row label={tr("Before", "Antes")}><Stepper label={tr("Seconds before the kill", "Segundos antes da kill")} value={settings.pre} set={(pre) => change({ pre })} min={1} max={15} step={0.5} unit=" s" /></Row>
-              <Row label={tr("After", "Depois")}><Stepper label={tr("Seconds after the kill", "Segundos depois da kill")} value={settings.post} set={(post) => change({ post })} min={0.5} max={10} step={0.5} unit=" s" /></Row>
+            <Group title={tr("Play length", "Duração da jogada")} note={settings.play_length === "full_round" ? undefined : settings.play_length === "uncut" ? tr("Before and after apply to the first and last selected kills.", "Antes e depois valem para a primeira e a última kill selecionadas.") : settings.music ? tr("This is the most: the music decides how much of each play to show.", "É o máximo: a música escolhe quanto mostrar de cada jogada.") : tr("A single kill gets up to 4 s.", "Uma kill sozinha fica com até 4 s.")}>
+              <SwitchRow label={tr("Uncut plays", "Jogadas sem cortes")} hint={tr("Keep everything between the first and last kill", "Mantenha tudo entre a primeira e a última kill")} on={settings.play_length === "uncut"} set={(on) => change({ play_length: on ? "uncut" : "cuts" })} />
+              <SwitchRow label={tr("Full round", "Round inteiro")} hint={tr("From the end of freeze time to the end of each selected round. Follow a teammate after death when available.", "Do fim da compra até o fim de cada round selecionado. Se você morrer, a câmera acompanha um aliado disponível.")} on={settings.play_length === "full_round"} set={(on) => change({ play_length: on ? "full_round" : "cuts" })} />
+              {settings.play_length !== "full_round" && <>
+                <Row label={tr("Before", "Antes")}><Stepper label={tr("Seconds before the kill", "Segundos antes da kill")} value={settings.pre} set={(pre) => change({ pre })} min={1} max={15} step={0.5} unit=" s" /></Row>
+                <Row label={tr("After", "Depois")}><Stepper label={tr("Seconds after the kill", "Segundos depois da kill")} value={settings.post} set={(post) => change({ post })} min={0.5} max={10} step={0.5} unit=" s" /></Row>
+              </>}
             </Group>
           )}
           <Group title={tr("On screen", "Na tela")}>
@@ -248,7 +251,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <SwitchRow label={tr("Intro", "Abertura")} hint={tr("Title over your best round, which opens the video", "Título sobre o seu melhor round, que abre o vídeo")} on={settings.intro} set={(v) => change({ intro: v })} />
             {!whole && <SwitchRow label={tr("Slow motion", "Câmera lenta")} hint={tr("On the last kill of a 4K, ACE or clutch", "Na última kill de 4K, ACE ou clutch")} on={settings.slowmo} set={(v) => change({ slowmo: v })} />}
           </Group>
-          <Group title={tr("Music", "Música")} note={settings.music && !whole && settings.uncut ? tr("The music plays without shortening your plays.", "A música toca sem encurtar as jogadas.") : settings.music ? tr("The app listens to the song before recording: the best play lands on the drop, and the other kills and the cuts fall on the beat.", "O app ouve a música antes de gravar: a melhor jogada entra no drop, e as outras kills e os cortes caem na batida.") : undefined}>
+          <Group title={tr("Music", "Música")} note={settings.music && !whole && settings.play_length !== "cuts" ? tr("The music plays without shortening your plays.", "A música toca sem encurtar as jogadas.") : settings.music ? tr("The app listens to the song before recording: the best play lands on the drop, and the other kills and the cuts fall on the beat.", "O app ouve a música antes de gravar: a melhor jogada entra no drop, e as outras kills e os cortes caem na batida.") : undefined}>
             <Row label={tr("Find a song", "Procurar música")} hint={tr("On YouTube Music or NCS", "No YouTube Music ou na NCS")}>
               <Button onClick={() => setSongs(true)}>{tr("Browse songs…", "Ver músicas…")}</Button>
             </Row>

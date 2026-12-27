@@ -13,6 +13,15 @@ pub fn app_dir() -> PathBuf {
     PathBuf::from(base).join("CS2HighlightGenerator")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayLength {
+    #[default]
+    Cuts,
+    Uncut,
+    FullRound,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub sharecode: String,
@@ -20,7 +29,7 @@ pub struct Settings {
     pub mode: String,    // "kills" | "match"
     pub only_highlights: bool,
     #[serde(default)]
-    pub uncut: bool, // keep the entire play between selected kills
+    pub play_length: PlayLength,
     pub include_victims: bool,
     pub match_spectate_when_dead: bool,
     pub pre: f64,
@@ -103,7 +112,7 @@ impl Default for Settings {
             steamid: String::new(),
             mode: "kills".into(),
             only_highlights: false,
-            uncut: false,
+            play_length: PlayLength::Cuts,
             include_victims: true,
             match_spectate_when_dead: true,
             pre: 4.0,
@@ -177,6 +186,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn continuous(&self) -> bool {
+        self.mode != "match" && self.play_length != PlayLength::Cuts
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(app_dir().join("settings.json")).map(|t| Self::parse(&t)).unwrap_or_default()
     }
@@ -185,6 +198,9 @@ impl Settings {
     pub fn parse(text: &str) -> Self {
         let mut all = serde_json::to_value(Self::default()).unwrap();
         if let Ok(serde_json::Value::Object(data)) = serde_json::from_str(text) {
+            if !data.contains_key("play_length") && data.get("uncut").is_some_and(|v| v == true) {
+                all["play_length"] = "uncut".into();
+            }
             for (k, v) in data {
                 let Some(old) = all.get(&k).cloned() else { continue };
                 all[&k] = if k == "shorts" && v.is_boolean() { v.as_bool().map(usize::from).into() } else { v }; // it was a switch
@@ -286,6 +302,9 @@ mod tests {
         let s = Settings::parse(r#"{"pre": 3, "fps": 60, "optimize": 1}"#);
         assert_eq!((s.pre, s.optimize.clone()), (3.0, Default::default()));
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());
+        assert_eq!(Settings::parse(r#"{"uncut":true}"#).play_length, PlayLength::Uncut);
+        assert_eq!(Settings::parse(r#"{"uncut":true,"play_length":"full_round"}"#).play_length, PlayLength::FullRound);
+        assert_eq!(Settings::parse(r#"{"play_length":"bad"}"#).play_length, PlayLength::Cuts);
         let older = Settings::parse(r#"{"death_screens": 4, "camera_paths": 1}"#);
         assert_eq!((older.death_screens, older.camera_paths, older.orbits, older.splits, older.bars), (4, 1, 0, 0, false));
         assert_eq!(s.record_size(), (1440, 1080));
