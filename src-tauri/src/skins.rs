@@ -59,7 +59,7 @@ pub(crate) struct Pak {
 }
 
 impl Pak {
-    fn open(cs2: &Path) -> Res<Self> {
+    pub(crate) fn open(cs2: &Path) -> Res<Self> {
         let base = cs2.join(r"game\csgo");
         let b = std::fs::read(base.join("pak01_dir.vpk")).map_err(|e| t!("Could not read the files of CS2: {e}", "Não consegui ler os arquivos do CS2: {e}"))?;
         Self::index(base, b).ok_or(tr!("Could not understand the files of this version of CS2.", "Não entendi os arquivos desta versão do CS2.").into())
@@ -93,7 +93,7 @@ impl Pak {
         Some(Self { base, index: b, files, data })
     }
 
-    fn read(&self, name: &str) -> Res<Vec<u8>> {
+    pub(crate) fn read(&self, name: &str) -> Res<Vec<u8>> {
         let &(archive, offset, len, pre, pre_len) = self.files.get(name).ok_or_else(|| t!("{name} is not in CS2.", "{name} não está no CS2."))?;
         let mut out = self.index.get(pre..pre + pre_len).unwrap_or_default().to_vec();
         if archive == 0x7fff {

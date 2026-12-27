@@ -50,7 +50,7 @@ fn impact() {
 
 /// Records clips with the real CS2, hidden: nothing may take the focus, show a window or play on the speakers.
 /// Several matches: DEMO=a,b ROUNDS=3,1005 (round 5 of the second one).
-/// [SET='{"counter": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5 or SHORT_ROUNDS=[[3],[5,1005]]] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
+/// [SET='{"shake": true}'] OUT=<folder> [HUD=1] [MUSIC=<file>] [SHORTS=5 or SHORT_ROUNDS=[[3],[5,1005]]] [SKINS='{"gun 7": "paint=675 wear=0.01"}'] DEMO=<part of the name> [ROUNDS=21,22] cargo test --release real_cs2 -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_cs2() {
@@ -59,8 +59,8 @@ fn real_cs2() {
     let out = PathBuf::from(std::env::var("OUT").unwrap());
     let s = Settings { clean_hud: std::env::var("HUD").is_err(), output_dir: out.to_string_lossy().into(), music: std::env::var("MUSIC").unwrap_or_default(), skins: std::env::var("SKINS").ok().map(|s| serde_json::from_str(&s).unwrap()), shorts: std::env::var("SHORTS").map_or(1, |n| n.parse().unwrap()), short_rounds: std::env::var("SHORT_ROUNDS").map_or(vec![], |r| serde_json::from_str(&r).unwrap()), ..Settings::parse(&std::env::var("SET").unwrap_or_default()) };
     let info = demo::join(paths.iter().map(|p| demo::parse(p, &me().unwrap()).unwrap()).collect());
-    let play = info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
-    let rounds: Vec<i32> = std::env::var("ROUNDS").map_or(vec![info.kills[0].round, play], |r| r.split(',').map(|n| n.parse().unwrap()).collect());
+    let play = || info.rounds.values().find(|r| r.kills.len() > 3 || r.clutch > 0).unwrap().num; // has slow motion
+    let rounds: Vec<i32> = std::env::var("ROUNDS").map_or_else(|_| vec![info.kills[0].round, play()], |r| r.split(',').map(|n| n.parse().unwrap()).collect());
     let skip = info.kills.iter().filter(|k| !rounds.contains(&k.round)).map(|k| k.tick).collect();
     let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new((0, 0f32, 0))));
     let (stop2, seen2) = (stop.clone(), seen.clone());
@@ -118,7 +118,7 @@ fn same_clip() {
     assert!(cs2.record(&j, &out.join("clip.mp4"), None).unwrap());
     say("done");
     drop(cs2);
-    for (filter, weather, vertical) in [("cinema", "", false), ("cold", "rain", false)] {
+    for (filter, weather, vertical) in [("cinema", "", false), ("cold", "snow", false)] {
         let s = Settings { filter: filter.into(), weather: weather.into(), ..s.clone() };
         let c = post::Clip { path: out.join("clip.mp4"), from: 6.0, to: 15.0, ..Default::default() };
         post::compile_video(&s, &s.ffmpeg_path().unwrap(), &encoder, post::Edit { clips: vec![c], vertical, ..Default::default() }, &out.join(format!("{filter}.mp4")), &Default::default()).unwrap();

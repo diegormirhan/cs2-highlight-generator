@@ -1,0 +1,335 @@
+//! A copy of a demo with something more for CS2 to show, as if the server had sent it: the rain of the game itself, and
+//! my earlier kills of the round in the kill feed of a clip that starts after them. The demo itself is only read.
+use crate::config::{err, Res};
+use csgoproto::c_user_msg_particle_manager::*;
+use csgoproto::*;
+use parser::first_pass::read_bits::{read_varint, Bitreader};
+use prost::Message;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+const INFO: u32 = 40; // svc_ServerInfo: has the list of the files to load
+const EVENTS: u32 = 205; // what each game event has
+const EVENT: u32 = 207;
+const PARTICLE: u32 = 145;
+const RAIN: &str = "particles/rain_fx/rain_single_800.vpcf";
+const RAINS: u32 = 16; // at once, or it is only a drizzle
+const RAIN_OVER: f32 = 300.0; // units over the feet: it falls from there and stops at a roof
+const FOLLOW: i32 = 1; // PATTACH_ABSORIGIN_FOLLOW
+
+/// What to add when the playback gets to `at`.
+#[derive(Debug, Default)]
+pub struct Extra {
+    pub at: i32,
+    pub slot: i32,
+    pub kills: Vec<(i32, i32)>, // (tick, victim's slot) of the ones of `slot` to show again, all before `at`
+    pub rain: Vec<i32>, // slots of who has rain around
+}
+
+/// The sound of the rain, as an MP3, from the files of the installed CS2.
+pub fn heard(cs2: &Path) -> Res<Vec<u8>> {
+    let file = crate::skins::Pak::open(cs2)?.read("sounds/ambient/common/water/rain_exterior.vsnd_c")?;
+    let head = crate::skins::u32(&file, 0).unwrap_or(0); // what describes it comes first
+    file.get(head..).filter(|b| b.starts_with(&[0xff, 0xfb])).map(<[u8]>::to_vec).ok_or(tr!("The sound of the rain is not as expected.", "O som da chuva não é como o esperado.").into())
+}
+
+// ---------- the format ----------
+
+fn varint(mut n: u32, out: &mut Vec<u8>) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+#[derive(Default)]
+struct Bits { out: Vec<u8>, last: u32 }
+
+impl Bits {
+    fn put(&mut self, n: u32, count: u32) {
+        for i in 0..count {
+            if self.last == 0 { self.out.push(0) }
+            *self.out.last_mut().unwrap() |= ((n >> i & 1) as u8) << self.last;
+            self.last = (self.last + 1) % 8;
+        }
+    }
+    fn bytes(&mut self, b: &[u8]) { b.iter().for_each(|b| self.put(*b as u32, 8)) }
+    fn text(&mut self, t: &str) { self.bytes(t.as_bytes()); self.put(0, 8) }
+}
+
+type Messages = Vec<(u32, Vec<u8>)>;
+
+/// The messages of a packet, only the ones `want`ed.
+fn messages(data: &[u8], want: impl Fn(u32) -> bool) -> Option<Messages> {
+    let (mut r, mut out) = (Bitreader::new(data), vec![]);
+    while r.bits_remaining().is_some_and(|n| n > 8) {
+        let kind = r.read_u_bit_var().ok()?;
+        let size = r.read_varint().ok()?;
+        if want(kind) { out.push((kind, r.read_n_bytes(size as usize).ok()?)) } else { r.skip(size.checked_mul(8)?) }
+    }
+    Some(out)
+}
+
+fn packet(all: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut b = Bits::default();
+    for (kind, data) in all {
+        b.put(kind & 15 | 32, 6);
+        b.put(kind >> 4, 8);
+        let mut size = vec![];
+        varint(data.len() as u32, &mut size);
+        b.bytes(&size);
+        b.bytes(data);
+    }
+    b.out
+}
+
+/// One command of the file, with its packet not compressed.
+fn command(kind: u32, tick: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    for n in [kind, tick, body.len() as u32] { varint(n, &mut out) }
+    out.extend(body);
+    out
+}
+
+/// Valve's LZSS.
+fn lzss(b: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::from_le_bytes(b.strip_prefix(b"LZSS")?.get(..4)?.try_into().ok()?) as usize;
+    let (mut b, mut out) = (b[8..].iter().copied(), vec![]);
+    while out.len() < size {
+        let flags = b.next()?;
+        for i in 0..8 {
+            if out.len() >= size { break }
+            let one = b.next()?;
+            if flags >> i & 1 == 0 { out.push(one); continue }
+            let two = b.next()?;
+            let from = out.len().checked_sub(((one as usize) << 4 | two as usize >> 4) + 1)?;
+            for k in 0..(two as usize & 15) + 1 { out.push(out[from + k]) }
+        }
+    }
+    Some(out)
+}
+
+/// Adds a file to the list of what CS2 loads before the match: folders, names and extensions, each apart.
+fn load(list: &[u8], file: &str) -> Option<Vec<u8>> {
+    let mut r = Bitreader::new(list);
+    let packed = r.read_boolean().ok()?;
+    let size = r.read_nbits(24).ok()? as usize;
+    let raw = r.read_n_bytes(size).ok()?;
+    let raw = if packed { lzss(&raw)? } else { raw };
+    let mut r = Bitreader::new(&raw);
+    let [kinds, folders, files] = [(); 3].map(|_| r.read_nbits(16));
+    let text = |r: &mut Bitreader| {
+        let mut t = vec![];
+        loop {
+            match r.read_nbits(8).ok()? { 0 => return String::from_utf8(t).ok(), c => t.push(c as u8) }
+        }
+    };
+    let width = |n: usize| (usize::BITS - n.saturating_sub(1).leading_zeros()).max(1);
+    let mut kinds = (0..kinds.ok()?).map(|_| text(&mut r)).collect::<Option<Vec<_>>>()?;
+    let mut folders = (0..folders.ok()?).map(|_| text(&mut r)).collect::<Option<Vec<_>>>()?;
+    let (a, b) = (width(folders.len()), width(kinds.len()));
+    let mut files = (0..files.ok()?).map(|_| Some((r.read_nbits(a).ok()? as usize, text(&mut r)?, r.read_nbits(b).ok()? as usize))).collect::<Option<Vec<_>>>()?;
+    let (folder, name) = file.split_at(file.rfind('/')? + 1);
+    let (name, kind) = name.rsplit_once('.')?;
+    let place = |all: &mut Vec<String>, t: &str| all.iter().position(|x| x == t).unwrap_or_else(|| { all.push(t.into()); all.len() - 1 });
+    files.push((place(&mut folders, folder), name.into(), place(&mut kinds, kind)));
+    let mut o = Bits::default();
+    for n in [kinds.len(), folders.len(), files.len()] { o.put(n as u32, 16) }
+    kinds.iter().chain(&folders).for_each(|t| o.text(t));
+    for (f, name, k) in &files {
+        o.put(*f as u32, width(folders.len()));
+        o.text(name);
+        o.put(*k as u32, width(kinds.len()));
+    }
+    let mut out = Bits::default();
+    out.put(0, 1);
+    out.put(o.out.len() as u32, 24);
+    out.bytes(&o.out);
+    Some(out.out)
+}
+
+/// How Source 2 calls a file: MurmurHash64B of its name.
+fn id(name: &str) -> u64 {
+    const M: u32 = 0x5bd1e995;
+    let mix = |k: u32| { let k = k.wrapping_mul(M); (k ^ k >> 24).wrapping_mul(M) };
+    let (mut h1, mut h2) = (0xEDABCDEF ^ name.len() as u32, 0u32);
+    let words = name.as_bytes().chunks_exact(4);
+    let rest = words.remainder();
+    let words: Vec<u32> = words.map(|w| mix(u32::from_le_bytes(w.try_into().unwrap()))).collect();
+    for (i, w) in words.iter().enumerate() {
+        let h = if i % 2 == 0 { &mut h1 } else { &mut h2 };
+        *h = h.wrapping_mul(M) ^ w;
+    }
+    if !rest.is_empty() {
+        h2 ^= rest.iter().rev().fold(0, |n, b| n << 8 | *b as u32);
+        h2 = h2.wrapping_mul(M);
+    }
+    h1 = (h1 ^ h2 >> 18).wrapping_mul(M);
+    h2 = (h2 ^ h1 >> 22).wrapping_mul(M);
+    h1 = (h1 ^ h2 >> 17).wrapping_mul(M);
+    h2 = (h2 ^ h1 >> 19).wrapping_mul(M);
+    (h1 as u64) << 32 | h2 as u64
+}
+
+// ---------- what is added ----------
+
+/// The rain around the player whose body is `pawn`.
+fn rain(pawn: u32, first: u32) -> Messages {
+    let mut out = vec![];
+    for i in 0..RAINS {
+        let mut send = |what: ParticleMessage, m: CUserMsgParticleManager| {
+            out.push((PARTICLE, CUserMsgParticleManager { r#type: Some(what as i32), index: Some(first + i), ..m }.encode_to_vec()))
+        };
+        send(ParticleMessage::GameParticleManagerEventCreate, CUserMsgParticleManager {
+            create_particle: Some(CreateParticle { particle_name_index: Some(id(RAIN)), attach_type: Some(FOLLOW), entity_handle: Some(pawn), ..Default::default() }), ..Default::default()
+        });
+        for point in 0..3 {
+            send(ParticleMessage::GameParticleManagerEventUpdateEnt, CUserMsgParticleManager {
+                update_particle_ent: Some(UpdateParticleEnt { control_point: Some(point), entity_handle: Some(pawn), attach_type: Some(FOLLOW), ..Default::default() }), ..Default::default()
+            });
+            if point < 2 { // the third one is who sees it
+                send(ParticleMessage::GameParticleManagerEventUpdateOffset, CUserMsgParticleManager {
+                    update_particle_offset: Some(UpdateParticleOffset { control_point: Some(point), origin_offset: Some(CMsgVector { x: Some(0.0), y: Some(0.0), z: Some(RAIN_OVER), w: None }), angle_offset: None }), ..Default::default()
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Writes in `to` the demo with the `extras`, in the order of their ticks.
+pub fn copy(demo: &Path, to: &Path, extras: &[Extra]) -> Res<()> {
+    let bad = || tr!("This demo is not as expected.", "Esta demo não é como o esperado.");
+    let file = std::fs::File::open(demo).map_err(err)?;
+    let b = unsafe { memmap2::Mmap::map(&file) }.map_err(err)?;
+    let edits = edits(&b, extras).ok_or_else(bad)?;
+    // the header says where its last two parts are
+    let moved = |at: usize| -> Option<[u8; 4]> {
+        let from = i32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as i64;
+        let more: i64 = edits.iter().filter(|e| (e.0 as i64) < from).map(|e| e.2.len() as i64 - (e.1 - e.0) as i64).sum();
+        Some(((from + more) as i32).to_le_bytes())
+    };
+    let mut out = BufWriter::new(std::fs::File::create(to).map_err(err)?);
+    let mut write = |b: &[u8]| out.write_all(b).map_err(err);
+    write(&b[..8])?;
+    write(&moved(8).ok_or_else(bad)?)?;
+    write(&moved(12).ok_or_else(bad)?)?;
+    let mut from = 16;
+    for (a, z, new) in &edits {
+        write(&b[from..*a])?;
+        write(new)?;
+        from = *z;
+    }
+    write(&b[from..])?;
+    out.flush().map_err(err)
+}
+
+/// (from, to, what goes in its place), in the order of the file.
+fn edits(b: &[u8], extras: &[Extra]) -> Option<Vec<(usize, usize, Vec<u8>)>> {
+    let mut wait: Vec<&Extra> = extras.iter().collect();
+    wait.sort_by_key(|e| e.at);
+    let mut wait = wait.into_iter().peekable();
+    let (mut out, mut at, mut started, mut rains) = (vec![], 16, false, 900_000); // numbers no particle of the match has
+    let mut names: HashMap<i32, (String, Vec<String>)> = HashMap::new();
+    let mut deaths: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new(); // (tick, attacker, victim)
+    let mut pawns: HashMap<i32, u32> = HashMap::new(); // slot -> how the network calls his body
+    while wait.peek().is_some() {
+        let start = at;
+        let [kind, tick, size] = [(); 3].map(|_| read_varint(b, &mut at));
+        let (kind, tick, size) = (kind.ok()?, tick.ok()?, size.ok()? as usize);
+        let body = b.get(at..at + size)?;
+        at += size;
+        let (packed, kind) = (kind & 64 != 0, kind & !64);
+        if kind == 0 { break } // the end of the demo
+        if kind != 7 && kind != 8 { continue }
+        while let Some(e) = wait.next_if(|e| kind == 7 && tick as i32 >= e.at) {
+            let mut all: Messages = e.kills.iter().filter_map(|k| Some((EVENT, deaths.get(&(k.0, e.slot, k.1))?.clone()))).collect();
+            for pawn in e.rain.iter().filter_map(|s| pawns.get(s)) {
+                all.extend(rain(*pawn, rains));
+                rains += RAINS;
+            }
+            if !all.is_empty() { out.push((start, start, command(7, tick, &body_of(&packet(&all))))) }
+        }
+        let raw = if packed { snap::raw::Decoder::new().decompress_vec(body).ok()? } else { body.to_vec() };
+        let packet_in = CDemoPacket::decode(&raw[..]).ok()?;
+        let data = packet_in.data.as_deref().unwrap_or_default();
+        for (what, m) in messages(data, |k| [INFO, EVENTS, EVENT].contains(&k))? {
+            match what {
+                INFO if !started => {
+                    started = true;
+                    if extras.iter().all(|e| e.rain.is_empty()) { continue }
+                    let mut info = CsvcMsgServerInfo::decode(&m[..]).ok()?;
+                    info.game_session_manifest = Some(load(info.game_session_manifest.as_deref()?, RAIN)?.into());
+                    let mut all = messages(data, |_| true)?;
+                    all.iter_mut().filter(|x| x.0 == INFO).for_each(|x| x.1 = info.encode_to_vec());
+                    out.push((start, at, command(kind, tick, &body_of(&packet(&all)))));
+                }
+                EVENTS => for d in CMsgSource1LegacyGameEventList::decode(&m[..]).ok()?.descriptors {
+                    names.insert(d.eventid(), (d.name().into(), d.keys.iter().map(|k| k.name().into()).collect()));
+                },
+                EVENT => {
+                    let e = CMsgSource1LegacyGameEvent::decode(&m[..]).ok()?;
+                    let Some((name, keys)) = names.get(&e.eventid()) else { continue };
+                    let get = |key: &str| keys.iter().position(|k| k == key).and_then(|i| e.keys.get(i));
+                    let slot = |key: &str| get(key).map(|k| k.val_short());
+                    if let (Some(slot), Some(pawn)) = (slot("userid"), get("userid_pawn")) {
+                        // the network keeps 14 bits of its place and 10 of its serial number
+                        let h = pawn.val_long() as u32;
+                        if h != u32::MAX { pawns.insert(slot, h & 0x3fff | (h >> 15 & 0x3ff) << 14); }
+                    }
+                    if name == "player_death" {
+                        if let (Some(a), Some(v)) = (slot("attacker"), slot("userid")) { deaths.insert((tick as i32, a, v), m); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+fn body_of(data: &[u8]) -> Vec<u8> {
+    CDemoPacket { data: Some(data.to_vec().into()) }.encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_joins_the_list() {
+        // two folders, two kinds, two files
+        let mut raw = Bits::default();
+        for n in [2, 2, 2] { raw.put(n, 16) }
+        for t in ["vmdl", "vpcf", "a/", "b/"] { raw.text(t) }
+        for (f, n, k) in [(0, "x", 0), (1, "y", 1)] { raw.put(f, 1); raw.text(n); raw.put(k, 1) }
+        let mut list = Bits::default();
+        list.put(0, 1);
+        list.put(raw.out.len() as u32, 24);
+        list.bytes(&raw.out);
+        let once = load(&list.out, "b/z.vpcf").unwrap();
+        let twice = load(&once, RAIN).unwrap(); // a third folder: one more bit for each file
+        assert!(once.len() > list.out.len() && twice.len() > once.len() + 20);
+        assert!(load(&twice[..20], RAIN).is_none());
+        assert_eq!(lzss(b"LZSS\x06\0\0\0\x04ab\0\x13zzz"), Some(b"ababab".to_vec()));
+        assert_eq!(id("particles/weapons/cs_weapon_fx/weapon_shell_casing_9mm.vpcf"), 0xbbbc9ff0381a5067);
+    }
+
+    /// cargo test --release real_rain -- --ignored
+    #[test]
+    #[ignore]
+    fn real_rain_is_heard() {
+        assert!(heard(&crate::steam::find_cs2("").unwrap()).unwrap().len() > 500_000);
+    }
+
+    #[test]
+    fn a_packet_is_read_as_it_was_written() {
+        let all = vec![(INFO, vec![1, 2, 3]), (EVENT, vec![7; 300]), (4, vec![])];
+        let mut full = all.clone();
+        full.push((PARTICLE, vec![9; 2]));
+        assert_eq!(messages(&packet(&full), |_| true).unwrap(), full);
+        assert_eq!(messages(&packet(&full), |k| k == EVENT).unwrap(), all[1..2]);
+    }
+}

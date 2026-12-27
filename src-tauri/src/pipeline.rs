@@ -1,6 +1,7 @@
 //! End-to-end run: plan -> record (one hidden CS2 session) -> join the clips. UI-agnostic.
 use crate::config::{err, Res, Settings};
 use crate::cs2::{Say, Session};
+use crate::extra::Extra;
 use crate::demo::{Info, Kill, Round, ROUNDS, TICKRATE};
 use crate::effects::{self, Big, History};
 use crate::music::{self, Music};
@@ -54,14 +55,23 @@ fn output_folder(s: &Settings, demo: &Path, map: &str) -> Res<PathBuf> {
     Ok(Path::new(&s.output_dir).join(plan::safe(&format!("{}_{map}", minute(demo)?))))
 }
 
-/// The matches with clips in the videos folder, by their minute and map: they stay there when the video is deleted.
-/// shortcut: a recording canceled halfway counts too, write down the finished ones if that matters.
-pub fn made(output_dir: &Path) -> Vec<(String, String)> {
-    std::fs::read_dir(output_dir).into_iter().flatten().flatten().filter_map(|d| {
-        let name = d.file_name().to_string_lossy().into_owned();
-        let (time, map) = (name.get(..15)?, name.get(16..)?);
-        [Kind::Me, Kind::Match].iter().any(|k| d.path().join(names(*k).1).is_dir()).then(|| (time.into(), plan::map_name(map)))
-    }).collect()
+/// The matches of the videos still in the videos folder, Shorts aside: the files of their demos and, for a video from before
+/// those were written down, the minute and map of its folder. The clips, which stay when a video is deleted, do not count.
+pub fn made(output_dir: &Path) -> (HashSet<String>, Vec<(String, String)>) {
+    let (mut demos, mut folders) = (HashSet::new(), vec![]);
+    for home in library::matches(output_dir) {
+        let files = std::fs::read_dir(&home).into_iter().flatten().flatten().map(|f| f.path());
+        for video in files.filter(|f| library::kind_of(f).is_some_and(|k| k != Kind::Short)) {
+            let of = library::read_meta(&video).demos;
+            let name = home.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if !of.is_empty() {
+                demos.extend(of.iter().filter_map(|d| Some(d.file_name()?.to_string_lossy().to_lowercase())));
+            } else if let (Some(time), Some(map)) = (name.get(..15), name.get(16..)) {
+                folders.push((time.into(), plan::map_name(map)));
+            }
+        }
+    }
+    (demos, folders)
 }
 
 /// A clip from a previous run is reused only if it is readable and has the planned length.
@@ -101,9 +111,9 @@ fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let least = (card.map_or(least.0, |c| if cam.is_some() { least.0 } else if c.0 < from { post::CARD_ROOM } else { least.0.max(kills[0] - c.0 + 0.3) }), least.1);
     let hard = j.kills.iter().filter(|k| j.kind != Kind::Replay && ["awp", "deagle", "hegrenade"].contains(&k.weapon.as_str())).map(|k| at(j, k.tick)).collect();
     Clip {
-        path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, nth: j.nth, rate: j.rate(),
+        path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, rate: j.rate(),
         cine: cam.map(|b| kills[0] - b.span().1 as f64 / TICKRATE as f64), beside: j.split.then(|| clip_path(roots, &Job { name: format!("{}_lado", j.name), kind: Kind::Victim, ..j.clone() })).filter(|p| p.is_file()),
-        count: j.kind == Kind::Me, word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills, ..Default::default()
+        word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills, ..Default::default()
     }
 }
 
@@ -327,6 +337,7 @@ fn playing<T: Clone>(best_first: &[T]) -> Vec<T> {
 
 const AROUND: (f64, f64) = (2.5, 1.5); // seconds of a Short before the first kill and after the last one
 const WORD: f64 = 1.9; // after the last kill of the round, for the text over it
+const EARLY: i32 = 96; // ticks the playback starts before the clip, for the rain to reach the ground and the kill feed to settle
 const ROUND: f64 = 29.0; // the most of a round in a Short: what comes first in a long one is what gets cut
 
 /// Seconds round `r` takes in a Short.
@@ -513,9 +524,20 @@ pub fn run(
     }
     let scenes = scenes(&roots, &plan, info);
     // One CS2 for all the matches: opening it again takes much longer than changing the demo.
+    let copies = tempfile::tempdir().map_err(err)?; // before `idle`: CS2 leaves them first
     let mut idle: Option<Session> = None;
     for (m, (demo, home)) in demos.iter().zip(&roots).enumerate() {
-        let todo: Vec<Job> = todo.iter().filter(|j| j.of() == m).map(|j| j.local()).collect();
+        let mut extras = vec![];
+        let todo: Vec<Job> = todo.iter().filter(|j| j.of() == m).map(|j| {
+            let (mut j, moved) = (j.local(), j.start - j.local().start);
+            let kills: Vec<_> = j.before.iter().copied().filter(|_| s.feed && j.kind == Kind::Me).collect();
+            let rain = if s.weather == "rain" { std::iter::once(j.slot).chain(j.kills.first().filter(|_| j.cine.is_some()).map(|k| k.victim_slot)).collect() } else { vec![] };
+            if !kills.is_empty() || !rain.is_empty() {
+                j.lead = j.lead.min(plan::lead(info, j.start + moved - EARLY, j.slot) - moved);
+                extras.push(Extra { at: j.lead + 8, slot: j.slot, kills: kills.into_iter().filter(|k| k.0 < j.lead).collect(), rain });
+            }
+            j
+        }).collect();
         let scenes: Vec<&Scene> = scenes.iter().filter(|s| s.of == m && !portrait_files(&s.files[0])[1].is_file()).collect();
         if todo.is_empty() && scenes.is_empty() {
             continue;
@@ -525,9 +547,17 @@ pub fn run(
         make(home)?;
         crate::skins::write(s, &info.me_id, &info.me_name)?;
         let mut session: Option<Session> = None;
+        let mut played = demo.clone();
+        if !extras.is_empty() {
+            let copy = copies.path().join(format!("{m}.dem"));
+            match crate::extra::copy(demo, &copy, &extras) {
+                Ok(()) => played = copy,
+                Err(e) => say(&t!("Warning: without the rain and the fixed kill feed in this match. {e}", "Aviso: sem a chuva e o kill feed fixo nesta partida. {e}")),
+            }
+        }
         if !scenes.is_empty() {
             // before the clips: the last one may end the match
-            match Session::next(idle.take(), s, &encoder, demo, &home.join("console.log"), cancel, say) {
+            match Session::next(idle.take(), s, &encoder, &played, &home.join("console.log"), cancel, say) {
                 Ok(mut open) => {
                     say(&t!("{map}Taking the thumbnail pictures…", "{map}Fotografando para a thumbnail…"));
                     std::fs::create_dir_all(home.join(SCENES)).map_err(err)?;
@@ -553,7 +583,7 @@ pub fn run(
             }
             let session = match &mut session {
                 Some(open) => open,
-                none => none.insert(Session::next(idle.take(), s, &encoder, demo, &home.join("console.log"), cancel, say).map_err(of_match)?),
+                none => none.insert(Session::next(idle.take(), s, &encoder, &played, &home.join("console.log"), cancel, say).map_err(of_match)?),
             };
             let path = clip_path(&roots, j);
             std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
@@ -701,7 +731,7 @@ fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, cine: Option<Big>, pr
         let files = std::fs::read_dir(clip_path(roots, &j).parent()?).ok()?.flatten();
         let (_, file, (a, b)) = files.filter_map(|f| {
             let name = f.file_name().to_string_lossy().into_owned();
-            let c = kind.captures(name.strip_prefix(&base)?)?;
+            let c = kind.captures(name.strip_prefix(&base).or_else(|| name.strip_prefix(base.strip_suffix(plan::FED)?))?)?; // or an older one, without them
             let ticks = match c.get(3) {
                 Some(_) => (c[4].parse().ok()?, c[5].parse().ok()?),
                 None => probe(&f.path()).filter(|d| (d - l.seconds()).abs() < 1.0).map(|_| (l.start, l.end))?, // older: always the planned length
@@ -947,6 +977,21 @@ mod tests {
 
     /// One scene of each camera (of the dive two: under the sky and under a roof) with the real CS2, hidden, from the local demo that has the most of them (or the one of DEMO):
     /// OUT=<folder> [CAMS=orbit,angle] cargo test --release real_scenes -- --ignored --nocapture
+    #[test]
+    fn the_tag_goes_with_the_video() {
+        let d = tempfile::tempdir().unwrap();
+        let (many, one) = (d.path().join("2026-01-02_030405_compilado_2_partidas"), d.path().join("2026-01-02_0304_de_dust2"));
+        for home in [&many, &one] { std::fs::create_dir_all(home.join(names(Kind::Me).1)).unwrap() }
+        let video = many.join("meus_highlights.mp4");
+        let meta = library::Meta { demos: vec!["X:/a.dem".into(), "X:/B.dem".into()], ..library::meta(&synthetic()) };
+        std::fs::write(video.with_extension("json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        for f in [&video, &many.join("short.mp4"), &one.join("meus_highlights.mp4")] { std::fs::write(f, "").unwrap() }
+        let (demos, folders) = made(d.path());
+        assert_eq!((demos, folders), (HashSet::from(["a.dem".to_string(), "b.dem".into()]), vec![("2026-01-02_0304".to_string(), "Dust2".to_string())]));
+        for f in [&video, &one.join("meus_highlights.mp4")] { std::fs::remove_file(f).unwrap() }
+        assert_eq!(made(d.path()), (HashSet::new(), vec![]));
+    }
+
     #[test]
     #[ignore]
     fn real_scenes() {

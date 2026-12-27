@@ -46,8 +46,7 @@ pub struct Settings {
     pub bars: bool, // black bars of cinema while a camera flies into my eyes
     pub variety_memory: usize, // how many videos back the next one has to differ from; 0 = off
     pub shake: bool,   // on the shots of the AWP and the Deagle, and on grenades
-    pub counter: bool, // 1K, 2K… in the corner
-    pub whoosh: bool,  // between rounds and with the camera path
+    pub feed: bool, // my kills stay in the kill feed until the round is over, through its cuts too
     pub tall: u32, // height of the game in a Short, of its 1920
     pub shorts: usize, // also makes this many vertical videos with the best rounds
     #[serde(skip_serializing, default)]
@@ -125,8 +124,7 @@ impl Default for Settings {
             bars: false,
             variety_memory: 3,
             shake: false,
-            counter: false,
-            whoosh: false,
+            feed: true,
             tall: 1500,
             shorts: 1,
             short_rounds: vec![],
@@ -210,6 +208,11 @@ impl Settings {
 
     pub fn save(&self) -> Res<()> {
         write_atomic(&app_dir().join("settings.json"), &serde_json::to_string_pretty(self).map_err(err)?)
+    }
+
+    /// The rain does not show up in the many short frames of the motion blur.
+    pub fn blurred(&self) -> bool {
+        self.blur && self.weather != "rain"
     }
 
     /// CS2 window size: 4:3 as tall as the video when stretched (only widened to 16:9 later), else the final size.

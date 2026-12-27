@@ -6,12 +6,14 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// In the name of a clip that starts with my earlier kills of the round in the kill feed.
+pub const FED: &str = "_feed";
 /// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics; 3 = the kill feed fades.
 pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
 pub fn take(s: &Settings) -> String {
     let (w, h) = s.record_size();
-    format!("_{}4_{w}x{h}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blur { "b" } else { "" }, if s.focus { "f" } else { "" }, s.sky, crate::skins::tag(s))
+    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "rain" } else { "" }, crate::skins::tag(s))
 }
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
@@ -64,7 +66,7 @@ pub struct Job {
     pub cine: Option<Big>, // its camera: until just before its first kill it flies into my eyes; in a replay, all the time
     pub split: bool, // its last kill shares the screen with the victim's view
     pub freeze: Option<String>, // the picture stops at its last kill, under this text
-    pub nth: usize, // kills of the round before the ones of this clip
+    pub before: Vec<(i32, i32)>, // (tick, victim's slot) of my kills of the round before this clip
     pub card: Option<(i32, i32)>, // (tick, enemies): a clutch begins, "1x3" comes in over a slow moment
 }
 
@@ -90,7 +92,7 @@ impl Job {
         Job {
             lead: self.lead - t, start: self.start - t, end: self.end - t, cut: (self.cut.0 - t, self.cut.1 - t), stop: self.stop - t, reset: self.reset - t, round_end: self.round_end - t,
             switches: self.switches.iter().map(|s| (s.0 - t, s.1)).collect(),
-            kills: self.kills.iter().map(|k| Kill { tick: k.tick - t, ..k.clone() }).collect(), card: self.card.map(|c| (c.0 - t, c.1)), ..self.clone()
+            kills: self.kills.iter().map(|k| Kill { tick: k.tick - t, ..k.clone() }).collect(), card: self.card.map(|c| (c.0 - t, c.1)), before: self.before.iter().map(|k| (k.0 - t, k.1)).collect(), ..self.clone()
         }
     }
 }
@@ -213,7 +215,7 @@ fn title(info: &Info, rd: &Round, badge: &str) -> String {
 
 /// A clip that starts with the player flashed is played from before the flash: CS2 draws it from the picture of that
 /// moment, and shows a pink checkerboard without it.
-fn lead(info: &Info, start: i32, slot: i32) -> i32 {
+pub fn lead(info: &Info, start: i32, slot: i32) -> i32 {
     info.blinds.iter().filter(|b| b.2 == slot && b.0 < start && b.1 >= start).map(|b| b.0 - TICKRATE / 2).min().unwrap_or(start)
 }
 
@@ -245,7 +247,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             let mut job = Job {
                 name: format!("R{:02}_partida{hud}", rd.num % ROUNDS), kind: Kind::Match, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: rd.start,
                 end: rd.end + 2 * TICKRATE, slot, switches: vec![], title: title(info, rd, &rd.label()), badge: rd.label(),
-                kills: rd.kills.clone(), score: score(&rd.kills, rd.clutch), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, nth: 0, card: None,
+                kills: rd.kills.clone(), score: score(&rd.kills, rd.clutch), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, before: vec![], card: None,
             };
             if let Some(death) = rd.my_death {
                 match rd.fallback_slot.filter(|_| s.match_spectate_when_dead) {
@@ -278,7 +280,6 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
         let mut before = i32::MIN; // the end of the clip before it
         for g in merge(&windows[..alone], gap).into_iter().chain(calm.iter().cloned()) {
             let opens = g.start == alone && alone < ks.len();
-            let nth = g.start;
             let group = ks[g].to_vec();
             let (first, end) = (&group[0], &group[group.len() - 1]);
             let climax = Some(end.tick) == last; // this clip ends the round's multikill/clutch
@@ -297,11 +298,13 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                 if !weapons.contains(&k.weapon.as_str()) { weapons.push(&k.weapon) }
             }
             let victims = group.iter().map(|k| k.victim.as_str()).collect::<Vec<_>>().join("+");
+            let earlier: Vec<_> = rd.kills.iter().filter(|k| k.tick < first.tick).map(|k| (k.tick, k.victim_slot)).collect();
+            let fed = if s.feed && !earlier.is_empty() { FED } else { "" };
             out.me.push(Job {
-                name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + &hud,
+                before: earlier, name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + fed + &hud,
                 kind: Kind::Me, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start, end: before, slot: first.my_slot,
                 switches: vec![], title: title(info, rd, &badge), badge,
-                slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: None, split: false, freeze: None, nth, card: card.map(|c| (c, rd.clutch)),
+                slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: None, split: false, freeze: None, card: card.map(|c| (c, rd.clutch)),
                 score: score(&group, if climax { rd.clutch } else { 0 }), impact: impact(rd), kills: group.clone(),
             });
         }
@@ -312,7 +315,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                     name: safe(&format!("R{:02}_{}_{}", rd.num % ROUNDS, k.weapon, k.victim)) + &hud,
                     kind: Kind::Victim, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: k.tick - pre, end: k.tick + post, slot: k.victim_slot,
                     switches: vec![], title: String::new(), badge: String::new(),
-                    score: score(std::slice::from_ref(&k), 0), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, nth: 0, card: None, kills: vec![k],
+                    score: score(std::slice::from_ref(&k), 0), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, before: vec![], card: None, kills: vec![k],
                 });
             }
         }
@@ -445,7 +448,7 @@ pub mod tests {
         let me = build(&info, &s, &none).me;
         assert_eq!(me.iter().map(|j| j.kills.len()).collect::<Vec<_>>(), [2, 1, 1]); // third kill > pre+post+gap away
         assert_eq!((me[0].title.as_str(), me[1].title.as_str()), ("ROUND 1", "ROUND 1  ·  3K · CLUTCH 1v2"));
-        assert_eq!(names(&me), ["R01_ak47_a+b_limpo4_1440x1080b", "R01_ak47_c_limpo4_1440x1080b", "R02_m4a1_silencer_d_limpo4_1440x1080b"]);
+        assert_eq!(names(&me), ["R01_ak47_a+b_limpo4_1440x1080b", "R01_ak47_c_feed_limpo4_1440x1080b", "R02_m4a1_silencer_d_limpo4_1440x1080b"]);
         assert_eq!(me.iter().map(Job::seconds).collect::<Vec<_>>(), [7.0, 6.0, 4.0]); // the lone kill is shorter
         assert_eq!(me.iter().map(|j| j.slow).collect::<Vec<_>>(), [false, true, false]); // only the clutch's last kill
         assert!(me[1].score > me[0].score && me[0].score > me[2].score);

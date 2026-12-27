@@ -217,19 +217,18 @@ export function VideoSettings({ settings: s, change }: Props) {
         <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
       </Row>
     </Group>
-    <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background and sky are recorded in CS2: changing them records the clips again. Color and weather are not.", "Desfoques e céu são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e clima, não.")}>
-      <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer", "Giros mais suaves, mas a gravação demora mais")} on={s.blur} set={(blur) => change({ blur })} />
+    <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background, sky and rain are recorded in CS2: changing them records the clips again. Color and snow are not.", "Desfoques, céu e chuva são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e neve, não.")}>
+      <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer. Off while it rains", "Giros mais suaves, mas a gravação demora mais. Desligado quando chove")} on={s.blur} set={(blur) => change({ blur })} />
       <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
       <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
       <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
-      <Row label={tr("Weather", "Clima")} hint={tr("Falls in front of the camera, indoors too", "Cai na frente da câmera, também em lugares fechados")}>
+      <Row label={tr("Weather", "Clima")} hint={tr("The rain is the one of CS2 and stops at the roofs. The snow falls in front of the camera, indoors too", "A chuva é a do próprio CS2 e para nos telhados. A neve cai na frente da câmera, também em lugares fechados")}>
         <Segmented label={tr("Weather", "Clima")} value={s.weather} set={(weather) => change({ weather })} options={[["", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
       </Row>
     </Group>
     <Group title={tr("Editing", "Edição")}>
-      <SwitchRow label={tr("Kill counter", "Contador de kills")} hint={tr("1K, 2K, 3K… in the corner", "1K, 2K, 3K… no canto")} on={s.counter} set={(counter) => change({ counter })} />
+      <SwitchRow label={tr("Fixed kill feed", "Kill feed fixo")} hint={tr("Your kills stay on the screen until the round is over, even when it has cuts", "Suas kills ficam na tela até o fim do round, mesmo quando ele tem cortes")} on={s.feed} set={(feed) => change({ feed })} />
       <SwitchRow label={tr("Camera shake", "Tremor de câmera")} hint={tr("On kills with the AWP, the Deagle and grenades", "Nas kills de AWP, Deagle e granada")} on={s.shake} set={(shake) => change({ shake })} />
-      <SwitchRow label={tr("Whoosh", "Som de passagem")} hint={tr("Between rounds and with the camera path", "Entre os rounds e no caminho de câmera")} on={s.whoosh} set={(whoosh) => change({ whoosh })} />
       <SwitchRow label={tr("Cinema bars", "Faixas pretas de cinema")} hint={tr("Above and below, while a camera flies to your eyes. Not in the Shorts", "Em cima e embaixo, enquanto uma câmera voa até os seus olhos. Não nos Shorts")} on={s.bars} set={(bars) => change({ bars })} />
       <Row label={tr("Different from the last videos", "Diferente dos últimos vídeos")} hint={tr("How many videos back the effects must not repeat. At zero, always the same recipe", "Quantos vídeos para trás os efeitos não repetem. Em zero, sempre a mesma receita")}>
         <Stepper label={tr("Videos to look back at", "Vídeos para comparar")} value={s.variety_memory} set={(variety_memory) => change({ variety_memory })} min={0} max={10} />

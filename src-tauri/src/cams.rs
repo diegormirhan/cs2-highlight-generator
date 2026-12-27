@@ -663,7 +663,7 @@ mod tests {
                     let rd = &info.rounds[&k.round];
                     let job = Job {
                         name: String::new(), kind: Kind::Me, round: k.round, lead: 0, start: k.tick - shot.span().0, end: 0, cut: (0, 0), stop: 0, reset: 0, round_end: 0, slot: 0, switches: vec![], title: String::new(),
-                        badge: String::new(), kills: vec![k.clone()], score: 0.0, impact: 0.0, slow: false, cine: None, split: false, freeze: None, nth: 0, card: None,
+                        badge: String::new(), kills: vec![k.clone()], score: 0.0, impact: 0.0, slow: false, cine: None, split: false, freeze: None, before: vec![], card: None,
                     };
                     let p = path(shot, demo, &all, &job);
                     let ok = suits(shot, k, rd.clutch > 0, rd.kills.len());

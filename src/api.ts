@@ -8,7 +8,7 @@ export type Settings = {
   rounds?: number[];
   /** The rounds of each Short of this video, instead of the best ones; never saved. */
   short_rounds?: number[][]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
-  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; counter: boolean; whoosh: boolean; tall: number;
+  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; feed: boolean; tall: number;
   intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
@@ -64,7 +64,7 @@ export type ClipData = {
 export type Demo = {
   path: string; name: string; date: number; ready: boolean;
   info: Past | null;
-  /** Maps of the matches downloaded in the same minute that already have clips recorded. */
+  /** Maps of the matches downloaded in the same minute that are in a video; "*": this one is. */
   used: string[];
 };
 export type Summary = { map: string; score: string; duration: number; rounds: number };

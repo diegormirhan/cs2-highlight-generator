@@ -45,7 +45,7 @@
     <td width="50%"><img src="assets/readme/replay.webp" alt="Keeps the last minutes"></td>
   </tr>
   <tr>
-    <td valign="top"><strong>Records while you play</strong><br>Multikills become clips by themselves in Competitive and Premier. F8 saves any play.</td>
+    <td valign="top"><strong>Records while you play</strong><br>Multikills become clips by themselves in Competitive and Premier. F8 saves any play, and the list is separated by day.</td>
     <td valign="top"><strong>Keeps the last minutes</strong><br>Replay Buffer films the window of Discord, or of another app. F9 saves what just happened, with your voice if you want.</td>
   </tr>
 </table>
@@ -79,7 +79,7 @@
   </tr>
   <tr>
     <td valign="top"><strong>Publishes on YouTube</strong><br>Check the thumbnail, the texts and who can watch, and the app sends the video. If the internet drops, it goes on from where it was.</td>
-    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes, eight colors and zoom.</td>
+    <td valign="top"><strong>Looks like glass</strong><br>With Liquid Glass, the app lets you see what is behind it. There are also light and dark themes, eight colors and zoom from 80% to 150%.</td>
   </tr>
 </table>
 
@@ -87,6 +87,8 @@ And also:
 
 - **Synced music:** the best round lands on the drop, and the kills and cuts fall on the beat.
 - **Cameras of a movie:** dives, orbits, the path of the bullet, the victim's view, split screen and more.
+- **Rain and skies:** the rain of CS2 itself, with its sound, plus snow, sunset, storm and night skies, and color filters.
+- **Kill feed that stays:** your kills remain on the screen until the round is over.
 - **Compilation:** the best plays of several matches in a single video.
 - **Your folders:** choose where the videos, songs and clips go, and the files you have move along.
 - **Discord status:** map, score and kills, live.

@@ -11,16 +11,15 @@ use std::time::Duration;
 pub fn cancelled() -> &'static str {
     tr!("Canceled. The clips already recorded are kept and will be used next time.", "Cancelado. Os clipes já gravados ficam guardados e serão aproveitados na próxima vez.")
 }
-const ACCENT: &str = "0xFFE11A"; // the yellow of the thumbnails
 /// Where the game keeps the kill feed (5 lines): x, y, width and height, in parts of the picture.
 const FEED: [f64; 4] = [0.666, 0.069, 0.314, 0.155];
+const RAIN: i32 = -16; // dB: far under the shots and the song
 const FEED_H: u32 = 300; // of a Short: it goes across the top
 const FADE_OUT: f64 = 0.8;
 pub const SLOW: f64 = 0.8; // seconds of game shown at half speed
 pub const FREEZE: f64 = 1.2; // seconds the picture stops for
 const STILL: f64 = 1.0 / 60.0; // of game, stretched to them
 const AFTER: f64 = 0.12; // from the kill to its text, and to the picture stopping: the hit is seen first
-const WHOOSH: f64 = 0.35; // second of its file where it is loudest
 /// A straight cut: the fade of the pictures is too short to be seen. Inside a round, as a fade would slow it down.
 pub const CUT: f64 = 0.04;
 
@@ -221,8 +220,6 @@ pub struct Clip {
     pub round: i32,
     pub weight: f64, // how good the round is, from 0 to 1
     pub hard: Vec<f64>, // the kills that shake the picture
-    pub nth: usize, // kills of the round before the ones here
-    pub count: bool, // mine, for the counter
     pub cine: Option<f64>, // a camera opens it, and is in my eyes at this second of the file
     pub rate: u32, // a kill shown again: all of it this many times slower
     pub beside: Option<PathBuf>, // the same seconds as the victim of the last kill saw them, for the split screen
@@ -455,15 +452,6 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
                 ));
             }
         }
-        if s.counter && c.count {
-            // the big text of the last kill says the same
-            for (n, k) in c.kills.iter().enumerate().filter(|k| c.word.as_ref().is_none_or(|w| w.0 != *k.1)) {
-                let (a, b) = (c.shown(*k), c.kills.get(n + 1).map_or(c.length(), |k| c.shown(*k)).min(c.shown(*k) + 2.5));
-                let label = match c.nth + n + 1 { 5 => "ACE".into(), n => format!("{n}K") };
-                let size = format!("'h/13*(1+0.7*exp(({a:.3}-t)*9))'"); // lands with the kill
-                f.push(text.draw(&label, Face::Anton, [&size, "w*0.045", "h*0.74-th/2", ACCENT], (a - 0.2, b), 1.0)? + &format!(":enable='between(t,{a:.3},{b:.3})'"));
-            }
-        }
         if vertical {
             f.push(format!(
                 "split[g{i}][b{i}];[b{i}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=14,eq=brightness=-0.12,\
@@ -529,31 +517,14 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             (v, a) = (nv, na);
         }
     }
-    let mut heard = "ac";
-    if s.whoosh {
-        let mut at: Vec<f64> = (1..n).filter(|i| clips[*i].round != clips[i - 1].round).map(|i| starts[i] + fades[i] / 2.0).collect();
-        let fly = (crate::cine::LEAVE - crate::cine::ARRIVE) as f64 / 2.0 / crate::demo::TICKRATE as f64; // before it is in my eyes
-        at.extend(clips.iter().zip(&starts).filter_map(|(c, at)| Some(at + c.shown(c.cine? - fly))));
-        let file = tmp.path().join("whoosh.wav");
-        std::fs::write(&file, include_bytes!("../sounds/whoosh.wav")).map_err(err)?;
-        let mut all = String::from("[ac]");
-        for (j, t) in at.iter().enumerate() {
-            let (wi, ms) = (input(args!["-i", file.display()]), ((t - WHOOSH).max(0.0) * 1000.0) as i64);
-            graph.push(format!("[{wi}:a]volume=0.6,adelay={ms}|{ms}[w{j}]"));
-            all += &format!("[w{j}]");
-        }
-        if !at.is_empty() {
-            graph.push(format!("{all}amix=inputs={}:duration=first:normalize=0[aw]", at.len() + 1));
-            heard = "aw";
-        }
-    }
     let mut joined = "vc";
-    if ["rain", "snow"].contains(&s.weather.as_str()) {
+    if s.weather == "snow" {
         let (cw, ch) = if vertical { (1080, 1920) } else { (w, h) };
         let file = tmp.path().join("weather.mkv");
-        crate::weather::make(ffmpeg, s.weather == "snow", cw as usize / 4 * 2, ch as usize / 4 * 2, fps, &file)?;
+        crate::weather::make(ffmpeg, cw as usize / 4 * 2, ch as usize / 4 * 2, fps, &file)?;
         let wi = input(args!["-stream_loop", -1, "-i", file.display()]);
-        graph.push(format!("[{wi}:v]scale={cw}:{ch},setsar=1,format=yuv420p,settb=AVTB[wt];[vc]settb=AVTB[vw];[vw][wt]blend=all_mode=addition:shortest=1[wx]"));
+        // told to be of the same kind as the video: FFmpeg would convert it, and its zeros would turn everything pink
+        graph.push(format!("[{wi}:v]scale={cw}:{ch},setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,setsar=1,format=yuv420p,settb=AVTB[wt];[vc]settb=AVTB[vw];[vw][wt]blend=all_mode=addition:shortest=1[wx]"));
         joined = "wx";
     }
     let total = durs.iter().sum::<f64>() - fades.iter().sum::<f64>();
@@ -562,6 +533,17 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         "[{joined}]fade=t=in:d=0.2,fade=t=out:st={fo:.3}:d={FADE_OUT},\
          setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vo]"
     ));
+    let mut game = "ac";
+    if s.weather == "rain" {
+        // an update of CS2 may move the file: the video is made without it
+        if let Ok(rain) = crate::steam::find_cs2(&s.cs2_dir).and_then(|c| crate::extra::heard(&c)) {
+            let file = tmp.path().join("rain.mp3");
+            std::fs::write(&file, rain).map_err(err)?;
+            let ri = input(args!["-stream_loop", -1, "-t", format!("{total:.3}"), "-i", file.display()]);
+            graph.push(format!("[{ri}:a]volume={RAIN}dB,aresample=48000,aformat=channel_layouts=stereo[ra];[ac][ra]amix=inputs=2:duration=first:normalize=0[ar]"));
+            game = "ar";
+        }
+    }
     let loud = |level: i32| if s.normalize_audio { format!("loudnorm=I={level}:TP=-1.5:LRA=11,") } else { String::new() };
     if let Some(m) = music {
         // The song keeps its own ups and downs, moves with the kills and only leans back a little under the shots.
@@ -573,7 +555,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
             graph.push(format!("[{mi}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[m{j}]", from - a, from + b));
             song = if j == 0 { "[m0]".into() } else { graph.push(format!("{song}[m{j}]acrossfade=d={BLEND}[n{j}]")); format!("[n{j}]") };
         }
-        graph.push(format!("[{heard}]{}aresample=48000,asplit[game][key]", loud(-18)));
+        graph.push(format!("[{game}]{}aresample=48000,asplit[game][key]", loud(-18)));
         graph.push(format!(
             "{song}asetnsamples=240,\
              {}[song];\
@@ -581,7 +563,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
              [game][low]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.84:level=0[mix]", swell(m.gain, &hits)
         ));
     }
-    let (from, loud) = if music.is_some() { ("mix", String::new()) } else { (heard, loud(-14)) };
+    let (from, loud) = if music.is_some() { ("mix", String::new()) } else { (game, loud(-14)) };
     graph.push(format!("[{from}]{loud}aresample=48000,afade=t=in:d=0.3,afade=t=out:st={fo:.3}:d={FADE_OUT}[aout]"));
 
     let script = tmp.path().join("graph.txt");
@@ -784,12 +766,21 @@ pub mod tests {
         for (filter, weather, vertical) in [("cinema", "rain", false), ("noir", "snow", true), ("warm", "", false), ("cold", "", false)] {
             go(&Settings { filter: filter.into(), weather: weather.into(), ..s.clone() }, Edit { vertical, ..Default::default() }).unwrap();
         }
+        // the snow is only light: it once turned the whole video pink
+        let color = |weather: &str| {
+            go(&Settings { weather: weather.into(), ..s.clone() }, Edit::default()).unwrap();
+            let one = d.path().join("one.rgb");
+            assert!(run(&ff, &args!["-v", "error", "-y", "-i", out.display(), "-vf", "scale=1:1:flags=area", "-frames:v", 1, "-pix_fmt", "rgb24", "-f", "rawvideo", one.display()], &AtomicBool::new(false)).unwrap().0);
+            std::fs::read(one).unwrap()
+        };
+        let (clear, snow) = (color(""), color("snow"));
+        assert!(clear.iter().zip(&snow).all(|(a, b)| a.abs_diff(*b) < 12), "{clear:?} {snow:?}");
         // Every small effect at once, with the picture stopped at the last kill of the first clip.
-        let all = Settings { shake: true, counter: true, whoosh: true, crossfade: 0.0, ..s.clone() };
+        let all = Settings { shake: true, crossfade: 0.0, ..s.clone() };
         for vertical in [false, true] {
             let mut clips = clips.clone();
             let c = &mut clips[0];
-            (c.freeze, c.slow, c.count, c.nth, c.cine, c.hard, c.word) = (true, None, true, 3, Some(0.8), c.kills.clone(), Some((1.5, "ACE".into())));
+            (c.freeze, c.slow, c.cine, c.hard, c.word) = (true, None, Some(0.8), c.kills.clone(), Some((1.5, "ACE".into())));
             compile_video(&all, &ff, &enc, Edit { clips, vertical, vary: Some(3), ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
             let dur = probe(&ff, &out).unwrap().0;
             assert!((dur - (5.0 + FREEZE - CUT)).abs() < 0.2, "{dur}");

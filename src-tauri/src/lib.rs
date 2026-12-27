@@ -14,6 +14,7 @@ mod demo;
 mod discord;
 mod downloads;
 mod effects;
+mod extra;
 mod folders;
 mod fps;
 mod glass;
@@ -70,7 +71,7 @@ struct Demo {
     date: i64,   // ms
     ready: bool, // false: in the history only, not downloaded
     info: Option<history::Past>,
-    used: Vec<String>, // maps of the matches downloaded in the same minute that already have clips recorded
+    used: Vec<String>, // maps of the matches downloaded in the same minute that are in a video; "*": this one is
 }
 
 fn demo_item(path: PathBuf) -> Demo {
@@ -109,9 +110,12 @@ fn language() -> &'static str {
 fn demos() -> Res<Vec<Demo>> {
     let s = Settings::load();
     let dir = steam::replays_dir(&steam::find_cs2(&s.cs2_dir)?);
-    let made = pipeline::made(Path::new(&s.output_dir));
+    let (whole, made) = pipeline::made(Path::new(&s.output_dir));
     let mut out: Vec<Demo> = steam::list_demos(&dir).into_iter().map(demo_item).collect();
-    for d in &mut out { d.used = pipeline::minute(&d.path).map(|t| made.iter().filter(|m| m.0 == t).map(|m| m.1.clone()).collect()).unwrap_or_default() }
+    for d in &mut out {
+        d.used = pipeline::minute(&d.path).map(|t| made.iter().filter(|m| m.0 == t).map(|m| m.1.clone()).collect()).unwrap_or_default();
+        if whole.contains(&d.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()) { d.used.push("*".into()) }
+    }
     let oldest = (Local::now() - chrono::Duration::days(matches::KEPT_DAYS)).timestamp_millis();
     for name in matches::names() {
         let d = demo_item(dir.join(name));

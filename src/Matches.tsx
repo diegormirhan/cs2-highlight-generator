@@ -171,7 +171,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
                   <strong>{bad ? tr("Unreadable match", "Partida ilegível") : map || (d.ready && !info ? tr("Reading…", "Lendo…") : tr("Match", "Partida"))}</strong>
                   <small>{time(d.date)}</small>
                 </span>
-                {!!map && d.used.includes(map) && <span className="badge used" title={tr("It already went into a video", "Já entrou em um vídeo")}><Film size={12} aria-hidden />{tr("In a video", "Em vídeo")}</span>}
+                {(d.used.includes("*") || (!!map && d.used.includes(map))) && <span className="badge used" title={tr("It already went into a video", "Já entrou em um vídeo")}><Film size={12} aria-hidden />{tr("In a video", "Em vídeo")}</span>}
                 {i && <span className="kd" title={tr("Kills and deaths", "Kills e mortes")}><strong>{i.kills}</strong> / {i.deaths}</span>}
                 {i ? <span className="score" title={tr("Your team : opponents", "Seu time : adversário")}>{i.score.join(" : ")}</span>
                   : info && <span className="score" title={tr("CT : T", "CT : TR")}>{info.score.replace(" x ", " : ")}</span>}

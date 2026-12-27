@@ -351,14 +351,14 @@ impl<'a> Session<'a> {
             say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
         }
         let pov_hud = skins && !s.clean_hud;
-        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blur, focus: s.focus, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
+        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blurred(), focus: s.focus, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
         me.dress(s)?;
         if let Some(old) = me.con.get("volume")? {
             me.volume = old.clone();
             me.restore.push(("volume".into(), old));
         }
         me.con.send("volume 0");
-        me.con.send(FEED);
+        if s.feed { me.con.send(FEED) }
         // "hlblur" is for the clips; the pictures, taken with "hl", stay sharp.
         for (name, filter) in [("hl", String::new()), ("hlblur", format!("-vf tmix=frames={SHUTTER},framestep={BLUR} "))] {
             me.con.send(&format!("mirv_streams settings remove {name}"));

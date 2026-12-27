@@ -74,6 +74,7 @@ src-tauri/src/         engine
   cams.rs    cameras of the other big effects (dive, travelling, dolly zoom, x-ray, orbit, bullet, other angle), only through space the demo or the map proves free
   walls.rs   the walls of a map, read from the installed CS2 (`world_physics` in its .vpk), and the way of the dive through what is empty
   glass.rs   what is behind the window, live and with little blur, for Liquid Glass
+  extra.rs   a copy of a demo with something more for CS2 to show: its own rain, and my earlier kills in the kill feed
   effects.rs which rounds get a big effect, and what the last videos had
   music.rs   listens to the song (beats, sections, drops, hits) and decides the order, the cuts and the time of the clips
   downloads.rs  Download music tab: yt-dlp, one queue, MP3 or MP4
@@ -159,7 +160,7 @@ The script for OBS leaves the free cameras out.
 Which kind comes first, where and the strength of each zoom change from the last videos (`variety_memory`), without chance: the page shows what the video will have.
 There the rounds can be dragged to another order, for that video only (`order` = `custom`).
 
-**Small effects**, off at first: kill counter, camera shake (AWP, Deagle, grenades), whoosh and the black bars of cinema while a camera flies into my eyes (`bars`, not in the Shorts). My kills stay in the kill feed until the round is over (`mirv_deathmsg lifetimeMod`).
+**Small effects**, off at first: camera shake (AWP, Deagle, grenades) and the black bars of cinema while a camera flies into my eyes (`bars`, not in the Shorts). My kills stay in the kill feed until the round is over (`feed`, on at first: `mirv_deathmsg lifetimeMod`), through its cuts too: a clip that starts after some of them has them sent again (`extra.rs`) and `_feed` in its name.
 
 **Shorts:** any round of the video, and never music: only the sound of the game and of the effects, so no song in the description. By default the best rounds are dealt to as many Shorts as asked (`shorts`),
 each until it has a minute, up to 90 s. In **Choose…** the person says which rounds go and which ones share a Short (`short_rounds`, for that video only), with no limit of rounds nor of length. The game is 1500 of the 1920 tall (`tall`), the kill feed goes across the top from the first kill, and the last one brings
@@ -209,8 +210,11 @@ Without an account, NCS allows 3 songs a day; with **Sign in to NCS**, 20. The s
 **Picture:** CS2 records in 4:3 as tall as the video (1920x1440 for 1440p) and the video is stretched to 16:9, with 150% saturation. Both are in the settings.
 The hidden CS2 always uses the best graphics (`recording_config`), whatever the person plays with.
 
-**Effects:** motion blur (CS2 gives 8 frames for each one, 3 are mixed), blurred background (`r_dof_override`) and sky (`mirv_sky`, skies of CS2 itself) are in the
-recording, so they are part of the name of the clip (`plan::take`). Color filter (`post::filter`) and rain or snow (`weather.rs`, added over the picture) come in the editing: no new recording.
+**Effects:** motion blur (CS2 gives 8 frames for each one, 3 are mixed), blurred background (`r_dof_override`), sky (`mirv_sky`, skies of CS2 itself) and rain are in the
+recording, so they are part of the name of the clip (`plan::take`). Color filter (`post::filter`) and snow (`weather.rs`, added over the picture) come in the editing: no new recording.
+The rain is the one of CS2 (`rain_single_800`): `extra.rs` writes a copy of the demo, deleted after, where the server asks for its particles over the head of who is on camera and has them in the list of files to load. It stops at the roofs, and does not show up with motion blur, which stays off with it (`blurred`).
+Its sound is the one of CS2 too (`heard`), read from the installed game and added in the editing, under the whole video: none of it is in the repository.
+Most of the other rains of CS2 do not suit a sunny map: `rain` is almost invisible, and the splashes of `rain_storm` are black.
 
 **Skins:** the Skins tab shows the knives, gloves, weapons and agents with the names and images of the installed CS2. The choices go
 to `tools\demotools2\DemoTools2.cfg` when the recording starts. Changing a skin makes the old clips be recorded again.
@@ -242,7 +246,7 @@ Rating 3.0 (`rating.rs`) follows what HLTV explains, with the weights measured b
 
 **Compilation of several matches:** in Matches > Downloaded, **Select several** joins the best plays in a single video. Inside, the
 matches become one (`demo::join`: rounds and ticks of each one shifted). The clips stay in the folder of their match and serve any video.
-The selection ends when the video starts. A match with clips in the videos folder has the tag **In a video** (`pipeline::made`), even if the video was deleted; two matches of the same map downloaded in the same minute share the folder, and the tag.
+The selection ends when the video starts. A match has the tag **In a video** (`pipeline::made`) while a video with it, Shorts aside, is in the videos folder: deleting the video takes the tag from all its matches, even with the clips kept. In videos from before the demos were written down, two matches of the same map downloaded in the same minute share the folder, and the tag.
 
 **Discord status:** shows menu, lobby, mode, map (and whether it is from the Workshop), score, kills, deaths and assists, live. The GSI gives the match, at once.
 The lobby, and whether the match is Premier or Competitive, come from the public card of the Steam profile (`presence.rs`), read every 15 s only with CS2 open and the status on.
