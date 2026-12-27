@@ -15,7 +15,7 @@ const EVENTS: u32 = 205; // what each game event has
 const EVENT: u32 = 207;
 const PARTICLE: u32 = 145;
 const RAIN: &str = "particles/rain_fx/rain_single_800.vpcf";
-const RAINS: u32 = 6; // at once, or it is only a drizzle
+const RAINS: u32 = 3;
 const RAIN_OVER: f32 = 720.0; // units over the feet: it falls from there and stops at a roof
 const FOLLOW: i32 = 1; // PATTACH_ABSORIGIN_FOLLOW
 
@@ -210,27 +210,36 @@ fn rain(pawn: Option<u32>, first: u32, offset: [f32; 3]) -> Messages {
     out
 }
 
+pub type RainView = (i32, i32, [f64; 3], [f64; 3], f64); // tick, slot, eyes, camera, yaw
+
 /// Keep emitting outside a doorway even after the viewer walks inside. The native particle
 /// follows the pawn, so move its source by the difference between the pawn and the open patch.
-pub fn rains(walls: &Walls, clips: &[Vec<(i32, i32, [f64; 3], [f64; 3])>]) -> Vec<Extra> {
-    let mut sky = HashMap::new();
+pub fn rains(walls: &Walls, clips: &[Vec<RainView>]) -> Vec<Extra> {
     let (mut out, mut next) = (vec![], 900_000);
     for clip in clips {
         let mut active = None;
-        for &(at, slot, eye, camera) in clip {
+        let mut patch: Option<[f64; 3]> = None;
+        for &(at, slot, eye, camera, yaw) in clip {
             let open = |p: &[f64; 3]| walls.clear(p, &[p[0], p[1], p[2] + 4096.0]);
             let source = if open(&camera) { Some(camera) } else {
-                let [x, y, z] = camera.map(|v| (v / 96.0).round() as i32);
-                *sky.entry((x, y, z)).or_insert_with(|| {
-                    // Leave the radius of the particle outside the room.
-                    [480.0, 576.0, 672.0].into_iter().flat_map(|r| (0..12).map(move |i| {
-                        let angle = i as f64 * std::f64::consts::PI / 6.0;
-                        [camera[0] + r * angle.cos(), camera[1] + r * angle.sin(), camera[2]]
-                    })).find(|p| open(p) && walls.clear(&camera, p))
-                })
+                // The native emitter has a 390-unit radius. Keep it beyond the viewer and
+                // look through the opening in front first, even in a long covered passage.
+                let (sin, cos) = yaw.to_radians().sin_cos();
+                let visible = |p: &[f64; 3]| {
+                    let (x, y) = (p[0] - camera[0], p[1] - camera[1]);
+                    let d = x.hypot(y);
+                    (420.0..=1280.0).contains(&d) && x*cos + y*sin >= 0.7*d && walls.clear(&camera, p)
+                };
+                patch = patch.filter(visible).or_else(|| {
+                    [0., -12., 12., -25., 25., -38., 38.].into_iter().find_map(|angle| {
+                        let (s, c) = (yaw + angle).to_radians().sin_cos();
+                        [480., 640., 840., 1080., 1240.].into_iter().map(|r| {
+                            [camera[0] + r*c, camera[1] + r*s, camera[2]]
+                        }).take_while(|p| walls.clear(&camera, p)).find(open)
+                    })
+                });
+                patch
             };
-            // A nearby cached patch may be behind a wall or too close after crossing a doorway.
-            let source = source.filter(|p| *p == camera || (crate::walls::len(&std::array::from_fn(|i| p[i] - camera[i])) >= 400.0 && walls.clear(&camera, p)));
             let offset = source.map(|p| std::array::from_fn(|i| (p[i] - eye[i]) as f32));
             if let Some((who, first, old)) = active {
                 if let Some(pos) = offset.filter(|_| who == slot) {
@@ -389,13 +398,13 @@ mod tests {
         let (outside, inside) = ([-100.0, 0.0, 64.0], [100.0, 0.0, 64.0]);
         let run = vec![(0, 1, outside, outside), (8, 1, outside, outside), (16, 1, outside, inside),
             (24, 1, inside, outside), (32, 1, outside, outside), (40, 1, outside, outside)];
-        let all = rains(&walls, &[run]);
+        let all = rains(&walls, &[run.into_iter().map(|(t, s, e, c)| (t, s, e, c, 180.0)).collect()]);
         assert_eq!(all.len(), 5);
         assert!(matches!(all[0].rain, Some((_, Rain::Start(_)))));
         assert!(matches!(all[1].rain, Some((_, Rain::Move(p))) if outside[0] + (p[0] as f64) < 0.0 &&
             (outside[0] + f64::from(p[0]) - inside[0]).hypot(f64::from(p[1])) >= 400.0));
-        let deep = [1200.0, 0.0, 64.0];
-        assert!(rains(&walls, &[vec![(0, 1, deep, deep)]]).is_empty());
+        let deep = [1500.0, 0.0, 64.0];
+        assert!(rains(&walls, &[vec![(0, 1, deep, deep, 180.0)]]).is_empty());
         assert!(matches!(all[2].rain, Some((_, Rain::Move(p))) if inside[0] + (p[0] as f64) < 0.0));
         assert!(matches!(all[4].rain, Some((_, Rain::Stop))));
         assert!(all.iter().all(|e| e.rain.unwrap().0 == all[0].rain.unwrap().0));

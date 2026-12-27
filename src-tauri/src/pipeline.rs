@@ -713,7 +713,7 @@ fn recording_camera(s: &Settings, demo: &Path, kills: &[i32], j: &Job) -> Option
     })
 }
 
-fn rain(demo: &Path, map: &str, jobs: &[Job], cameras: &[Option<Vec<crate::cine::Point>>]) -> Res<(Vec<Extra>, Vec<String>)> {
+pub(crate) fn rain(demo: &Path, map: &str, jobs: &[Job], cameras: &[Option<Vec<crate::cine::Point>>]) -> Res<(Vec<Extra>, Vec<String>)> {
     const EACH: usize = 8; // ticks
     let walls = crate::cams::walls_of(map).ok_or(tr!("The map is not in this CS2.", "O mapa não está neste CS2."))?;
     let ticks: std::collections::BTreeSet<i32> = jobs.iter().flat_map(|j| (j.lead + 8..=j.end).step_by(EACH)).collect();
@@ -727,13 +727,13 @@ fn rain(demo: &Path, map: &str, jobs: &[Job], cameras: &[Option<Vec<crate::cine:
             let (ticks, at) = all.get(&i64::from(slot))?;
             let i = ticks.partition_point(|x| *x < f64::from(t)).min(ticks.len() - 1);
             let eye = [at[i][0], at[i][1], at[i][2] + crate::cine::EYE];
-            Some((t, slot, eye, far.map_or(eye, |p| p.1)))
+            Some((t, slot, eye, far.map_or(eye, |p| p.1), far.map_or(at[i][4], |p| p.2[1])))
         }).collect()
     }).collect();
     // Keep a short residual sheen when stepping under cover. A free camera has no viewmodel.
     let exposure = clips.iter().zip(jobs).map(|(clip, j)| {
         let mut spans: Vec<(i32, i32)> = vec![];
-        for &(tick, _, eye, camera) in clip {
+        for &(tick, _, eye, camera, _) in clip {
             if tick < j.start || tick > j.stop || eye != camera || !walls.clear(&eye, &[eye[0], eye[1], eye[2] + 4096.0]) { continue }
             match spans.last_mut() {
                 Some((_, end)) if *end >= tick => *end = tick + TICKRATE,

@@ -306,46 +306,59 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
               );
             })}
           </div>
-          {source?.frames.frame && (
-            <>
-            <fieldset className="thumb-tools" disabled={drawing}>
-              <Select label={tr("Thumbnail text", "Texto da thumbnail")} value={writing ? "custom" : headline || "auto"}
-                options={[["auto", tr("Automatic text", "Texto automático")], ...headlines.map((s): [string, string] => [s, s]), ["custom", tr("Custom text", "Texto personalizado")]]}
-                set={(v) => {
-                  setWriting(v === "custom");
-                  if (v !== "custom") redraw(round, palette, v === "auto" ? "" : v);
-                }} />
-              {writing && <>
-                <input autoFocus maxLength={48} aria-label={tr("Custom text", "Texto personalizado")} placeholder={tr("Your headline", "Seu texto")}
-                  value={custom} onChange={e => setCustom(e.target.value)}
-                  onKeyDown={e => { if (e.key === "Enter" && custom.trim() && !e.nativeEvent.isComposing) redraw(round, palette, custom.trim()); }} />
-                <Button disabled={!custom.trim() || custom.trim() === headline} onClick={() => redraw(round, palette, custom.trim())}>{tr("Apply", "Aplicar")}</Button>
-              </>}
-            </fieldset>
-            <div className="thumb-tools">
-              <div className="swatches" role="radiogroup" aria-label={tr("Thumbnail colors", "Cores da thumbnail")}>
-                {Object.entries(PALETTES).map(([key, p]) => (
-                  <button key={key} type="button" role="radio" aria-checked={key === palette} aria-label={p.label} title={p.label} disabled={drawing}
-                    style={{ background: `linear-gradient(160deg, ${p.light}, ${p.dark})` }}
-                    onClick={() => { changeSettings({ thumb_palette: key }); redraw(round, key); }} />
-                ))}
-              </div>
-              {places.length > 2 && (
-                <div className="toggles" role="group" aria-label={tr("Maps on the thumbnail (2 or 3)", "Mapas na thumbnail (2 ou 3)")} title={tr("Choose 2 or 3 maps", "Escolha 2 ou 3 mapas")}>
-                  {places.map((x, i) => <button key={i} type="button" aria-pressed={shown.includes(i)} disabled={drawing || (shown.length < 3 && shown.includes(i))} onClick={() => toggle(i)}>{x.map}</button>)}
-                </div>
-              )}
-              {source.rounds.length > 0 && (
-                <Select label={tr("Thumbnail background", "Fundo da thumbnail")} value={round} set={(r) => redraw(r, palette)}
-                  options={[["0", tr("Background: best round", "Fundo: melhor round")], ...source.rounds.map(([r, name]): [string, string] => [`${r}`, tr(`Background: ${name}`, `Fundo: ${name}`)])]} />
-              )}
-              <Button look="plain" onClick={() => attempt(() => api.reveal(e.thumbnail))} disabled={!e.thumbnail}>{tr("Show file", "Mostrar arquivo")}</Button>
-            </div>
-            </>
-          )}
         </section>
 
         <section className="fields">
+          {source?.frames.frame && (
+            <div className="thumb-settings">
+              <h2>{tr("Thumbnail settings", "Ajustes da thumbnail")}</h2>
+              <fieldset className="thumb-tools" disabled={drawing}>
+                <Select label={tr("Thumbnail text", "Texto da thumbnail")} value={writing ? "custom" : headline || "auto"}
+                  options={[["auto", tr("Automatic text", "Texto automático")], ...headlines.map((s): [string, string] => [s, s]), ["custom", tr("Custom text", "Texto personalizado")]]}
+                  set={(v) => {
+                    setWriting(v === "custom");
+                    if (v !== "custom") redraw(round, palette, v === "auto" ? "" : v);
+                  }} />
+                {writing && <>
+                  <input autoFocus maxLength={48} aria-label={tr("Custom text", "Texto personalizado")} placeholder={tr("Your headline", "Seu texto")}
+                    value={custom} onChange={e => setCustom(e.target.value)}
+                    onKeyDown={e => { if (e.key === "Enter" && custom.trim() && !e.nativeEvent.isComposing) redraw(round, palette, custom.trim()); }} />
+                  <Button disabled={!custom.trim() || custom.trim() === headline} onClick={() => redraw(round, palette, custom.trim())}>{tr("Apply", "Aplicar")}</Button>
+                </>}
+              </fieldset>
+              <div className="thumb-tools">
+                <div className="swatches" role="radiogroup" aria-label={tr("Thumbnail colors", "Cores da thumbnail")}>
+                  {Object.entries(PALETTES).map(([key, p]) => (
+                    <button key={key} type="button" role="radio" aria-checked={key === palette} aria-label={p.label} title={p.label} disabled={drawing}
+                      style={{ background: `linear-gradient(160deg, ${p.light}, ${p.dark})` }}
+                      onClick={() => { changeSettings({ thumb_palette: key }); redraw(round, key); }} />
+                  ))}
+                </div>
+                {places.length > 2 && (
+                  <div className="thumb-matches">
+                    <small>{tr("Choose 2 or 3 matches for multi-map thumbnails", "Escolha 2 ou 3 partidas para as thumbnails com vários mapas")}</small>
+                    {[...new Set(places.map(p => p.map))].map(map => (
+                      <div key={map} role="group" aria-label={map}>
+                        <span>{map}</span>
+                        {places.map((p, i) => {
+                          if (p.map !== map) return null;
+                          const label = tr(`Match ${i + 1}`, `Partida ${i + 1}`);
+                          return <button key={i} type="button" title={label} aria-label={label} aria-pressed={shown.includes(i)}
+                            disabled={drawing || (shown.length < 3 && shown.includes(i))} onClick={() => toggle(i)}>
+                            <Picture path={p.scene[0]} />{i + 1}
+                          </button>;
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {source.rounds.length > 0 && (
+                  <Select label={tr("Thumbnail background", "Fundo da thumbnail")} value={round} set={(r) => redraw(r, palette)}
+                    options={[["0", tr("Background: best round", "Fundo: melhor round")], ...source.rounds.map(([r, name]): [string, string] => [`${r}`, tr(`Background: ${name}`, `Fundo: ${name}`)])]} />
+                )}
+              </div>
+            </div>
+          )}
           <div className="field">
             <div className="field-head"><label htmlFor="title">{tr("Title", "Título")}</label>
               <TitleFonts input={titleInput} title={e.title} set={(title) => edit({ title })} />

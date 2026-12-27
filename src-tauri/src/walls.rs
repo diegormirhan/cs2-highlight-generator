@@ -174,21 +174,25 @@ pub struct Walls(pub Vec<[V3; 3]>);
 impl Walls {
     /// Whether nothing is between two points.
     pub fn clear(&self, from: &V3, to: &V3) -> bool {
-        self.hits(from, to).is_empty()
+        self.intersections(from, to).next().is_none()
     }
-    /// Where the way from one point to another goes through something, from 0 to 1, in order.
-    pub fn hits(&self, from: &V3, to: &V3) -> Vec<f64> {
+    fn intersections(&self, from: &V3, to: &V3) -> impl Iterator<Item=f64> + '_ {
         let way = sub(to, from);
-        let mut out: Vec<f64> = self.0.iter().filter_map(|[a, b, c]| { // Möller and Trumbore
+        let from = *from;
+        self.0.iter().filter_map(move |[a, b, c]| { // Möller and Trumbore
             let (u, v) = (sub(b, a), sub(c, a));
             let p = cross(&way, &v);
             let det = dot(&u, &p);
             if det.abs() < 1e-9 { return None }
-            let s = sub(from, a);
+            let s = sub(&from, a);
             let q = cross(&s, &u);
             let (x, y, t) = (dot(&s, &p) / det, dot(&way, &q) / det, dot(&v, &q) / det);
             (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
-        }).collect();
+        })
+    }
+    /// Where the way from one point to another goes through something, from 0 to 1, in order.
+    pub fn hits(&self, from: &V3, to: &V3) -> Vec<f64> {
+        let mut out: Vec<_> = self.intersections(from, to).collect();
         out.sort_by(f64::total_cmp);
         out
     }

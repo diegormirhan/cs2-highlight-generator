@@ -52,12 +52,17 @@ const PLAYING: &str = "Host activate: Playing Demo";
 
 // The recorder can finish without the following echo reaching netcon. Only
 // accept its own end marker when it covers the requested span (two ticks of rounding).
-fn clip_done(line: &str, ticks: i32) -> bool {
+fn clip_done(line: &str, ticks: i32, matte: bool) -> bool {
     if line.trim() == "HL_CLIP_DONE" { return true }
     let Some(movie) = line.strip_prefix("Finishing movie: movie/").filter(|m| m.contains("/advancedfx-")) else { return false };
     movie.rsplit_once(" == ").and_then(|(_, s)| s.strip_suffix(" seconds]"))
         .and_then(|s| s.parse::<f64>().ok())
-        .is_some_and(|s| s > 0.0 && (s * crate::demo::TICKRATE as f64 - ticks as f64).abs() <= 2.0)
+        // CS2 counts the screen and the viewmodel matte together in its frame total.
+        .is_some_and(|s| {
+            let elapsed = s * crate::demo::TICKRATE as f64;
+            let matches = |t: f64| (t - ticks as f64).abs() <= 2.0;
+            s > 0.0 && (matches(elapsed) || (matte && matches(elapsed / 2.0)))
+        })
 }
 
 fn steam_not_ready() -> &'static str {
@@ -644,10 +649,10 @@ impl<'a> Session<'a> {
             FOCUS.iter().for_each(|c| self.con.send(c));
         }
         if !wet.is_empty() {
-            // Viewmodel matte is the weapon and arms on black. Discard color and keep half resolution.
+            // Matte levels: 235 for the weapon and arms, 62 for the scene, 16 under cover.
             self.con.send("mirv_streams settings remove hlmatte");
             // CS2 truncates long console commands. Append the exposure intervals in small parts.
-            self.con.send("mirv_streams settings add ffmpeg hlmatte \"-vf scale=iw/2:ih/2:flags=fast_bilinear,format=gray,lut=y='if(gt(val,26),255,0)',drawbox=t=fill:color=black:enable='not(\"");
+            self.con.send("mirv_streams settings add ffmpeg hlmatte \"-vf scale=iw/2:ih/2:flags=fast_bilinear,format=gray,lut=y='if(gt(val,26),235,62)',drawbox=t=fill:color=black:enable='not(\"");
             for part in wet.as_bytes().chunks(150) {
                 self.con.send(&format!("mirv_streams settings edit hlmatte options+ \"{}\"", std::str::from_utf8(part).unwrap()));
             }
@@ -668,7 +673,7 @@ impl<'a> Session<'a> {
         }
         self.con.send("demo_resume");
         // Normally faster than real time; 10x + margin covers a slow PC.
-        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| clip_done(l, job.stop - job.start));
+        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| clip_done(l, job.stop - job.start, !wet.is_empty()));
         for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
@@ -764,10 +769,13 @@ mod tests {
     #[test]
     fn a_finished_recording_can_lose_the_echo() {
         let end = "Finishing movie: movie/2026_12_27/advancedfx-test.* [335 frames @ 60.000000 == 5.583333 seconds]";
-        assert!(clip_done(end, 358));
-        assert!(!clip_done(end, 400));
-        assert!(!clip_done(">>> mirv_cmd addAtTick 358 echo HL_CLIP_DONE", 358));
-        assert!(clip_done("HL_CLIP_DONE", 358));
+        assert!(clip_done(end, 358, false));
+        let pair = "Finishing movie: movie/2026_12_27/advancedfx-test.* [600 frames @ 60.000000 == 10.000000 seconds]";
+        assert!(clip_done(pair, 320, true));
+        assert!(!clip_done(pair, 320, false));
+        assert!(!clip_done(end, 400, true));
+        assert!(!clip_done(">>> mirv_cmd addAtTick 358 echo HL_CLIP_DONE", 358, false));
+        assert!(clip_done("HL_CLIP_DONE", 358, false));
     }
 
     #[test]

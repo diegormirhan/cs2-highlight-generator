@@ -401,7 +401,14 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         let matte = c.path.with_extension("wet");
         if s.weather == "rain" && matte.is_file() {
             let mi = input([part.clone(), args!["-i", matte.display()]].concat());
-            f.insert(0, format!("format=yuv420p,split[base{i}][light{i}];[light{i}]unsharp=5:5:1.15,eq=contrast=1.25:brightness=-0.012[shine{i}];[{mi}:v]scale=iw*2:ih*2,format=yuv420p,lutyuv=y=(clipval-16)*255/219[wet{i}];[base{i}][shine{i}][wet{i}]maskedmerge=planes=1"));
+            // Deepen midtones and catch light on raised edges. The matte keeps the
+            // sharp reflections on hands and weapon, with a softer finish on the scene.
+            f.insert(0, format!("format=yuv420p,split=3[base{i}][color{i}][detail{i}];\
+                [color{i}]lutyuv=y='clip((val-16)*0.76+16+135*pow(val/235,3),16,235)'[dark{i}];\
+                [detail{i}]convolution=0m='0 -2 0 -1 4 -1 0 0 0':0rdiv=1,lutyuv=y='min(63,max(0,val-10)*1.6)'[glints{i}];\
+                [dark{i}][glints{i}]blend=c0_mode=addition[shine{i}];\
+                [{mi}:v]scale=iw*2:ih*2:in_range=tv:out_range=tv,format=yuv420p,lutyuv=y='clip((val-19)*255/216,0,255)'[wet{i}];\
+                [base{i}][shine{i}][wet{i}]maskedmerge=planes=1"));
         }
         if vertical {
             let [x, y, fw, fh] = FEED;

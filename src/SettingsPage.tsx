@@ -201,22 +201,8 @@ export function ClipSettings({ settings, change }: Props) {
 }
 
 /** Settings of the videos the app makes, for the tabs of the matches and of the videos. */
-export function VideoSettings({ settings: s, change }: Props) {
-  const size = `${s.width}x${s.height}`;
-  const { setFolder, ask } = useFolders({ settings: s, change });
+export function EffectsAndEditing({ settings: s, change }: Props) {
   return <>
-    <Group title={tr("Picture", "Imagem")}>
-      <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
-      <Row label={tr("Video size", "Tamanho do vídeo")}>
-        <Select label={tr("Video size", "Tamanho do vídeo")} value={size} options={keep(SIZES, size)} set={(v) => { const [width, height] = v.split("x").map(Number); change({ width, height }); }} />
-      </Row>
-      <Row label={tr("Frames per second", "Quadros por segundo")}>
-        <Segmented label={tr("Frames per second", "Quadros por segundo")} value={`${s.fps}`} set={(v) => change({ fps: Number(v) })} options={keep([["30", "30"], ["60", "60"], ["120", "120"]], `${s.fps}`)} />
-      </Row>
-      <Row label={tr("Saturation", "Saturação")} hint={tr("100% keeps the colors of the game", "100% mantém as cores do jogo")}>
-        <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
-      </Row>
-    </Group>
     <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background, sky and rain are recorded in CS2: changing them records the clips again. Color and snow are not.", "Desfoques, céu e chuva são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e neve, não.")}>
       <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer. Off while it rains", "Giros mais suaves, mas a gravação demora mais. Desligado quando chove")} on={s.blur} set={(blur) => change({ blur })} />
       <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
@@ -244,6 +230,26 @@ export function VideoSettings({ settings: s, change }: Props) {
       </Row>
       <SwitchRow label={tr("Even out the volume", "Equilibrar o volume")} hint={tr("Brings the sound to the level YouTube uses", "Deixa o som no nível que o YouTube usa")} on={s.normalize_audio} set={(normalize_audio) => change({ normalize_audio })} />
     </Group>
+  </>;
+}
+
+export function VideoSettings({ settings: s, change }: Props) {
+  const size = `${s.width}x${s.height}`;
+  const { setFolder, ask } = useFolders({ settings: s, change });
+  return <>
+    <Group title={tr("Picture", "Imagem")}>
+      <SwitchRow label={tr("4:3 stretched", "4:3 esticado")} hint={tr("Records in 4:3, as tall as the video, and stretches it to the whole screen", "Grava em 4:3, com a altura do vídeo, e estica para a tela toda")} on={s.stretched} set={(stretched) => change({ stretched })} />
+      <Row label={tr("Video size", "Tamanho do vídeo")}>
+        <Select label={tr("Video size", "Tamanho do vídeo")} value={size} options={keep(SIZES, size)} set={(v) => { const [width, height] = v.split("x").map(Number); change({ width, height }); }} />
+      </Row>
+      <Row label={tr("Frames per second", "Quadros por segundo")}>
+        <Segmented label={tr("Frames per second", "Quadros por segundo")} value={`${s.fps}`} set={(v) => change({ fps: Number(v) })} options={keep([["30", "30"], ["60", "60"], ["120", "120"]], `${s.fps}`)} />
+      </Row>
+      <Row label={tr("Saturation", "Saturação")} hint={tr("100% keeps the colors of the game", "100% mantém as cores do jogo")}>
+        <Slider label={tr("Saturation", "Saturação")} value={s.saturation} set={(saturation) => change({ saturation })} min={1} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
+      </Row>
+    </Group>
+    <EffectsAndEditing settings={s} change={change} />
     <Group title={tr("Recording", "Gravação")}>
       <Row label={tr("Method", "Método")}>
         <Select label={tr("Recording method", "Método de gravação")} value={s.recorder} set={(v) => change({ recorder: v as Settings["recorder"] })} options={[["hlae", tr("In the background", "Em segundo plano")], ["script", tr("Script for OBS", "Roteiro para o OBS")]]} />

@@ -159,3 +159,69 @@ fn real_round_effects() {
     for (effect, i) in &p.big { assert!(p.can[*i].contains(effect)) }
     for (r, c) in p.rounds.iter().zip(&p.can) { println!("{r} {} {:?}", info.rounds[r].label(), c) }
 }
+
+/// One crossing from cover to daylight per map, from the local player's actual demo.
+#[test]
+#[ignore]
+fn real_doorways() {
+    let out = PathBuf::from(std::env::var("OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let s = Settings { weather: "rain".into(), sky: "storm".into(), clean_hud: true, fps: 60, ..Default::default() };
+    let encoder = post::pick_encoder(&s.ffmpeg_path().unwrap(), &s.encoder);
+    let say = |m: &str| eprintln!("{m}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut idle = None;
+    let mut done = HashSet::new();
+    let mut clips = vec![];
+    for name in local("DEMO").unwrap().split(',') {
+        let path = local_demo(name).unwrap();
+        let Ok(info) = demo::parse(&path, &me().unwrap()) else { continue };
+        let map = &info.maps[0];
+        if done.contains(map) { continue }
+        let walls = cams::walls_of(map).unwrap();
+        let rounds = info.rounds.values().filter_map(|r| Some((r.my_slot?, r.start+128, r.my_death.unwrap_or(r.end).min(r.end)-128))).collect::<Vec<_>>();
+        let ticks = rounds.iter().flat_map(|&(_,a,b)| (a..b).step_by(16)).collect();
+        let tracks = cine::tracks(&path, ticks).unwrap();
+        let mut found = None;
+        'search: for &(slot, a, b) in &rounds {
+            let Some((ticks, points)) = tracks.get(&i64::from(slot)) else { continue };
+            for i in ticks.partition_point(|t| *t < a as f64)..ticks.partition_point(|t| *t < b as f64).saturating_sub(8) {
+                let eye = |k: usize| [points[k][0], points[k][1], points[k][2] + cine::EYE];
+                let open = |p: [f64;3]| walls.clear(&p, &[p[0],p[1],p[2]+4096.]);
+                let (p,q) = (eye(i), eye(i+7));
+                let (sin,cos) = points[i][4].to_radians().sin_cos();
+                if (q[0]-p[0])*cos+(q[1]-p[1])*sin < 160. || open(p) || open(eye(i+2)) || !open(q) { continue }
+                let t = ticks[i] as i32;
+                let probe = extra::rains(&walls, &[vec![(t,slot,p,p,points[i][4])]]);
+                if let Some((_,extra::Rain::Start(offset))) = probe.first().and_then(|e| e.rain) {
+                    let source = std::array::from_fn(|k| p[k]+f64::from(offset[k]));
+                    assert!(open(source) && walls.clear(&p, &source));
+                    found = Some((slot,t));
+                    break 'search;
+                }
+            }
+        }
+        let Some((slot,t)) = found else { eprintln!("No crossing in {map} {name}"); continue };
+        eprintln!("Crossing {map} {name} tick {t}");
+        let (start,end) = (t-96,t+224);
+        let template = plan::build(&info,&s,&HashSet::new()).me.into_iter().next().unwrap();
+        let job = plan::Job { start, end, slot, lead:start-128, cut:(start,end), stop:end, round_end:end+128,
+            slow:false, switches:vec![], cine:None, ..template };
+        let (extras, wet) = pipeline::rain(&path,map,std::slice::from_ref(&job),&[None]).unwrap();
+        let copy = copies.path().join(format!("{map}.dem"));
+        extra::copy(&path,&copy,&extras).unwrap();
+        let mut session = cs2::Session::next(idle,&s,&encoder,&copy,&out.join(format!("{map}.log")),&cancel,&say).unwrap();
+        let video = out.join(format!("{map}.mp4"));
+        assert!(session.record_wet(&job,&video,None,&wet[0]).unwrap());
+        assert!(video.with_extension("wet").is_file(), "{map}");
+        idle = Some(session);
+        done.insert(map.clone());
+        clips.push(post::Clip { path: video, to: 5.0, round: clips.len() as i32 + 1, ..Default::default() });
+    }
+    drop(idle);
+    eprintln!("Recorded {done:?}");
+    assert!(!done.is_empty());
+    let s = Settings { width: 1920, height: 1080, crossfade: 0.0, ..s };
+    post::compile_video(&s, &s.ffmpeg_path().unwrap(), &encoder, post::Edit { clips, ..Default::default() }, &out.join("doorways.mp4"), &Default::default()).unwrap();
+}

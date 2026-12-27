@@ -5,7 +5,7 @@ import { api, type Big, type Card, type Demo, mmss, type Players, type Preview, 
 import { about, BIG, EffectMenu } from "./Effects";
 import { MapTile } from "./Matches";
 import { Songs } from "./Songs";
-import { VideoSettings } from "./SettingsPage";
+import { EffectsAndEditing, VideoSettings } from "./SettingsPage";
 import { ShortsPicker } from "./Shorts";
 import { Button, Fold, Group, Options, PathRow, Row, Segmented, Select, Stepper, SwitchRow, useNotify } from "./ui";
 import { tr } from "./i18n";
@@ -16,7 +16,7 @@ type Props = {
 };
 
 const ORDER: Record<Settings["order"], string> = {
-  custom: tr("The one you dragged below the rounds", "A que você arrastou embaixo dos rounds"),
+  custom: tr("The order you set in the timeline", "A ordem que você definiu na linha do tempo"),
   auto: tr("The best round opens, and the music places the others", "O melhor round abre, e a música decide o lugar dos outros"), match: tr("In the order they happened", "Na ordem em que aconteceram"), best_last: tr("From the simplest to the best", "Do mais simples ao melhor"),
 };
 
@@ -161,6 +161,14 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <div className="empty"><h2>{tr("No rounds with these options", "Nenhum round com essas opções")}</h2><p>{tr("Turn off \"Impact rounds only\" or choose another player.", "Desligue \"Só rounds de impacto\" ou escolha outro jogador.")}</p></div>
           )}
           {!!view?.moments.length && <>
+            {!!view.strip.length && <>
+              <div className="list-head">
+                <h2>{tr("In the video", "No vídeo")}</h2>
+                {(dragged || Object.keys(effects).length > 0) && <Button look="plain" onClick={() => { setDragged(null); setEffects({}); }}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
+              </div>
+              <Strip cards={view.strip} demos={demos} set={setDragged} chosen={effects}
+                choose={(id, big) => setEffects((e) => { const next = { ...e }; if (big === undefined) delete next[id]; else next[id] = big; return next; })} />
+            </>}
             <div className="list-head">
               <h2>Rounds</h2>
               {!whole && <Button look="plain" onClick={() => toggle(all, none)}>{none ? tr("Select all", "Marcar todos") : tr("Unselect all", "Desmarcar todos")}</Button>}
@@ -189,14 +197,6 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
                 );
               })}
             </div>
-            {!!view.strip.length && <>
-              <div className="list-head">
-                <h2>{tr("In the video", "No vídeo")}</h2>
-                {(dragged || Object.keys(effects).length > 0) && <Button look="plain" onClick={() => { setDragged(null); setEffects({}); }}>{tr("Back to automatic", "Voltar ao automático")}</Button>}
-              </div>
-              <Strip cards={view.strip} demos={demos} set={setDragged} chosen={effects}
-                choose={(id, big) => setEffects((e) => { const next = { ...e }; if (big === undefined) delete next[id]; else next[id] = big; return next; })} />
-            </>}
           </>}
         </section>
 
@@ -212,6 +212,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
               </Row>
             </>}
           </Group>
+          <EffectsAndEditing settings={settings} change={change} />
           {!whole && (
             <Group title={tr("Big effects", "Efeitos grandes")} note={settings.auto_effects ? undefined : view?.notice ?? tr("One for each round at most, with a round free between two of them.", "No máximo um por round, com um round livre entre dois deles.")}>
               <SwitchRow label={tr("Automatic", "Automático")} hint={tr("In at least 8 of each 10 rounds, each time a different one, and in all with 3 kills or more", "Em pelo menos 8 de cada 10 rounds, cada vez um diferente, e em todos com 3 kills ou mais")} on={settings.auto_effects} set={(auto_effects) => change({ auto_effects })} />
