@@ -178,7 +178,7 @@ export const api = {
   dashboard: (days: number, video: string) => invoke<Dashboard>("youtube_dashboard", { days, video }),
   reach: (days: number, enable = false) => invoke<Reach>("youtube_reach", { days, enable }),
   visit: (video: string, studio = false) => invoke<void>("youtube_visit", { video, studio }),
-  syncYoutubeUploads: () => invoke<number>("sync_youtube_uploads"),
+  syncYoutubeUploads: () => invoke<[number, number]>("sync_youtube_uploads"),
   openPublished: () => invoke<void>("open_published"),
   openMusic: (page: string, area: Area) => invoke<void>("open_music", { page, area }),
   placeMusic: (area: Area) => invoke<void>("place_music", { area }),

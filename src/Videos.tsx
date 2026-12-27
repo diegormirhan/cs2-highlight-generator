@@ -17,6 +17,12 @@ const date = (e: Entry) => when(new Date(e.saved.replace(" ", "T")).getTime());
 let lastTab: "videos" | "shorts" = "videos"; // kept when the user looks at another page
 export const showShorts = () => { lastTab = "shorts"; };
 
+async function syncUploads(refresh: () => unknown, notify: ReturnType<typeof useNotify>) {
+  const [linked, missing] = await api.syncYoutubeUploads();
+  if (linked) await refresh();
+  if (missing) notify(tr("Some videos could not be uniquely matched on YouTube.", "Não foi possível identificar com certeza alguns vídeos no YouTube."));
+}
+
 export function Videos({ settings, change, entries, refresh, choose, play }: { settings: Settings; change: (s: Partial<Settings>) => void; entries: Entry[] | null; refresh: () => Promise<unknown>; choose: (e: Entry) => void; play: PlayFn }) {
   const [tab, setTab] = useState(lastTab);
   const [picked, setPicked] = useState<string[] | null>(null); // null: not choosing
@@ -25,7 +31,7 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
   lastTab = tab;
   const missing = entries?.some((e) => e.published && !e.youtube_id);
   useEffect(() => {
-    if (missing) api.syncYoutubeUploads().then((count) => { if (count) void refresh(); }, () => {});
+    if (missing) attempt(() => syncUploads(refresh, notify));
   }, [missing]);
   const of = (t: typeof tab) => entries?.filter((e) => isShort(e.video) === (t === "shorts")) ?? [];
   const shown = of(tab);
@@ -350,7 +356,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
                 attempt(async () => {
                   await api.setPublished(entry.video, on);
                   refresh();
-                  if (on && !e.youtube_id && await api.syncYoutubeUploads()) refresh();
+                  if (on && !e.youtube_id) await syncUploads(refresh, notify);
                 });
               }} />
             </div>

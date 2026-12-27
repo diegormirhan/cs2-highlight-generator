@@ -702,7 +702,7 @@ fn youtube_visit(video: String, studio: bool) -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn sync_youtube_uploads() -> Res<usize> {
+fn sync_youtube_uploads() -> Res<(usize, usize)> {
     youtube::sync_uploads()
 }
 

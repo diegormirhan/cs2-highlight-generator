@@ -125,11 +125,8 @@ fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
 // Upload completion, recovery and editor autosaves share the same JSON file.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn missing_uploads() -> Vec<(String, String, u64)> {
-    load().into_iter().filter(|e| e.published && !e.hidden && e.youtube_id.is_empty()).filter_map(|e| {
-        let size = std::fs::metadata(&e.video).ok()?.len();
-        (size > 0).then_some((e.video, e.title, size))
-    }).collect()
+pub fn published() -> impl Iterator<Item = Entry> {
+    load().into_iter().filter(|e| e.published && !e.hidden)
 }
 
 pub fn restore_uploads(found: &[(String, String)]) -> Res<usize> {

@@ -160,10 +160,50 @@ fn real_round_effects() {
     for (r, c) in p.rounds.iter().zip(&p.can) { println!("{r} {} {:?}", info.rounds[r].label(), c) }
 }
 
-/// One crossing from cover to daylight per map, from the local player's actual demo.
+/// Check individual sightlines throughout each demo, including places where we never leave cover.
+#[test]
+#[ignore]
+fn real_rain_sightlines() {
+    for name in local("DEMO").unwrap().split(',') {
+        let path = local_demo(name).unwrap();
+        let info = demo::parse(&path, &me().unwrap()).unwrap();
+        let walls = cams::walls_of(&info.maps[0]).unwrap();
+        let rounds: Vec<_> = info.rounds.values().filter_map(|r| {
+            Some((r.my_slot?, r.start + 128, r.my_death.unwrap_or(r.end).min(r.end)))
+        }).collect();
+        let tracks = cine::tracks(&path, rounds.iter().flat_map(|&(_, a, b)| (a..b).step_by(320)).collect()).unwrap();
+        let open = |p: &[f64; 3]| walls.clear(p, &[p[0], p[1], p[2] + 4096.]);
+        let (mut outside, mut covered, mut openings, mut inclined) = (0, 0, 0, 0);
+        for (slot, a, b) in rounds {
+            let Some((ticks, points)) = tracks.get(&i64::from(slot)) else { continue };
+            for (&t, p) in ticks.iter().zip(points).filter(|&(&t, _)| (a..b).contains(&(t as i32))) {
+                let eye = [p[0], p[1], p[2] + cine::EYE];
+                let events = extra::rains(&walls, &[vec![(t as i32, slot, eye, eye, p[4])]]);
+                if open(&eye) {
+                    outside += 1;
+                    assert!(matches!(events[0].rain, Some((_, extra::Rain::Start([0., 0., 0.])))));
+                } else if let Some((_, extra::Rain::Start(offset))) = events.first().and_then(|e| e.rain) {
+                    let source = std::array::from_fn(|k| eye[k] + f64::from(offset[k]));
+                    assert!(offset[0].hypot(offset[1]) > 390. && open(&source) && walls.clear(&eye, &source),
+                        "{} tick {t}", info.maps[0]);
+                    openings += 1;
+                    if offset[2] != 0. { inclined += 1 }
+                } else {
+                    assert!(events.is_empty());
+                    covered += 1;
+                }
+            }
+        }
+        eprintln!("{} outside={outside} covered={covered} openings={openings} inclined={inclined}", info.maps[0]);
+        assert!(outside + covered + openings > 0);
+    }
+}
+
+/// One crossing from cover to daylight per map. SLOPE=1 selects a view blocked at eye height.
 #[test]
 #[ignore]
 fn real_doorways() {
+    let slope = std::env::var_os("SLOPE").is_some();
     let out = PathBuf::from(std::env::var("OUT").unwrap());
     std::fs::create_dir_all(&out).unwrap();
     let copies = tempfile::tempdir().unwrap();
@@ -195,6 +235,7 @@ fn real_doorways() {
                 let t = ticks[i] as i32;
                 let probe = extra::rains(&walls, &[vec![(t,slot,p,p,points[i][4])]]);
                 if let Some((_,extra::Rain::Start(offset))) = probe.first().and_then(|e| e.rain) {
+                    if slope && offset[2] == 0. { continue }
                     let source = std::array::from_fn(|k| p[k]+f64::from(offset[k]));
                     assert!(open(source) && walls.clear(&p, &source));
                     found = Some((slot,t));

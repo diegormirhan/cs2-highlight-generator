@@ -1,7 +1,7 @@
 //! Channel data uses the same desktop sign-in as publishing. Only reach needs daily CSV reports.
 use super::*;
 use chrono::{Days, Local};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn valid(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
@@ -51,39 +51,61 @@ fn rows(v: &Value) -> &[Value] {
 
 /// Match uploads made before we stored YouTube ids, or published via Studio.
 /// Only the owner can read the original file details. Never guess by title alone.
-pub fn sync_uploads() -> Res<usize> {
-    library::restore_uploads(&find_uploads()?)
+pub fn sync_uploads() -> Res<(usize, usize)> {
+    let pending: Vec<_> = library::published().filter(|e| e.youtube_id.is_empty()).collect();
+    if pending.is_empty() { return Ok((0, 0)) }
+    let key = access()?;
+    let found = find_uploads(&pending, |path| get(&key, &format!("{API}/youtube/v3/{path}")))?;
+    let linked = library::restore_uploads(&found)?;
+    Ok((linked, pending.len() - linked))
 }
 
-fn find_uploads() -> Res<Vec<(String, String)>> {
-    let mut pending = library::missing_uploads();
-    if pending.is_empty() || channel().is_none() { return Ok(vec![]) }
-    let key = access()?;
-    let data = |path: &str| get(&key, &format!("{API}/youtube/v3/{path}"));
+fn find_uploads(pending: &[Entry], data: impl Fn(&str) -> Res<Value>) -> Res<Vec<(String, String)>> {
+    let files: Vec<_> = pending.iter().filter_map(|e| {
+        let size = std::fs::metadata(&e.video).ok()?.len();
+        (size > 0).then_some((e.video.clone(), e.title.clone(), size))
+    }).collect();
+    if files.is_empty() { return Ok(vec![]) }
+    match_uploads(&files, data)
+}
+
+fn match_uploads(pending: &[(String, String, u64)], data: impl Fn(&str) -> Res<Value>) -> Res<Vec<(String, String)>> {
     let mine = data("channels?mine=true&part=contentDetails")?;
     let list = mine["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str().ok_or_else(no_channel)?;
+    let mut pages = BTreeSet::new();
     let mut page = String::new();
-    let mut found = vec![];
-    for _ in 0..10 {
+    let mut found = BTreeSet::new();
+    // A second copy can be on a later page, even after every file has a candidate.
+    loop {
         let items = data(&format!("playlistItems?part=contentDetails&playlistId={list}&maxResults=50{page}"))?;
         let ids: Vec<_> = rows(&items["items"]).iter().filter_map(|i| i["contentDetails"]["videoId"].as_str()).filter(|v| valid(v)).collect();
-        if ids.is_empty() { break }
-        let videos = data(&format!("videos?part=snippet,fileDetails&fields=items(id,snippet/title,fileDetails(fileName,fileSize))&id={}", ids.join(",")))?;
-        for v in rows(&videos["items"]) {
-            let Some(id) = v["id"].as_str().filter(|id| valid(id)) else { continue };
-            let Some(size) = v["fileDetails"]["fileSize"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
-            if let Some(i) = pending.iter().position(|(path, title, bytes)| *bytes == size &&
-                (Path::new(path).file_name().and_then(|n| n.to_str()) == v["fileDetails"]["fileName"].as_str()
-                    || (!title.is_empty() && v["snippet"]["title"] == title.as_str()))) {
-                let (path, _, _) = pending.swap_remove(i);
-                found.push((path, id.to_string()));
+        if !ids.is_empty() {
+            let videos = data(&format!("videos?part=snippet,fileDetails&fields=items(id,snippet/title,fileDetails(fileName,fileSize))&id={}", ids.join(",")))?;
+            for v in rows(&videos["items"]) {
+                let Some(id) = v["id"].as_str().filter(|id| valid(id)) else { continue };
+                let Some(size) = v["fileDetails"]["fileSize"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+                for (path, title, bytes) in pending {
+                    if *bytes != size { continue }
+                    let same_name = Path::new(path).file_name().and_then(|n| n.to_str()).is_some_and(|n| v["fileDetails"]["fileName"] == n);
+                    if same_name || (!title.is_empty() && v["snippet"]["title"] == title.as_str()) {
+                        found.insert((path.clone(), id.to_string()));
+                    }
+                }
             }
         }
-        if pending.is_empty() { break }
-        let Some(token) = items["nextPageToken"].as_str() else { break };
+        let Some(token) = items["nextPageToken"].as_str().filter(|t| !t.is_empty()) else { break };
+        if !pages.insert(token.to_owned()) {
+            return Err(tr!("YouTube returned the same page twice.", "O YouTube retornou a mesma página duas vezes.").into());
+        }
         page = format!("&pageToken={token}");
     }
-    Ok(found)
+    let mut files = BTreeMap::new();
+    let mut uploads = BTreeMap::new();
+    for (path, id) in &found {
+        *files.entry(path).or_insert(0) += 1;
+        *uploads.entry(id).or_insert(0) += 1;
+    }
+    Ok(found.iter().filter(|(path, id)| files[path] == 1 && uploads[id] == 1).cloned().collect())
 }
 
 pub fn dashboard(days: u32, video: &str) -> Res<Value> {
@@ -278,17 +300,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uploads_must_be_unique_in_both_directions() {
+        let files = [("a/clip.mp4".into(), "A".into(), 10), ("b/clip.mp4".into(), "B".into(), 10),
+            ("c.mp4".into(), "C".into(), 11), ("d.mp4".into(), "D".into(), 12)];
+        let videos = json!({"items":[
+            {"id":"00000000001","fileDetails":{"fileName":"clip.mp4","fileSize":"10"}},
+            {"id":"00000000002","fileDetails":{"fileName":"c.mp4","fileSize":"11"}},
+            {"id":"00000000003","snippet":{"title":"C"},"fileDetails":{"fileSize":"11"}},
+            {"id":"00000000004","snippet":{"title":"D"},"fileDetails":{"fileSize":"13"}}
+        ]});
+        assert!(match_uploads(&files, |path| Ok(if path.starts_with("videos?") { videos.clone() }
+            else { page(None, 1) })).unwrap().is_empty());
+    }
+
+    fn page(next: Option<usize>, id: usize) -> Value {
+        json!({"items":[{"contentDetails":{"relatedPlaylists":{"uploads":"list"}, "videoId":format!("{id:011}")}}],
+            "nextPageToken":next.map(|n| n.to_string())})
+    }
+
+    #[test]
+    fn checks_later_pages_for_matches_and_duplicates() {
+        let files = [("a.mp4".into(), "A".into(), 12), ("b.mp4".into(), "B".into(), 14)];
+        let found = match_uploads(&files, |path| {
+            if path.starts_with("videos?") {
+                let items: Vec<_> = path.split_once("&id=").unwrap().1.split(',').map(|id| match id {
+                    "00000000001" | "00000000501" => json!({"id":id,"fileDetails":{"fileSize":"12","fileName":"a.mp4"}}),
+                    "00000000502" => json!({"id":id,"fileDetails":{"fileSize":"14"},"snippet":{"title":"B"}}),
+                    _ => json!({"id":id}),
+                }).collect();
+                return Ok(json!({"items":items}));
+            }
+            if path.starts_with("channels?") { return Ok(page(None, 0)) }
+            let start = path.split_once("&pageToken=").map_or(1, |(_, n)| n.parse::<usize>().unwrap());
+            let items: Vec<_> = (start..start+50).map(|id| page(None, id)["items"][0].clone()).collect();
+            Ok(json!({"items":items,"nextPageToken":(start < 501).then(|| (start+50).to_string())}))
+        }).unwrap();
+        assert_eq!(found, vec![("b.mp4".to_string(), "00000000502".to_string())]);
+        assert!(match_uploads(&files, |_| Ok(page(Some(2), 1))).is_err());
+        assert_eq!(match_uploads(&files, |_| Err("offline".into())).unwrap_err(), "offline");
+    }
+
+    #[test]
     #[ignore]
     fn real_sync_uploads() {
-        let before = library::missing_uploads().len();
-        let found = find_uploads().unwrap();
-        let n = found.len();
-        if std::env::var("CS2HL_RESTORE_UPLOADS").as_deref() == Ok("yes") {
-            assert_eq!(library::restore_uploads(&found).unwrap(), n);
-            assert_eq!(library::missing_uploads().len(), before - n);
+        let key = access().unwrap();
+        let published: Vec<_> = library::published().collect();
+        let found = find_uploads(&published, |path| get(&key, &format!("{API}/youtube/v3/{path}"))).unwrap();
+        eprintln!("{} unique matches for {} published videos", found.len(), published.len());
+        for (path, id) in found {
+            let entry = published.iter().find(|e| e.video == path).unwrap();
+            assert!(entry.youtube_id.is_empty() || entry.youtube_id == id);
         }
-        eprintln!("recovered {n} of {before}");
-        assert!(n <= before);
     }
 
     /// Read only. A channel previously connected for uploads may lack Analytics permission.

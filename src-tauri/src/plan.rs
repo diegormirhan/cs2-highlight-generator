@@ -13,7 +13,7 @@ pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
 pub fn take(s: &Settings) -> String {
     let (w, h) = s.record_size();
-    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "shower3gloss" } else { "" }, crate::skins::tag(s))
+    format!("_{}4_{w}x{h}{}{}{}{}{}{}", if s.clean_hud { "limpo" } else { "hud" }, if s.blurred() { "b" } else { "" }, if s.focus { "f" } else { "" }, if s.feed { "" } else { "x" }, s.sky, if s.weather == "rain" { "shower3slope" } else { "" }, crate::skins::tag(s))
 }
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.

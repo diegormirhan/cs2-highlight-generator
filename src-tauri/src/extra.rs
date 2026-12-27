@@ -231,12 +231,15 @@ pub fn rains(walls: &Walls, clips: &[Vec<RainView>]) -> Vec<Extra> {
                     (420.0..=1280.0).contains(&d) && x*cos + y*sin >= 0.7*d && walls.clear(&camera, p)
                 };
                 patch = patch.filter(visible).or_else(|| {
-                    [0., -12., 12., -25., 25., -38., 38.].into_iter().find_map(|angle| {
+                    // Prefer level openings. A sill or a ramp may hide the horizontal ray.
+                    let probe = |angle: f64, slope: f64| {
                         let (s, c) = (yaw + angle).to_radians().sin_cos();
                         [480., 640., 840., 1080., 1240.].into_iter().map(|r| {
-                            [camera[0] + r*c, camera[1] + r*s, camera[2]]
+                            [camera[0] + r*c, camera[1] + r*s, camera[2] + r*slope]
                         }).take_while(|p| walls.clear(&camera, p)).find(open)
-                    })
+                    };
+                    [0., -12., 12., -25., 25., -38., 38.].into_iter().find_map(|a| probe(a, 0.))
+                        .or_else(|| [0., -12., 12.].into_iter().find_map(|a| probe(a, 0.2).or_else(|| probe(a, -0.2))))
                 });
                 patch
             };
@@ -408,6 +411,31 @@ mod tests {
         assert!(matches!(all[2].rain, Some((_, Rain::Move(p))) if inside[0] + (p[0] as f64) < 0.0));
         assert!(matches!(all[4].rain, Some((_, Rain::Stop))));
         assert!(all.iter().all(|e| e.rain.unwrap().0 == all[0].rain.unwrap().0));
+    }
+
+    #[test]
+    fn rain_through_windows_and_sloping_entrances() {
+        let eye = [0., 0., 128.];
+        let through = |end: f64, low: f64, high: f64| {
+            let mut walls = Walls(vec![]);
+            let mut panel = |a, b, c, d| walls.0.extend([[a,b,c], [a,c,d]]);
+            let p = |x, z| [x, -2000., z];
+            let q = |x, z| [x, 2000., z];
+            panel(p(-1., 256.), p(end, 256.), q(end, 256.), q(-1., 256.));
+            panel(p(end,-500.), q(end,-500.), q(end,low), p(end,low));
+            panel(p(end,high), q(end,high), q(end,256.), p(end,256.));
+            let events = rains(&walls, &[vec![(0, 1, eye, eye, 0.)]]);
+            let (_, Rain::Start(offset)) = events.first()?.rain? else { panic!("expected a start") };
+            let source = std::array::from_fn(|i| eye[i] + f64::from(offset[i]));
+            assert!(source[0] > end && walls.clear(&eye, &source));
+            assert!(walls.clear(&source, &[source[0], source[1], 4096.]));
+            Some(offset[2])
+        };
+        assert_eq!(through(200., 118., 138.), Some(0.)); // narrow window
+        assert_eq!(through(1100., 0., 256.), Some(0.)); // long corridor
+        assert!(through(200., 150., 190.).unwrap() > 0.);
+        assert!(through(200., 60., 105.).unwrap() < 0.);
+        assert_eq!(through(200., 128., 128.), None); // sealed
     }
 
     /// cargo test --release real_rain -- --ignored
