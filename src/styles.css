@@ -640,6 +640,9 @@ html.frosted { --w: .56; --m: .5; }
 .analytics small, .analytics > p { color: var(--text-2); font-size: 13px; font-weight: 400; }
 .yt-metrics, .yt-pair { display: grid; gap: 10px; margin: 14px 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .analytics button.yt-heading small { flex-shrink: 0; }
+.yt-bar { margin-top: 12px; }
+.yt-bar > div:last-child { height: 5px; margin-top: 6px; border-radius: 5px; background: var(--fill); overflow: hidden; }
+.yt-bar > div:last-child > div { height: 100%; background: var(--chart); }
 .yt-metrics strong { display: block; font-size: 25px; font-variant-numeric: tabular-nums; }
 .yt-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .analytics .spark { position: relative; height: 160px; margin: 8px 0; }

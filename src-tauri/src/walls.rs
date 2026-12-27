@@ -305,6 +305,22 @@ impl Room {
         if l > 0.0 { d.map(|x| x / l) } else { d }
     }
 
+    fn centre(&self, i: usize) -> V3 {
+        let c = [i % WIDE, i / WIDE % WIDE, i / WIDE / WIDE];
+        std::array::from_fn(|j| self.from[j] + (c[j] as f64 + 0.5) * SIZE)
+    }
+
+    fn trace(&self, best: &[(u32, u32)], mut i: usize, eye: V3) -> Vec<V3> {
+        let mut way = vec![];
+        while best[i].1 != u32::MAX {
+            way.push(self.centre(i));
+            i = best[i].1 as usize;
+        }
+        way.push(self.centre(i));
+        way.push(eye);
+        way
+    }
+
     /// From my eyes, how each cell is best reached: the cost and the cell before it. Narrow places cost more. Goes two cells
     /// at a time, eight times faster, which still finds every opening the camera fits.
     fn flood(&self, eye: &V3) -> Option<Vec<(u32, u32)>> {
@@ -333,6 +349,22 @@ impl Room {
     }
 }
 
+/// Use the same open cells as the dive, but start at the other player instead of the sky.
+pub fn passage(walls: &Walls, start: V3, eye: V3, n: usize) -> Option<Vec<V3>> {
+    let room = Room::new(walls, &eye);
+    let best = room.flood(&eye)?;
+    let mut near: Vec<_> = best.iter().enumerate().filter(|(_, b)| b.0 != u32::MAX)
+        .map(|(i, _)| (len(&sub(&room.centre(i), &start)), i)).filter(|p| p.0 < 60.0).collect();
+    near.sort_by(|a,b| a.0.total_cmp(&b.0));
+    let (_, i) = near.into_iter().find(|&(_, i)| walls.clear(&start, &room.centre(i)))?;
+    let mut line = room.trace(&best, i, eye);
+    line.insert(0, start);
+    let d = sub(&eye, &line[line.len()-3]);
+    let ahead = d.map(|v| v / len(&d).max(1.0));
+    let path = relax(&room, even(&line, POINTS), &ahead, 240);
+    Some(even(&path, n))
+}
+
 // ---------- the way of the dive ----------
 
 const POINTS: usize = 72; // of a way
@@ -349,22 +381,15 @@ pub fn ways(walls: &Walls, eye: &V3, ahead: &V3, known: impl Fn(&V3) -> bool) ->
     let room = Room::new(walls, eye);
     let open = room.sky(eye);
     let Some(best) = room.flood(eye) else { return (open, vec![]) };
-    let centre = |c: usize| -> V3 { let c = [c % WIDE, c / WIDE % WIDE, c / WIDE / WIDE]; std::array::from_fn(|i| room.from[i] + (c[i] as f64 + 0.5) * SIZE) };
     let mut rough: Vec<(f64, Vec<V3>)> = vec![];
     // the cells the flood goes by: two at a time from mine
     let Some([x0, y0, z0]) = room.cell(eye).map(|c| c.map(|c| c % 2)) else { return (open, vec![]) };
     for z in [300.0, 380.0, 460.0, 540.0, 620.0].map(|h| ((h + UNDER) / SIZE) as usize / 2 * 2 + z0) {
         for y in (4 + y0..WIDE - 4).step_by(8) { for x in (4 + x0..WIDE - 4).step_by(8) {
             let i = at(x, y, z);
-            let top = centre(i);
+            let top = room.centre(i);
             if best[i].0 == u32::MAX || room.far[i] < 12 || !room.sky(&top) || (top[0] - eye[0]).hypot(top[1] - eye[1]) < 160.0 || !known(&top) { continue }
-            let (mut way, mut c) = (vec![], i);
-            loop {
-                way.push(centre(c));
-                if best[c].1 == u32::MAX { break }
-                c = best[c].1 as usize;
-            }
-            way.push(*eye);
+            let way = room.trace(&best, i, *eye);
             // how good it may be, from a few points, which straighten at once but may go through a wall
             let (all, turn, ..) = shape(&relax(&room, even(&way, 12), ahead, 40));
             rough.push((turn + (all - 900.0).abs() / 12.0, way));

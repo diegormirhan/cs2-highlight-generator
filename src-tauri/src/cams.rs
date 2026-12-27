@@ -1,11 +1,11 @@
 //! The free cameras of the big effects, besides the path of `cine`: four that open a clip and end in my eyes, three
 //! that show one kill again from outside.
 //!
-//! The dive goes by the walls of the map itself (`walls`). The others go by the demo, which has none: what is known to be
+//! The dive and the return from behind the enemy go by the walls of the map itself (`walls`). The others go by the demo, which has none: what is known to be
 //! empty is where somebody alive stood and where a grenade flew, in the whole match (`Space`), and the line of a shot that
 //! went through nothing. They only go there, and `path` gives None when it cannot tell. What this does NOT guarantee: a body proves its own 32 units, and `SLACK` more are taken for granted, so a
 //! corner or a thin prop can still brush the picture; doors, breakable glass and crates of the moment are not known; nor are
-//! other players in the way. The x-ray crosses walls on purpose.
+//! other players in the way.
 use crate::cine::{self, angles, ease, interp, lerp, smooth, Point, Seen, Smoke, Track, AFTER, EYE};
 use crate::config::{Res, Settings};
 use crate::demo::{self, Kill, TICKRATE};
@@ -23,7 +23,7 @@ pub enum Shot {
     Dive,   // comes down from the sky into my eyes, through a door or a window if I am inside
     Travel, // beside me while I run
     Dolly,  // behind me: comes closer while the picture opens, so I keep my size
-    Xray,   // behind the enemy, looking to me; then through the wall into my eyes
+    Xray,   // behind the enemy, looking to me; then through an opening into my eyes
     Orbit,  // around me at the kill
     Bullet, // from my muzzle to the victim
     Angle,  // from the side, with me and the victim in the picture
@@ -126,10 +126,8 @@ fn compact(big: Big, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
     if big.opens() {
         let n = (ticks.len() / 2).max(1);
         let mut out = land(sc, &ticks, &cam, &ang, &zoom, n, n.min(36));
-        if let Some(w) = sp.walls.as_ref().filter(|_| matches!(big, Big::Path | Big::Xray)) {
-            for (i, p) in out.iter_mut().enumerate().skip(ticks.len() - n) {
-                p.1 = beyond(w, &cam[i], &sc.eye(p.0), p.1);
-            }
+        if matches!(big, Big::Path | Big::Xray) {
+            through_opening(sp.walls.as_ref()?, &mut out, n)?;
         }
         Some(out)
     } else {
@@ -459,26 +457,25 @@ fn xray(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
         let cam: Vec<V3> = foe.iter().zip(&away).map(|(c, a)| add(c, &flat(a[0] + side), gap)).collect();
         let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, m)).collect();
         let mut out = land(sc, ticks, &cam, &ang, &vec![FOV; ticks.len()], n, n.min(80));
-        if let Some(w) = &sp.walls {
-            for (p, c) in out.iter_mut().zip(&cam) { p.1 = beyond(w, c, &sc.eye(p.0), p.1) }
-        }
+        if through_opening(sp.walls.as_ref()?, &mut out, n).is_none() { continue }
         if !out.iter().any(|p| obstructed(sc, Shot::Xray, p) || sc.foggy(&p.1, p.0)) { return Some(out) }
     }
     None
 }
 
-/// `p`, on the way from `a` to `b`, but never inside a wall, where the picture is black: on the side of it that is closer.
-fn beyond(walls: &Walls, a: &V3, b: &V3, p: V3) -> V3 {
-    const THICK: f64 = 240.0; // units: what is farther apart than this is two walls with a room between
-    const OFF: f64 = 8.0; // from the wall
-    let (all, at) = (dist(a, b), dist(a, &p));
-    let hits: Vec<f64> = walls.hits(a, b).into_iter().map(|t| t * all).collect();
-    let (mut from, mut to) = (at, at);
-    for w in hits.windows(2).filter(|w| w[1] - w[0] < THICK) {
-        if w[0] - OFF < to && w[1] + OFF > from { (from, to) = (from.min(w[0] - OFF), to.max(w[1] + OFF)) }
+/// Check segments, not just frames: two valid positions can be on opposite sides of a wall.
+fn through_opening(walls: &Walls, out: &mut [Point], n: usize) -> Option<()> {
+    let clear = |path: &[Point]| path.windows(2).all(|p| walls.clear(&p[0].1, &p[1].1));
+    if clear(out) { return Some(()) }
+    let last = out.len() - 1;
+    let from = last - n;
+    let route = walls::passage(walls, out[from].1, out[last].1, n + 1)?;
+    for i in 1..n {
+        let t = ease(i as f64 / n as f64) * n as f64;
+        let j = (t as usize).min(n - 1);
+        out[from + i].1 = lerp(route[j], route[j+1], t - j as f64);
     }
-    if from == to { return p }
-    lerp(*a, *b, (if at - from < to - at { from } else { to } / all).clamp(0.0, 1.0))
+    clear(out).then_some(())
 }
 
 fn orbit(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
@@ -678,13 +675,14 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_is_never_inside_a_wall() {
-        let side = |x: f64| wall([x, -500.0, 0.0], [x, 500.0, 0.0], [x, 500.0, 300.0], [x, -500.0, 300.0]);
-        let walls = Walls([side(200.0), side(260.0), side(900.0)].concat());
-        let (a, b) = ([0.0, 0.0, 64.0], [1000.0, 0.0, 64.0]);
-        for (x, to) in [(100.0, 100.0), (210.0, 192.0), (250.0, 268.0), (600.0, 600.0)] {
-            assert!((beyond(&walls, &a, &b, [x, 0.0, 64.0])[0] - to).abs() < 1e-6, "{x}");
-        }
+    fn the_camera_takes_the_door_instead_of_jumping_the_wall() {
+        let side = |a, b| wall([200.0, a, -500.0], [200.0, b, -500.0], [200.0, b, 1000.0], [200.0, a, 1000.0]);
+        let walls = Walls([side(-1500.0, 80.0), side(190.0, 1500.0)].concat());
+        let mut path: Vec<Point> = (0..=100).map(|i| (i, [4.0*i as f64, 0.0, 64.0], [0.0; 2], FOV)).collect();
+        through_opening(&walls, &mut path, 100).unwrap();
+        assert!(path.windows(2).all(|p| walls.clear(&p[0].1, &p[1].1) && dist(&p[0].1, &p[1].1) < 12.0));
+        assert!(path.iter().any(|p| (p.1[0] - 200.0).abs() < 6.0 && (80.0..190.0).contains(&p.1[1])));
+        assert_eq!(path[100].1, [400.0, 0.0, 64.0]);
     }
 
     #[test]

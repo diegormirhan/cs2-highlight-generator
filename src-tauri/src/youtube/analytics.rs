@@ -59,19 +59,35 @@ pub fn dashboard(days: u32, video: &str) -> Res<Value> {
     let channel = &mine["items"][0];
     let id = channel["id"].as_str().ok_or_else(no_channel)?;
     let query = |params: &str| get(&key, &format!("https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==MINE&startDate={start}&endDate={end}&{params}"));
-    let metrics = "views,estimatedMinutesWatched,averageViewPercentage,likes,comments,subscribersGained,subscribersLost";
+    let metrics = "views,estimatedMinutesWatched,averageViewPercentage,likes,comments,subscribersGained,subscribersLost,averageViewDuration,shares,engagedViews";
     let total = query(&format!("metrics={metrics}{filter}"));
     let daily = query(&format!("dimensions=day&metrics=views&sort=day{filter}"));
     let top = query("dimensions=video&metrics=views,averageViewPercentage&sort=-views&maxResults=50");
     let retention = if video.is_empty() { None } else {
         Some(query(&format!("dimensions=elapsedVideoTimeRatio&metrics=audienceWatchRatio{filter}")))
     };
+    // Independent breakdowns can be withheld separately by YouTube.
+    let breakdown = |dimension: &str, metric: &str| {
+        query(&format!("dimensions={dimension}&metrics={metric}&sort=-{metric}{filter}"))
+            .ok().and_then(|v| v["rows"].as_array().cloned()).unwrap_or_default()
+    };
+    let (traffic, devices, formats, audience) = std::thread::scope(|scope| {
+        let traffic = scope.spawn(|| breakdown("insightTrafficSourceType", "views"));
+        let devices = scope.spawn(|| breakdown("deviceType", "estimatedMinutesWatched"));
+        let formats = scope.spawn(|| breakdown("creatorContentType", "views"));
+        let audience = breakdown("subscribedStatus", "estimatedMinutesWatched");
+        (traffic.join().unwrap(), devices.join().unwrap(), formats.join().unwrap(), audience)
+    });
     let mut titles = BTreeMap::new();
+    let mut uploads = vec![];
     if let Some(list) = channel["contentDetails"]["relatedPlaylists"]["uploads"].as_str() {
         if let Ok(recent) = data(&format!("playlistItems?part=snippet&playlistId={list}&maxResults=50")) {
             for item in rows(&recent["items"]) {
                 let sn = &item["snippet"];
-                if let Some(v) = sn["resourceId"]["videoId"].as_str() { titles.insert(v.to_string(), sn["title"].clone()); }
+                if let Some(v) = sn["resourceId"]["videoId"].as_str().filter(|v| valid(v)) {
+                    uploads.push(v.to_string());
+                    titles.insert(v.to_string(), sn["title"].clone());
+                }
             }
         }
     }
@@ -84,12 +100,14 @@ pub fn dashboard(days: u32, video: &str) -> Res<Value> {
             }
         }
     }
-    // Older upload grants still have the public counters, even before Analytics is authorized.
+    // Data API counters include recent uploads still missing from the daily reports.
     let mut lifetime = vec![];
-    if total.is_err() && !titles.is_empty() {
-        let ids = titles.keys().filter(|v| valid(v)).take(50).cloned().collect::<Vec<_>>().join(",");
+    if !video.is_empty() { uploads = vec![video.to_string()] }
+    if !uploads.is_empty() {
+        let ids = uploads.join(",");
         if let Ok(stats) = data(&format!("videos?part=statistics&id={ids}")) {
-            for item in rows(&stats["items"]) {
+            for v in &uploads {
+                let Some(item) = rows(&stats["items"]).iter().find(|i| i["id"] == *v) else { continue };
                 let s = &item["statistics"];
                 lifetime.push(json!([item["id"], s["viewCount"], s["likeCount"], s["commentCount"]]));
             }
@@ -103,12 +121,51 @@ pub fn dashboard(days: u32, video: &str) -> Res<Value> {
     }).collect::<Vec<_>>());
     let issue = total.as_ref().err().or(daily.as_ref().err()).or(top.as_ref().err()).or_else(|| retention.as_ref()?.as_ref().err());
     Ok(json!({
+        "traffic": traffic, "devices": devices, "formats": formats, "audience": audience,
         "channelId": id, "channel": channel["snippet"]["title"], "subscribers": channel["statistics"]["subscriberCount"],
         "start": start, "end": end, "titles": titles, "lifetime": lifetime, "top": top_rows, "comments": comments,
         "total": total.as_ref().ok().and_then(|v| rows(&v["rows"]).first()), "issue": issue,
         "daily": daily.as_ref().ok().map(|v| rows(&v["rows"])).unwrap_or_default(),
         "retention": retention.as_ref().and_then(|r| r.as_ref().ok()).map(|v| rows(&v["rows"])).unwrap_or_default()
     }))
+}
+
+/// Studio shares the app's YouTube sign-in. Only read the requested channel or video.
+pub fn studio(handle: AppHandle, channel: String, video: String, days: u32, page: String) -> Res<Value> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    let target = if valid(&video) { format!("video/{video}") }
+        else if video.is_empty() && channel.starts_with("UC") && channel.len() == 24 && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { format!("channel/{channel}") }
+        else { return Err(no_channel()) };
+    let tab = match page.as_str() {
+        "comments" if video.is_empty() => "comments/inbox".to_string(),
+        "comments" => "comments".to_string(),
+        "hours" => "analytics/tab-overview/period-default".to_string(),
+        "reach" => {
+            let content = if video.is_empty() { "content" } else { "reach_viewers" };
+            format!("analytics/tab-{content}/period-{}_days", days.clamp(1, 90))
+        }
+        _ => return Err(no_channel()),
+    };
+    let url = format!("https://studio.youtube.com/{target}/{tab}").parse().map_err(err)?;
+    let label = format!("studio-{}", random()?);
+    let w = WebviewWindowBuilder::new(&handle, label, WebviewUrl::External(url))
+        .inner_size(1380.0, 960.0).visible(false).focused(false).skip_taskbar(true).build().map_err(err)?;
+    let script = include_str!("studio.js").replace("TARGET", &target);
+    let mut result = Value::Null;
+    for _ in 0..24 {
+        std::thread::sleep(Duration::from_millis(500));
+        let Ok(url) = w.url() else { break };
+        if url.host_str() == Some("accounts.google.com") { result = json!({"login":true}); break }
+        if url.host_str() != Some("studio.youtube.com") { continue }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if w.eval_with_callback(&script, move |reply| drop(tx.send(reply))).is_err() { break }
+        if let Ok(reply) = rx.recv_timeout(Duration::from_secs(2)) {
+            result = serde_json::from_str(&reply).unwrap_or_default();
+            if result.is_object() { break }
+        }
+    }
+    let _ = w.destroy();
+    Ok(result)
 }
 
 const REPORTING: &str = "https://youtubereporting.googleapis.com/v1/jobs";
@@ -191,8 +248,14 @@ mod tests {
         assert!(data["channel"].is_string());
         eprintln!("videos: {}, comments available: {}, analytics: {}", data["titles"].as_object().unwrap().len(), data["comments"].is_array(), data["issue"].is_null());
         eprintln!("period available: {}, daily rows: {}", data["total"].is_array(), rows(&data["daily"]).len());
+        for field in ["traffic", "devices", "formats", "audience", "lifetime"] {
+            eprintln!("{field}: {}", rows(&data[field]).len());
+        }
         if let Some(id) = data["top"][0][0].as_str() {
             let single = dashboard(7, id).unwrap();
+            for field in ["traffic", "devices", "formats", "audience", "lifetime"] {
+                eprintln!("video {field}: {}", rows(&single[field]).len());
+            }
             eprintln!("video comments available: {}, retention: {}", single["comments"].is_array(), rows(&single["retention"]).len());
         }
         eprintln!("reach: {}", reach(28, false).map_or("unavailable".into(), |v| v["state"].to_string()));

@@ -57,7 +57,8 @@ export type Dashboard = {
   channelId: string; channel: string; subscribers: string | null; start: string; end: string; issue: string | null;
   lifetime: [string, string | null, string | null, string | null][];
   titles: Record<string, string>; top: [string, number, number][]; daily: [string, number][]; retention: [number, number][];
-  total: [number, number, number, number, number, number, number] | null;
+  traffic: [string, number][]; devices: [string, number][]; formats: [string, number][]; audience: [string, number][];
+  total: [number, number, number, number, number, number, number, number, number, number] | null;
   comments: { video: string; author: string; text: string; at: string }[] | null;
 };
 export type Reach = { state: "off" | "pending" } | { state: "ready"; totals: Record<string, [number, number]>; days: number };
@@ -173,6 +174,7 @@ export const api = {
   youtubeSignOut: () => invoke<void>("youtube_sign_out"),
   publish: (entry: Entry, privacy: string, kids: boolean) => invoke<void>("publish", { entry, privacy, kids }),
   stopPublishing: () => invoke<void>("stop_publishing"),
+  studio: (channel: string, video: string, days: number, page: string) => invoke<{ login?: boolean; hours?: string; impressions?: string; ctr?: string; days?: number; comments?: Dashboard["comments"] } | null>("youtube_studio", { channel, video, days, page }),
   dashboard: (days: number, video: string) => invoke<Dashboard>("youtube_dashboard", { days, video }),
   reach: (days: number, enable = false) => invoke<Reach>("youtube_reach", { days, enable }),
   visit: (video: string, studio = false) => invoke<void>("youtube_visit", { video, studio }),

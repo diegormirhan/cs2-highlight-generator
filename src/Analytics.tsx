@@ -8,6 +8,32 @@ import { Button, Segmented, Select, useTry } from "./ui";
 const number = (n?: number) => n == null ? "—" : n.toLocaleString(locale, { maximumFractionDigits: 1 });
 const date = (s: string) => new Date(s + "T12:00").toLocaleDateString(locale, { day: "numeric", month: "short" });
 
+const categories: Record<string, string> = {
+  YT_SEARCH: tr("YouTube search", "Pesquisa do YouTube"), YT_CHANNEL: tr("Channel pages", "Páginas do canal"),
+  RELATED_VIDEO: tr("Suggested videos", "Vídeos sugeridos"), SHORTS: tr("Shorts feed", "Feed dos Shorts"),
+  EXT_URL: tr("External", "Externo"), NO_LINK_OTHER: tr("Direct or unknown", "Direto ou desconhecido"),
+  YT_OTHER_PAGE: tr("Other YouTube features", "Outros recursos do YouTube"), SUBSCRIBER: tr("Browse features", "Recursos de navegação"),
+  MOBILE: tr("Mobile phone", "Celular"), DESKTOP: tr("Computer", "Computador"), TV: "TV", TABLET: "Tablet",
+  VIDEO_ON_DEMAND: tr("Videos", "Vídeos"), LIVE_STREAM: tr("Live streams", "Transmissões ao vivo"),
+  SUBSCRIBED: tr("Subscribed", "Inscritos"), UNSUBSCRIBED: tr("Not subscribed", "Não inscritos"),
+};
+
+function Breakdown({ title, rows, time = false }: { title: string; rows: [string, number][]; time?: boolean }) {
+  const total = rows.reduce((sum, r) => sum + r[1], 0);
+  return <section className="panel">
+    <h2>{title}</h2>
+    <small>{time ? tr("Watch time (h)", "Tempo assistido (h)") : tr("Views", "Visualizações")}</small>
+    {!total ? <p>{tr("Not enough data yet.", "Ainda sem dados suficientes.")}</p> : rows.map(([key, value]) => {
+      const pct = 100 * value / total;
+      const label = key === "SHORTS" && rows.some(r => r[0] === "VIDEO_ON_DEMAND") ? "Shorts" : categories[key] || key.replaceAll("_", " ");
+      return <div className="yt-bar" key={key}>
+        <div className="yt-heading"><span>{label}</span><span>{number(time ? value / 60 : value)} · <strong>{number(pct)}%</strong></span></div>
+        <div><div style={{ width: pct + "%" }} /></div>
+      </div>;
+    })}
+  </section>;
+}
+
 function Trend({ data, retention = false }: { data: Dashboard; retention?: boolean }) {
   const [at, setAt] = useState<number | null>(null);
   const values = retention ? data.retention.map((r) => r[1] * 100) : data.daily.map((r) => r[1]);
@@ -82,12 +108,36 @@ export function Analytics({ settings }: { settings: () => void }) {
     if (account?.channel) api.reach(days).then((r) => live && setReach(r), (e) => live && setReachError(String(e)));
     return () => { live = false; };
   }, [account?.channel, days, revision]);
+  const [extra, setExtra] = useState<NonNullable<Awaited<ReturnType<typeof api.studio>>>>({});
+  const [reading, setReading] = useState(false);
+  const impressions = reach?.state === "ready" ? reach.totals[video || "all"] : undefined;
+  const needReach = !impressions && !!(reach || reachError);
+  useEffect(() => {
+    let live = true;
+    setExtra({});
+    if (!data || (!reach && !reachError) || studioPath !== null) { setReading(false); return; }
+    setReading(true);
+    const pages = [...(needReach ? ["reach"] : []), ...(!data.comments ? ["comments"] : []), "hours"];
+    const read = async () => {
+      for (const page of pages) {
+        const result = await api.studio(data.channelId, video, days, page).catch(() => null);
+        if (!live) return;
+        if (result) setExtra(old => ({ ...old, ...result }));
+        if (result?.login) break;
+      }
+      setReading(false);
+    };
+    void read();
+    return () => { live = false; };
+  }, [data, reach, reachError, studioPath]);
   const signIn = () => attempt(async () => {
     setBusy(true);
     try { await api.youtubeSignIn(); setVideo(""); refresh((v) => v + 1); } finally { setBusy(false); }
   });
   const t = data?.total;
-  const impressions = reach?.state === "ready" ? reach.totals[video || "all"] : undefined;
+  const comments = data?.comments ?? extra.comments;
+  const fromStudio = needReach && extra.days === days && extra.impressions && extra.ctr;
+  const through = data?.daily.at(-1)?.[0];
   const metrics = [
     [tr("Views", "Visualizações"), number(t?.[0])],
     [tr("Watch time (h)", "Tempo assistido (h)"), t ? number(t[1] / 60) : "—"],
@@ -95,8 +145,12 @@ export function Analytics({ settings }: { settings: () => void }) {
     [tr("Net subscribers", "Saldo de inscritos"), t ? number(t[5] - t[6]) : "—"],
     [tr("Likes", "Curtidas"), number(t?.[3])],
     [tr("Comments", "Comentários"), number(t?.[4])],
-    [tr("Impressions", "Impressões"), number(impressions?.[0])],
-    [tr("Click-through rate", "Taxa de cliques"), impressions?.[0] ? number(100 * impressions[1] / impressions[0]) + "%" : "—"],
+    [tr("Impressions", "Impressões"), fromStudio ? extra.impressions! : number(impressions?.[0])],
+    [tr("Click-through rate", "Taxa de cliques"), fromStudio ? extra.ctr! : impressions?.[0] ? number(100 * impressions[1] / impressions[0]) + "%" : "—"],
+    [tr("Average view duration", "Duração média"), t?.[7] != null ? Math.floor(t[7] / 60) + ":" + String(Math.floor(t[7] % 60)).padStart(2, "0") : "—"],
+    [tr("Engaged views", "Visualizações engajadas"), number(t?.[9])],
+    [tr("Shares", "Compartilhamentos"), number(t?.[8])],
+    [tr("Subscribers gained / lost", "Inscritos ganhos / perdidos"), t ? "+" + number(t[5]) + " / −" + number(t[6]) : "—"],
   ];
   if (studioPath !== null) return <Studio video={video} path={studioPath} back={() => setStudio(null)} />;
   const target = video ? `video/${video}/` : data?.channelId ? `channel/${data.channelId}/` : "";
@@ -126,16 +180,13 @@ export function Analytics({ settings }: { settings: () => void }) {
         {video && <Button look="plain" onClick={() => attempt(() => api.visit(video))}>{tr("Watch on YouTube", "Ver no YouTube")}</Button>}
         <small>{date(data.start)} – {date(data.end)}</small>
       </div>
-      {!!data.lifetime?.length && <section className="panel">
-        <h2>{tr("Recent videos · lifetime totals", "Vídeos recentes · totais desde a publicação")}</h2>
-        {data.lifetime.filter(([id]) => !video || id === video).map(([id, views, likes, comments]) =>
-          <button className="yt-heading" key={id} onClick={() => setVideo(id)}>
-            <span className="ellipsis">{data.titles[id]}</span>
-            <small>{[views, likes, comments].map((v, i) => v == null ? null : number(Number(v)) + " " + metrics[[0, 4, 5][i]][0]).filter(Boolean).join(" · ")}</small>
-          </button>)}
-      </section>}
+      {through && through < data.end && <p>{tr("YouTube has processed daily views through", "O YouTube processou as visualizações diárias até")} {date(through)}.</p>}
+      {extra.hours && <p>{tr("Views in the last 48 hours", "Visualizações nas últimas 48 horas")} · <strong>{extra.hours}</strong></p>}
       {(!data.issue || t || impressions) && <div className="yt-metrics">{metrics.map(([label, value]) => <div className="panel" key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>}
-      {reachError ? <p>{reachError} <Button look="plain" onClick={() => setStudio(target + (video ? "analytics/tab-reach_viewers/period-default" : "analytics/tab-content/period-default"))}>{tr("View reach in Studio", "Ver alcance no Studio")}</Button></p>
+      {reading && <p role="status">{tr("Checking YouTube Studio…", "Consultando o YouTube Studio…")}</p>}
+      {extra.login && <p>{tr("Sign in to Studio in this app to load the missing data.", "Entre no Studio neste app para carregar os dados faltantes.")} {studio}</p>}
+      {fromStudio ? <p>{tr("Impressions and click-through rate from Studio", "Impressões e taxa de cliques do Studio")} · {days} {tr("days", "dias")}</p>
+        : reachError ? <p>{!reading && !extra.login && reachError} <Button look="plain" onClick={() => setStudio(target + (video ? "analytics/tab-reach_viewers/period-default" : "analytics/tab-content/period-default"))}>{tr("View reach in Studio", "Ver alcance no Studio")}</Button></p>
         : reach?.state === "off" ? <Button disabled={busy} onClick={() => attempt(async () => {
           setBusy(true);
           try { await api.reach(days, true); refresh((v) => v + 1); } finally { setBusy(false); }
@@ -152,10 +203,24 @@ export function Analytics({ settings }: { settings: () => void }) {
           </button>)}
         </section>}
       </div>}
+      <div className="yt-pair">
+        <Breakdown title={tr("How viewers find your content", "Como encontram seu conteúdo")} rows={data.traffic ?? []} />
+        <Breakdown title={tr("Device type", "Tipo de dispositivo")} rows={data.devices ?? []} time />
+        {!video && <Breakdown title={tr("Content type", "Tipo de conteúdo")} rows={data.formats ?? []} />}
+        <Breakdown title={tr("Watch time by subscription", "Tempo assistido por inscrição")} rows={data.audience ?? []} time />
+      </div>
+      {!!data.lifetime?.length && <section className="panel">
+        <h2>{tr("Recent videos · lifetime totals", "Vídeos recentes · totais desde a publicação")}</h2>
+        {data.lifetime.slice(0, 6).filter(([id]) => !video || id === video).map(([id, views, likes, comments]) =>
+          <button className="yt-heading" key={id} onClick={() => setVideo(id)}>
+            <span className="ellipsis">{data.titles[id]}</span>
+            <small>{[views, likes, comments].map((v, i) => v == null ? null : number(Number(v)) + " " + metrics[[0, 4, 5][i]][0]).filter(Boolean).join(" · ")}</small>
+          </button>)}
+      </section>}
       <section className="panel"><h2>{tr("Latest comments", "Comentários recentes")}</h2>
-        {!data.comments ? <Button look="plain" onClick={() => setStudio(target + (video ? "comments" : "comments/inbox"))}>{tr("View comments in Studio", "Ver comentários no Studio")}</Button> : !data.comments.length ? <p>{tr("No comments yet.", "Ainda sem comentários.")}</p>
-          : data.comments.map((c, i) => <article key={i}>
-            <strong>{c.author}</strong> <small>{new Date(c.at).toLocaleDateString(locale)}</small>
+        {!comments ? <Button look="plain" onClick={() => setStudio(target + (video ? "comments" : "comments/inbox"))}>{tr("View comments in Studio", "Ver comentários no Studio")}</Button> : !comments.length ? <p>{tr("No comments yet.", "Ainda sem comentários.")}</p>
+          : comments.map((c, i) => <article key={i}>
+            <strong>{c.author}</strong> {c.at && <small>{new Date(c.at).toLocaleDateString(locale)}</small>}
             <p>{c.text}</p>
             {c.video && <button onClick={() => attempt(() => api.visit(c.video))}>{data.titles[c.video] || tr("Watch on YouTube", "Ver no YouTube")} ↗</button>}
           </article>)}

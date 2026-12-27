@@ -682,6 +682,11 @@ fn stop_publishing(state: State<youtube::Youtube>) {
 }
 
 #[tauri::command(async)]
+fn youtube_studio(handle: AppHandle, channel: String, video: String, days: u32, page: String) -> Res<Value> {
+    youtube::studio(handle, channel, video, days, page)
+}
+
+#[tauri::command(async)]
 fn youtube_dashboard(days: u32, video: String) -> Res<Value> {
     youtube::dashboard(days, &video)
 }
@@ -884,7 +889,7 @@ pub fn main() {
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
-            open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_dashboard, youtube_reach, youtube_visit, link_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
+            open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_studio, youtube_dashboard, youtube_reach, youtube_visit, link_youtube, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])
         .run(tauri::generate_context!())
         .expect("could not open the window");

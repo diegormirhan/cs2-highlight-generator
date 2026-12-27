@@ -484,7 +484,7 @@ pub fn open(state: &Youtube) -> Res<()> {
 }
 
 mod analytics;
-pub use analytics::{dashboard, reach, video_id, visit};
+pub use analytics::{dashboard, reach, studio, video_id, visit};
 
 #[cfg(test)]
 mod tests {
