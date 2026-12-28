@@ -29,7 +29,7 @@ import { locale, tr } from "./i18n";
 type Offer = { version: string; state?: "downloading" | "waiting" | "installing" | "failed"; percent?: number };
 const OFFER = {
   downloading: tr("Downloading. You can go on using the app.", "Baixando. Você pode continuar usando o app."),
-  waiting: tr("Downloaded. It installs once there is no recording, no download and CS2 is closed.", "Baixada. Ela instala quando não houver gravação, download nem CS2 aberto."),
+  waiting: tr("Downloaded. Waiting for video creation, downloads and uploads to finish. CS2 can stay open.", "Baixada. Aguardando a geração de vídeos, downloads e envios terminarem. O CS2 pode ficar aberto."),
   installing: tr("Installing. The app closes and opens again by itself.", "Instalando. O app fecha e abre de novo sozinho."),
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };

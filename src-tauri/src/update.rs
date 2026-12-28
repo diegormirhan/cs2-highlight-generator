@@ -1,7 +1,7 @@
 //! Updates the app: the page asks for a newer version in the Releases of the project on GitHub when it opens, and only if
-//! the person accepts this downloads its installer, checks it and installs it, once nothing is being made and CS2 is closed.
+//! the person accepts this downloads its installer, checks it and installs it, once the app is idle.
 use crate::config::{app_dir, base, err, Res};
-use crate::{clips, downloads, log, tools, win, youtube, App};
+use crate::{clips, downloads, log, tools, youtube, App};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -55,6 +55,11 @@ pub fn start(handle: AppHandle) {
     });
 }
 
+// A demo recording owns busy. A game opened by the player does not.
+fn reserve_install(busy: &AtomicBool, downloading: bool, uploading: bool) -> bool {
+    !downloading && !uploading && !busy.swap(true, Relaxed)
+}
+
 fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     let (version, release) = find()?.ok_or("there is no newer version.")?;
     let dir = app_dir().join("updates");
@@ -66,7 +71,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     }
     let app = handle.state::<App>();
     let mut told = false;
-    while win::is_running("cs2.exe") || handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
+    while !reserve_install(&app.busy, handle.state::<downloads::Downloads>().working(), handle.state::<youtube::Youtube>().working()) {
         if !std::mem::replace(&mut told, true) {
             say("waiting", 0);
         }
@@ -75,6 +80,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     say("installing", 0); // `busy` stays on: nothing new starts
     std::thread::sleep(Duration::from_secs(4)); // to be read, and for what was just typed to be saved
     handle.state::<clips::Clips>().finish();
+    handle.state::<crate::replay::Preview>().stop();
     handle.state::<crate::replay::Replay>().finish();
     if let Err(e) = install(&setup, &base(), &dir.join("install.log")) {
         app.busy.store(false, Relaxed);
@@ -88,7 +94,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
 fn install(setup: &Path, to: &Path, log: &Path) -> Res<()> {
     use std::os::windows::process::CommandExt;
     std::process::Command::new(setup)
-        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/MERGETASKS=!desktopicon"])
+        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/MERGETASKS=!desktopicon"])
         .raw_arg(format!("\"/DIR={}\" \"/LOG={}\"", to.display(), log.display()))
         .spawn().map(drop).map_err(|e| format!("could not open the installer: {e}"))
 }
@@ -96,6 +102,17 @@ fn install(setup: &Path, to: &Path, log: &Path) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_waits_only_for_app_work() {
+        let busy = AtomicBool::new(false);
+        assert!(!reserve_install(&busy, true, false));
+        assert!(!reserve_install(&busy, false, true));
+        assert!(!busy.load(Relaxed));
+        assert!(reserve_install(&busy, false, false));
+        assert!(busy.load(Relaxed));
+        assert!(!reserve_install(&busy, false, false));
+    }
 
     #[test]
     fn only_a_higher_version_is_newer() {
