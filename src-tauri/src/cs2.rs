@@ -397,7 +397,7 @@ impl<'a> Session<'a> {
         for (name, filter) in [("hl", String::new()), ("hlblur", format!("-vf tmix=frames={SHUTTER},framestep={BLUR} "))] {
             me.con.send(&format!("mirv_streams settings remove {name}"));
             me.con.send(&format!(
-                "mirv_streams settings add ffmpeg {name} \"{filter}{} {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
+                "mirv_streams settings add ffmpeg {name} \"{filter}{} -video_track_timescale 90000 {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
                 encoder_args(encoder, &s.bitrate, true).join(" ")
             ));
         }
@@ -614,10 +614,10 @@ impl<'a> Session<'a> {
     /// hands over to my first person where it ends.
     #[cfg(test)]
     pub fn record(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>) -> Res<bool> {
-        self.record_wet(job, out, points, "", &|_| {})
+        self.record_wet(job, out, points, "", &[], &|_| {})
     }
 
-    pub fn record_wet(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>, wet: &str, progress: &dyn Fn(f64)) -> Res<bool> {
+    pub fn record_wet(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>, wet: &str, windows: &[(i32, i32)], progress: &dyn Fn(f64)) -> Res<bool> {
         if std::mem::replace(&mut self.dirty, job.stop >= job.round_end) {
             // Seeking leaves it there; seeing a round start takes it away.
             self.con.send("demo_pause");
@@ -661,8 +661,22 @@ impl<'a> Session<'a> {
         }
         self.con.send(&format!("mirv_streams record name \"{}\"", take.display()));
         self.con.send("mirv_streams record startMovieWav 1");
-        // slow motion needs twice the frames, and a replay as many times as it is slowed
-        self.con.send(&format!("host_framerate {}", self.fps * if job.slow { 2 } else { job.rate() } * if self.blur { BLUR } else { 1 }));
+        // CS2 locks host_framerate at movie start. Restart capture on the same
+        // demo tick without seeking or interrupting playback.
+        let base = self.fps * job.rate() * if self.blur { BLUR } else { 1 };
+        let mut parts = 1;
+        let mut first = base;
+        for &(a, b) in windows {
+            for (tick, fps) in [(a, base * 2), (b, base)] {
+                if tick == job.start { first = fps; continue }
+                if tick >= job.stop { continue }
+                for cmd in ["mirv_streams record end".into(), format!("host_framerate {fps}"), "mirv_streams record start".into()] {
+                    self.con.send(&format!("mirv_cmd addAtTick {tick} {cmd}"));
+                }
+                parts += 1;
+            }
+        }
+        self.con.send(&format!("host_framerate {first}"));
         self.con.send(&format!("mirv_streams record screen settings {}", if self.blur { "hlblur" } else { "hl" }));
         if self.focus {
             FOCUS.iter().for_each(|c| self.con.send(c));
@@ -672,10 +686,11 @@ impl<'a> Session<'a> {
             self.con.send("mirv_streams settings remove hlmatte");
             // CS2 truncates long console commands. Append the exposure intervals in small parts.
             self.con.send("mirv_streams settings add ffmpeg hlmatte \"-vf scale=iw/2:ih/2:flags=fast_bilinear,format=gray,lut=y='if(gt(val,26),235,62)',drawbox=t=fill:color=black:enable='not(\"");
-            for part in wet.as_bytes().chunks(150) {
+            let exposure = if parts == 1 { wet } else { "1" };
+            for part in exposure.as_bytes().chunks(150) {
                 self.con.send(&format!("mirv_streams settings edit hlmatte options+ \"{}\"", std::str::from_utf8(part).unwrap()));
             }
-            self.con.send("mirv_streams settings edit hlmatte options+ \")' -c:v libx264 -preset ultrafast -crf 12 {QUOTE}{AFX_STREAM_PATH}/mask.mp4{QUOTE}\"");
+            self.con.send("mirv_streams settings edit hlmatte options+ \")' -c:v libx264 -preset ultrafast -crf 12 -video_track_timescale 90000 {QUOTE}{AFX_STREAM_PATH}/mask.mp4{QUOTE}\"");
             for c in ["mirv_streams add viewModelMatte hlwet", "mirv_streams edit hlwet settings hlmatte", "mirv_streams edit hlwet record 1"] {
                 self.con.send(c);
             }
@@ -714,7 +729,10 @@ impl<'a> Session<'a> {
         }
         if !wet.is_empty() { self.con.send("mirv_streams remove hlwet"); }
         let done = done?;
-        let files = finalized(&take, if wet.is_empty() { 1 } else { 2 }, true);
+        let files = finalized(&take, parts * if wet.is_empty() { 1 } else { 2 }, true);
+        if parts > 1 && done {
+            return join_parts(&self.ffmpeg, &take, out, parts, job.seconds(), job.stop < job.end, wet, &self.con.cancel);
+        }
         let find = |end: &str| {
             files.iter().find(|f| f.to_string_lossy().ends_with(end) && f.metadata().is_ok_and(|m| m.len() > 0))
         };
@@ -744,6 +762,44 @@ impl<'a> Session<'a> {
         }
         Ok(ok)
     }
+}
+
+// The MP4s share a time base even when their frame rates differ. Keep their
+// timestamps and concatenate PCM before encoding audio once.
+fn join_parts(ffmpeg: &Path, take: &Path, out: &Path, count: usize, seconds: f64, pad: bool, wet: &str, cancel: &AtomicBool) -> Res<bool> {
+    // FFmpeg can exit successfully on a missing tail. Never cache a partial clip.
+    for i in 0..count {
+        let dir = take.join(format!("take{i:04}"));
+        let ready = |file: &str| dir.join(file).metadata().is_ok_and(|m| m.len() > 0);
+        if !ready("video.mp4") || !ready("audio.wav") || (!wet.is_empty() && !ready("mask.mp4")) { return Ok(false) }
+    }
+    let list = |file: &str| -> Res<Vec<String>> {
+        let path = take.join(format!("{file}.ffconcat"));
+        let lines = (0..count).map(|n| format!("file take{n:04}/{file}\n")).collect::<String>();
+        fs::write(&path, lines).map_err(err)?;
+        Ok(args!["-f", "concat", "-i", path.display()])
+    };
+    let mut args = args!["-loglevel", "error", "-y"];
+    args.extend(list("video.mp4")?);
+    args.extend(list("audio.wav")?);
+    args.extend(args!["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-t", seconds]);
+    if pad {
+        args.extend(args!["-vf", "tpad=stop=-1:stop_mode=clone", "-fps_mode", "vfr"]);
+        args.extend(encoder_args("libx264", "", true));
+    } else {
+        args.extend(args!["-c:v", "copy"]);
+    }
+    args.push(out.display().to_string());
+    let run = |args: &[String]| crate::post::run(ffmpeg, args, cancel).map(|r| r.0);
+    if !run(&args)? { return Ok(false) }
+    if !wet.is_empty() {
+        let mut mask = args!["-loglevel", "error", "-y"];
+        mask.extend(list("mask.mp4")?);
+        mask.extend(args!["-vf", format!("drawbox=t=fill:color=black:enable='not({wet})'"), "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-f", "mp4", out.with_extension("wet").display()]);
+        if !run(&mask)? { return Ok(false) }
+    }
+    let _ = fs::remove_dir_all(take);
+    Ok(true)
 }
 
 /// Waits for the demo asked for after line `mark` of the console.
@@ -795,6 +851,32 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joining_normal_and_double_rate_keeps_the_audio_clock() {
+        let Ok(ffmpeg) = Settings::default().ffmpeg_path() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let take = root.path().join("parts");
+        let cancel = AtomicBool::new(false);
+        for (i, fps) in [60, 120, 60].into_iter().enumerate() {
+            let dir = take.join(format!("take{i:04}"));
+            fs::create_dir_all(&dir).unwrap();
+            let args = args!["-v", "error", "-f", "lavfi", "-i", format!("testsrc2=s=128x72:r={fps}:d=0.8"),
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=0.8", "-map", "0:v", "-video_track_timescale", "90000",
+                "-c:v", "libx264", "-preset", "ultrafast", dir.join("video.mp4").display(), "-map", "1:a", dir.join("audio.wav").display()];
+            assert!(crate::post::run(&ffmpeg, &args, &cancel).unwrap().0);
+            fs::copy(dir.join("video.mp4"), dir.join("mask.mp4")).unwrap();
+        }
+        let out = root.path().join("joined.mp4");
+        assert!(join_parts(&ffmpeg, &take, &out, 3, 2.4, false, "between(t,0,1)", &cancel).unwrap());
+        let (duration, audio) = crate::post::probe(&ffmpeg, &out).unwrap();
+        assert!(audio && (duration - 2.4).abs() < 0.04);
+        assert!((crate::post::probe(&ffmpeg, &out.with_extension("wet")).unwrap().0 - 2.4).abs() < 0.04);
+        let args = args!["-v", "error", "-i", out.display(), "-an", "-fps_mode", "passthrough", "-f", "framemd5", "-"];
+        let result = command(&ffmpeg).args(args).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).lines().filter(|l| l.starts_with("0,")).count(), 192);
+    }
 
     #[test]
     fn recording_can_outlast_the_idle_timeout_but_not_stall() {

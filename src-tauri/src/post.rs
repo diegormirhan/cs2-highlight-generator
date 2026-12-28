@@ -240,7 +240,7 @@ impl Clip {
     }
 
     /// The used part as stretches (from, to, factor), in seconds after `self.from`.
-    fn pieces(&self) -> Vec<(f64, f64, f64)> {
+    pub(crate) fn pieces(&self) -> Vec<(f64, f64, f64)> {
         let mut marks: Vec<(f64, f64, f64)> = self.bends.iter().map(|b| (b.0 - self.from, b.1 - self.from, b.2)).collect();
         marks.extend(self.slow.map(|k| slow_part(self, k)).map(|(a, b)| (a, b, 2.0)));
         marks.extend(freeze_part(self).map(|(a, b)| (a, b, 1.0 + FREEZE / STILL)));

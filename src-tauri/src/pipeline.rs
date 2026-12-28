@@ -74,6 +74,25 @@ pub fn made(output_dir: &Path) -> (HashSet<String>, Vec<(String, String)>) {
     (demos, folders)
 }
 
+/// Double sampling only where the edit will show half speed. Replays have their own rate.
+fn capture_windows(clip: &Clip, start: i32, stop: i32) -> Vec<(i32, i32)> {
+    if clip.pace() != 1.0 { return vec![] }
+    let mut ranges: Vec<(i32, i32)> = vec![];
+    for (a, b, speed) in clip.pieces() {
+        if speed != 2.0 { continue }
+        let tick = |s: f64| (s + clip.from) * TICKRATE as f64;
+        let a = (start + tick(a).floor() as i32).max(start);
+        let b = (start + tick(b).ceil() as i32).min(stop);
+        if a >= b { continue }
+        if let Some(last) = ranges.last_mut().filter(|last| last.1 >= a) {
+            last.1 = last.1.max(b);
+        } else {
+            ranges.push((a, b));
+        }
+    }
+    ranges
+}
+
 /// A clip from a previous run is reused only if it is readable and has the planned length.
 fn reusable(ffmpeg: &Path, path: &Path, seconds: f64) -> bool {
     path.is_file() && post::probe(ffmpeg, path).is_ok_and(|(d, _)| (d - seconds).abs() < 1.0)
@@ -507,6 +526,12 @@ pub fn run(
         plan.replay.retain(|j| j.cine == Some(Big::Enemy)); // the others need the free camera of HLAE
         plan.short.clear();
     } else {
+        // A take made without the extra frames cannot be reused for slow motion later.
+        for j in plan.me.iter_mut().chain(&mut plan.short) {
+            if j.slow && (!s.slowmo || j.freeze.is_some()) {
+                j.name.push_str("_normal");
+            }
+        }
         settle(&mut plan, &roots);
         plan.beside = plan.me.iter().filter(|j| j.split).map(|j| beside(info, j)).collect(); // now that the ticks of mine are settled
     }
@@ -643,7 +668,9 @@ pub fn run(
                 }
             }
             let wet = exposure.get(n).filter(|_| played != *demo).map_or("", String::as_str);
-            if !session.record_wet(j, &path, camera.as_deref(), wet, &|part| progress(done as f64 + part, total))? {
+            let clip = whole(&roots, s, j, 1.0);
+            let windows = capture_windows(&clip, j.start, j.stop);
+            if !session.record_wet(j, &path, camera.as_deref(), wet, &windows, &|part| progress(done as f64 + part, total))? {
                 let _ = std::fs::remove_file(&path);
                 say(&t!("Warning: clip {} failed.", "Aviso: o clipe {} falhou.", j.name));
                 failed.push(j.name.clone());
@@ -814,7 +841,7 @@ fn source(s: &Settings, folder: &Path, meta: &library::Meta, replays: &[PathBuf]
 /// Points each job to the newest clip recorded of it, with any skins, and drops the others. `cine`: the ones with this
 /// camera, or the ones without any. `probe`: seconds of a clip.
 fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, cine: Option<Big>, probe: &dyn Fn(&Path) -> Option<f64>) -> Vec<Job> {
-    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(_(\d+)-(\d+)){}\.mp4$", plan::TAKES, cine.map_or("?".into(), |b| format!("_{}", b.tag())));
+    let kind = format!(r"^({})(_s[0-9a-f]{{4}})?(?:_normal)?(_(\d+)-(\d+)){}\.mp4$", plan::TAKES, cine.map_or("?".into(), |b| format!("_{}", b.tag())));
     let kind = regex::Regex::new(&kind).unwrap();
     jobs.into_iter().filter_map(|mut j| {
         let l = j.local();
@@ -1064,6 +1091,20 @@ pub fn report(p: &Plan, s: &Settings, m: &Music) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_round_doubles_only_the_slow_moments() {
+        let mut c = Clip { to: 106.0, kills: vec![30.0, 100.0], slow: Some(100.0), ..Default::default() };
+        let windows = |clip: &Clip| capture_windows(clip, 1000, 7803);
+        assert_eq!(windows(&c), [(7387, 7439)]);
+        c.card = Some((12.0, 4));
+        assert_eq!(windows(&c).len(), 2);
+        c.slow = None;
+        c.card = None;
+        assert!(windows(&c).is_empty());
+        c.rate = 2;
+        assert!(windows(&c).is_empty());
+    }
     use crate::plan::tests::synthetic;
 
     /// One scene of each camera (of the dive two: under the sky and under a roof) with the real CS2, hidden, from the local demo that has the most of them (or the one of DEMO):
