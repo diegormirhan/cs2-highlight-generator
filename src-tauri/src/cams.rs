@@ -98,7 +98,7 @@ fn compact(big: Big, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
     let ticks: Vec<_> = (start.max(k - before)..=end).collect();
     if ticks.len() < 2 { return None }
     if big == Big::Bullet { return projectile(sc, &ticks, true) }
-    let (mut cam, mut ang, mut zoom) = (vec![], vec![], vec![]);
+    let (mut ways, mut room, mut zoom) = (vec![], vec![], vec![]);
     let yaw = look(&sc.eye(k), &sc.enemy(k))[1];
     for (i, &t) in ticks.iter().enumerate() {
         let q = ease(i as f64 / (ticks.len() - 1) as f64);
@@ -109,26 +109,27 @@ fn compact(big: Big, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
             Big::Dolly => (me, flat(yaw + 180.0), 150.0 - 100.0*q, me),
             Big::Orbit => (me, flat(yaw + 110.0 + 140.0*q), 120.0, me),
             Big::Angle => (me, flat(yaw + 125.0), 130.0, lerp(me, foe, 0.25)),
-            Big::Xray => (foe, flat(yaw), 75.0, me),
+            Big::Xray => (foe, flat(yaw + 25.0), 75.0, me), // beside the line between us: not through his head
             Big::Path => (foe, flat(yaw + 65.0 + 50.0*q), 88.0, foe),
             _ => return None,
         };
-        let r = match &sp.walls {
+        room.push(match &sp.walls {
             Some(w) => w.hits(&center, &add(&center, &dir, radius)).first().map_or(radius, |h| (radius*h - 10.0).max(0.0)),
             None => sp.reach(&center, &dir, radius),
-        };
-        let pos = add(&center, &dir, r);
-        cam.push(pos);
-        ang.push(look(&pos, &target));
+        });
+        ways.push((center, dir, target));
         zoom.push(if big == Big::Dolly { 38.0 + 52.0*q } else { FOV });
     }
-    let cam = smooth(&cam, 7);
+    // Comes closer before a wall and leaves it slowly, instead of jumping there.
+    let cam: Vec<V3> = ways.iter().zip(hug(&room, 31)).map(|((c, dir, _), r)| add(c, dir, r)).collect();
+    let mut ang: Vec<_> = ways.iter().zip(&cam).map(|((_, _, target), c)| look(c, target)).collect();
     if big.opens() {
         let n = (ticks.len() / 2).max(1);
-        let mut out = land(sc, &ticks, &cam, &ang, &zoom, n, n.min(36));
+        let mut out = land(sc, &ticks, &cam, &ang, &zoom, n, if big == Big::Xray { n } else { n.min(36) });
         if matches!(big, Big::Path | Big::Xray) {
             through_opening(sp.walls.as_ref()?, &mut out, n)?;
         }
+        if out.iter().any(|p| sc.foggy(&p.1, p.0)) { return None }
         Some(out)
     } else {
         for i in 1..ang.len() { ang[i][1] = near(ang[i][1], ang[i-1][1]) }
@@ -332,18 +333,19 @@ fn obstructed(sc: &Scene, shot: Shot, p: &Point) -> bool {
     (!shot.opens() || dist(&p.1, &sc.eye(p.0)) > 60.0) && sc.blocked(&p.1, p.0)
 }
 
-/// Goes from the camera into my eyes in the last `n` ticks, still moving when it gets there, as a fall does. In the last
-/// `turn` it comes to look where I look.
+/// Goes from the camera into my eyes in the last `n` ticks, still moving when it gets there, as a fall does, but never so
+/// fast from far away that it seems to hit something. In the last `turn` it comes to look where I look.
 fn land(sc: &Scene, ticks: &[i32], cam: &[V3], ang: &[[f64; 2]], fov: &[f64], n: usize, turn: usize) -> Vec<Point> {
     let last = ticks.len() - 1;
     let mut ang = ang.to_vec();
     for j in 1..=last { ang[j][1] = near(ang[j][1], ang[j - 1][1]) }
     let me = sc.me[sc.i(ticks[last])];
     let mine = [me[3], near(me[4], ang[last][1])];
+    let end = (3.0 * n as f64 / dist(&cam[last], &sc.eye(ticks[last])).max(1.0)).min(1.5); // 3 units a tick at the most
     (0..=last).map(|j| {
         let q = |n: usize| ((j + n) as f64 - last as f64).max(0.0) / n as f64;
         let (p, a) = (q(n), ease(q(turn)));
-        (ticks[j], lerp(cam[j], sc.eye(ticks[j]), 1.5 * p * p - 0.5 * p.powi(3)), lerp(ang[j], mine, a), fov[j] + (FOV - fov[j]) * a)
+        (ticks[j], lerp(cam[j], sc.eye(ticks[j]), (3.0 - end) * p * p + (end - 2.0) * p.powi(3)), lerp(ang[j], mine, a), fov[j] + (FOV - fov[j]) * a)
     }).collect()
 }
 
@@ -392,12 +394,14 @@ fn travel(sc: &Scene, sp: &Space, ticks: &[i32]) -> Option<Vec<Point>> {
         return None; // not running, or running back and forth
     }
     let ahead = look(&a, &b)[1];
-    // Where the way beside me narrows the camera comes closer in time.
-    let (gap, dir) = [90.0, -90.0, 65.0, -65.0, 115.0, -115.0].map(|side| {
+    let mine = sc.me[sc.i(*ticks.last()?)][4];
+    // From the side that has to turn the least to look where I look at the end. Where the way beside me narrows the camera
+    // comes closer in time.
+    let (gap, dir, _) = [90.0, -90.0, 65.0, -65.0, 115.0, -115.0].map(|side| {
         let dir = flat(ahead + side);
-        (me.iter().map(|c| sp.reach(c, &dir, 100.0)).collect::<Vec<_>>(), dir)
-    }).into_iter().max_by(|a, b| low(&a.0).total_cmp(&low(&b.0)))?;
-    if low(&gap) < 48.0 { return None }
+        let turn = near(ahead + side + 180.0, mine) - mine;
+        (me.iter().map(|c| sp.reach(c, &dir, 100.0)).collect::<Vec<_>>(), dir, turn.abs())
+    }).into_iter().filter(|w| low(&w.0) >= 48.0).min_by(|a, b| a.2.total_cmp(&b.2))?;
     let gap = hug(&gap, 31);
     let cam: Vec<V3> = me.iter().zip(&gap).map(|(c, g)| add(c, &dir, *g)).collect();
     let ang: Vec<_> = me.iter().zip(&cam).map(|(m, c)| look(c, &add(m, &[0.0, 0.0, 1.0], -10.0))).collect();
@@ -644,6 +648,49 @@ mod tests {
                 let p = path.last().unwrap();
                 assert!(dist(&p.1, &sc.eye(p.0)) < 0.01);
             }
+        }
+    }
+
+    #[test]
+    fn a_camera_from_far_away_does_not_stop_dead() {
+        let k = kill("awp");
+        let sc = scene(&k, 1500.0, &[]);
+        let speed = |b: crate::effects::Big, n: usize| {
+            let ticks: Vec<i32> = (KILL - b.span().0..=KILL - b.span().1).collect();
+            let far = add(&sc.eye(*ticks.last().unwrap()), &[0.0, 1.0, 0.0], 1500.0);
+            let p = land(&sc, &ticks, &vec![far; ticks.len()], &vec![[0.0; 2]; ticks.len()], &vec![FOV; ticks.len()], n, n);
+            let l = p.len();
+            (dist(&p[l - 2].1, &p[l - 1].1), p.windows(2).map(|w| dist(&w[0].1, &w[1].1)).fold(0.0, f64::max))
+        };
+        let (end, most) = speed(crate::effects::Big::Xray, 127);
+        assert!(end < 6.0 && most < 24.0, "{end} {most}"); // it was 17.7 at the end; I may be running too
+    }
+
+    #[test]
+    fn a_manual_camera_does_not_fly_through_smoke() {
+        let k = kill("awp");
+        let smoke = |sc: &Scene| Smoke { up: 0, gone: i32::MAX, at: lerp(sc.eye(KILL), sc.enemy(KILL), 0.5) };
+        let clear = scene(&k, 600.0, &[]);
+        let fog = [smoke(&clear)];
+        let sp = Space { walls: Some(Arc::new(Walls(ground()))), dives: Mutex::default(), ..square() };
+        let b = crate::effects::Big::Path;
+        assert!(compact(b, &clear, &sp, KILL - b.span().0).is_some());
+        assert!(compact(b, &scene(&k, 600.0, &fog), &sp, KILL - b.span().0).is_none());
+    }
+
+    #[test]
+    fn the_tracking_shot_comes_from_the_side_that_turns_least() {
+        let k = kill("awp");
+        let sp = square();
+        for look in [90.0, -90.0] {
+            let mut sc = scene(&k, 600.0, &[]);
+            let ticks: Vec<i32> = (start(Shot::Travel)..=KILL - 58).collect();
+            let me = sc.soft(&sc.me, &ticks);
+            let ahead = super::look(&me[0], &me[me.len() - 1])[1];
+            for r in &mut sc.me { r[4] = ahead + look }
+            let p = travel(&sc, &sp, &ticks).unwrap();
+            let turn = p.windows(2).map(|w| (w[1].2[1] - w[0].2[1]).abs()).fold(0.0, f64::max);
+            assert!(turn < 1.7, "{look}: {turn}");
         }
     }
 

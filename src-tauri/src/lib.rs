@@ -220,21 +220,21 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     let song = settings.ffmpeg_path().and_then(|f| music::Music::cached(&f, &settings.music)).unwrap_or(None); // the generation tells what is wrong with it
     let (all, used) = (plan::build(info, &settings, &HashSet::new()), pipeline::plan(info, &settings, &skip, song.as_deref(), &|j| cine::free(demos, info, j), &|j| cine::outdoors(demos, info, j), &effects::History::load(&settings)));
     let best = used.me.iter().max_by(|a, b| a.impact.total_cmp(&b.impact)).map(|j| j.round);
-    let seconds = |p: &plan::Plan, round: i32| p.all().filter(|j| j.round == round).map(plan::Job::shown).sum::<f64>();
+    let seconds = pipeline::timings(&used, &settings);
     let rounds: std::collections::BTreeSet<i32> = all.me.iter().chain(&all.whole).map(|j| j.round).collect();
     let moments: Vec<Value> = rounds.iter().map(|r| {
         let rd = &info.rounds[r];
         let kills: Vec<Value> = rd.kills.iter()
             .map(|k| json!({ "tick": k.tick, "weapon": plan::weapon_name(&k.weapon), "victim": k.victim, "tags": plan::tags(k) }))
             .collect();
-        let long = Some(seconds(&used, *r)).filter(|s| *s > 0.0).unwrap_or_else(|| seconds(&all, *r));
+        let long = seconds.get(r).copied().unwrap_or_else(|| all.all().filter(|j| j.round == *r).map(plan::Job::shown).sum());
         json!({ "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": rd.label(), "kills": kills, "seconds": long, "best": best == Some(*r) })
     }).collect();
     // The video as it will be, for the person to see and to change the order of.
     let strip: Vec<Value> = used.rounds.iter().enumerate().map(|(place, r)| {
         let of = || used.me.iter().filter(|j| j.round == *r);
         json!({
-            "id": r, "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": info.rounds[r].label(), "seconds": seconds(&used, *r),
+            "id": r, "match": r / demo::ROUNDS, "round": r % demo::ROUNDS, "badge": info.rounds[r].label(), "seconds": seconds[r],
             "big": used.big.iter().find(|b| b.1 == place).map(|b| b.0), "slow": settings.slowmo && of().any(|j| j.slow), "clutch": of().find_map(|j| j.card).map(|c| c.1),
         })
     }).collect();
@@ -242,7 +242,7 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     Ok(json!({
         "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
         "notice": used.notice(&settings),
-        "seconds": pipeline::duration(&used, &settings), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
+        "seconds": seconds.values().sum::<f64>(), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
     }))
 }
 

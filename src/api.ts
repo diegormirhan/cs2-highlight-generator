@@ -10,7 +10,7 @@ export type Settings = {
   chosen?: Record<number, Big | null>;
   /** The rounds of each Short of this video, instead of the best ones; never saved. */
   short_rounds?: number[][]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
-  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; feed: boolean; tall: number;
+  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; feed: boolean; tall: number; clutch_style: string;
   intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;

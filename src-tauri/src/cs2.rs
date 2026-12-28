@@ -95,7 +95,8 @@ fn camera(job: &Job, first: i32, arrive: i32, pov: bool) -> (Vec<String>, Vec<(i
     if opens {
         // A continuous take starts in first person, sometimes a minute before the flight.
         if first > job.start {
-            later.extend(now.drain(..).map(|cmd| (first, cmd)));
+            // the HUD fades: a moment before, over my own view
+            later.extend(now.drain(..).map(|cmd| (if cmd == "cl_drawhud 0" { (first - 8).max(job.start) } else { first }, cmd)));
         }
         // back a little before it arrives, or it ends inside my head
         if outside { later.extend(["spec_mode 1".into(), format!("spec_player {}", job.slot + 1)].map(|c| (arrive - 8, c))) }

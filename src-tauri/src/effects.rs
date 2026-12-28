@@ -68,8 +68,10 @@ impl Big {
     /// End of the name of its clips, so that one is never taken for another.
     pub fn tag(self) -> String {
         match self {
-            Big::Path => "cena".into(),
-            Big::Xray => "xray3".into(), // do not reuse the earlier handoff behind the wall
+            // a number goes up when the flight changes, for the clips of the old one not to be used again
+            Big::Path => "cena2".into(),
+            Big::Travel => "travel2".into(),
+            Big::Xray => "xray4".into(),
             _ => format!("{self:?}").to_lowercase(),
         }
     }

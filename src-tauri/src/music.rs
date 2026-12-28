@@ -347,17 +347,17 @@ impl<'a> Score<'a> {
         (out, good)
     }
 
-    /// Every good way to show `c` from each place of the grid. `fade`: of the pictures around its first cut. `opens`: the
+    /// Every good way to show `c` from each place of the grid. `fades`: time shared at each end. `opens`: the
     /// best round's first clip, whose first kill belongs on the first drop.
-    fn ways(&self, c: &Clip, opens: bool, fade: f64) -> Vec<Vec<Way>> {
+    fn ways(&self, c: &Clip, opens: bool, fades: (f64, f64)) -> Vec<Vec<Way>> {
         let kills = anchors(c);
         let (first, last) = (kills[0], kills[kills.len() - 1]);
         let wait = if c.slow == Some(first) { SLOW_BEFORE } else { 0.0 } + if c.card.is_some() { crate::post::CARD } else { 0.0 }; // longer in the video
         let pace = c.pace();
-        let (most, tail) = ((first - c.from) * pace - fade / 2.0, (c.to - last) * pace - FADE / 2.0);
+        let (most, tail) = ((first - c.from) * pace - fades.0 / 2.0, (c.to - last) * pace - fades.1 / 2.0);
         let least = (c.least.0.min(most), c.least.1.min(tail).max(0.05));
         let extra = extra(c, last);
-        let hurry = if c.enemy { 1.0 } else { 0.3 }; // the view of one victim after another must not stop the pace
+        let hurry = if c.enemy { 1.0 } else { 0.3 };
         let worth = if c.enemy || c.rate > 1 { 0.3 } else { 0.5 + 0.5 * c.weight };
         // After the first kill is placed nothing depends on where the clip started.
         let after: Vec<(f64, Vec<(usize, f64)>)> = (0..self.hits.len()).map(|h| {
@@ -365,7 +365,7 @@ impl<'a> Score<'a> {
             let level = self.level(t - 0.1, t + 1.5);
             let (next, good) = self.follow(c, &kills, h);
             let at = next.last().map_or(t, |n| n.0) + extra;
-            let want = if c.rate > 1 { tail } else if c.enemy { 0.35 } else { 1.4 - 0.5 * level }.clamp(least.1, tail.max(least.1));
+            let want = if c.rate > 1 { tail } else if c.enemy { least.1 + 0.15 } else { 1.4 - 0.5 * level }.clamp(least.1, tail.max(least.1));
             let first = self.grid.partition_point(|g| g.0 < at + least.1);
             let cut = |e: usize| [0.0, 0.15, 0.4, 0.5][self.grid[e].1 as usize] - hurry * (self.grid[e].0 - at - want).abs();
             let mut ends: Vec<(usize, f64)> = (first..self.grid.len()).take_while(|e| self.grid[*e].0 <= at + tail)
@@ -378,7 +378,7 @@ impl<'a> Score<'a> {
         }).collect();
         (0..self.grid.len()).map(|g| {
             let start = self.grid[g].0;
-            let want = if opens || c.rate > 1 { most } else if c.enemy { 0.8 } else { 3.2 - 1.6 * self.level(start, start + 2.0) }.clamp(least.0, most.max(least.0));
+            let want = if opens || c.rate > 1 { most } else if c.enemy { least.0 + 0.2 } else { 3.2 - 1.6 * self.level(start, start + 2.0) }.clamp(least.0, most.max(least.0));
             let mut out: Vec<Way> = vec![];
             for h in self.hits(start + least.0 + wait, start + most + wait) {
                 let lead = self.hits[h].0 - start - wait;
@@ -438,7 +438,6 @@ impl<'a> Score<'a> {
 
 const SLOW_BEFORE: f64 = 0.2; // what slow motion adds before the kill and after it
 const SLOW_AFTER: f64 = 0.6;
-const FADE: f64 = 0.3; // the longest fade to leave room for
 
 /// The kills, or something to hold a clip without any (a round of the whole match).
 fn anchors(c: &Clip) -> Vec<f64> {
@@ -475,7 +474,7 @@ pub fn least(c: &Clip) -> f64 {
 pub fn arrange(clips: &mut [Clip], m: &Music, fades: &[f64], from_start: bool) -> Vec<(f64, f64)> {
     let s = Score::new(m);
     let star = star(clips);
-    let ways: Vec<_> = clips.iter().enumerate().map(|(i, c)| s.ways(c, Some(i) == star, fades[i])).collect();
+    let ways: Vec<_> = clips.iter().enumerate().map(|(i, c)| s.ways(c, Some(i) == star, (fades[i], fades.get(i + 1).copied().unwrap_or(0.0)))).collect();
     let chosen = s.best(&ways.iter().collect::<Vec<_>>(), from_start, true).1;
     let (mut cues, mut at, mut song): (Vec<(f64, f64)>, f64, usize) = (vec![], 0.0, usize::MAX);
     if chosen.is_empty() {
@@ -512,7 +511,10 @@ pub fn order(rounds: &[Vec<Clip>], m: &Music, fade: f64, cut: f64) -> Vec<usize>
     let ways: Vec<Vec<Vec<Vec<Way>>>> = std::thread::scope(|scope| {
         let all: Vec<_> = rounds.iter().enumerate().map(|(r, clips)| {
             let s = &s;
-            scope.spawn(move || clips.iter().enumerate().map(|(i, c)| s.ways(c, r == 0 && i == 0, if i > 0 { cut } else { fade })).collect())
+            scope.spawn(move || clips.iter().enumerate().map(|(i, c)| {
+                let transitions = (if i > 0 { cut } else { fade }, if i + 1 < clips.len() { cut } else { fade });
+                s.ways(c, r == 0 && i == 0, transitions)
+            }).collect())
         }).collect();
         all.into_iter().map(|w| w.join().unwrap()).collect()
     });

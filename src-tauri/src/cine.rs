@@ -42,8 +42,9 @@ pub(crate) fn seen(demo_path: &Path, kills: &[i32]) -> Res<Arc<Seen>> {
 
 /// Where everyone was at `ticks`, by slot.
 pub(crate) fn tracks(demo_path: &Path, ticks: Vec<i32>) -> Res<HashMap<i64, Track>> {
-    let cols = ["X", "Y", "Z", "pitch", "yaw"];
-    let out = demo::scan(demo_path, demo::Query { player: &["X", "Y", "Z", "pitch", "yaw", "user_id"], ticks, ..Default::default() })?;
+    const CROUCH: f64 = 16.0; // units my eyes go down
+    let cols = ["X", "Y", "Z", "pitch", "yaw", "duck_amount"];
+    let out = demo::scan(demo_path, demo::Query { player: &["X", "Y", "Z", "pitch", "yaw", "duck_amount", "user_id"], ticks, ..Default::default() })?;
     let ints = demo::rows(&out, &["tick", "user_id"]);
     let f: Vec<Vec<Option<f32>>> = cols.iter().map(|c| {
         let p = out.prop_controller.prop_infos.iter().find(|p| p.prop_friendly_name == *c);
@@ -51,12 +52,13 @@ pub(crate) fn tracks(demo_path: &Path, ticks: Vec<i32>) -> Res<HashMap<i64, Trac
     }).collect();
     let mut players: HashMap<i64, Track> = HashMap::new();
     for (i, r) in ints.iter().enumerate() {
-        let row: Option<Vec<f64>> = f.iter().map(|c| c.get(i).copied().flatten().map(f64::from)).collect();
+        let row: Option<Vec<f64>> = f[..5].iter().map(|c| c.get(i).copied().flatten().map(f64::from)).collect();
+        let low = f[5].get(i).copied().flatten().map_or(0.0, f64::from).clamp(0.0, 1.0) * CROUCH;
         if let (Some(tick), Some(id), Some(row)) = (r[0], r[1], row) {
             let t = players.entry(id & 0xffff).or_default();
             if t.0.last().is_none_or(|l| *l < tick as f64) {
                 t.0.push(tick as f64);
-                t.1.push([row[0], row[1], row[2], row[3], row[4]]);
+                t.1.push([row[0], row[1], row[2] - low, row[3], row[4]]); // so that the eyes are always `EYE` above it
             }
         }
     }

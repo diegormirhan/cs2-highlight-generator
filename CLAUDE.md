@@ -69,7 +69,7 @@ src-tauri/src/         engine
   win.rs     processes on a hidden desktop
   skins.rs   skins: reads the files of CS2 (pak01) and writes DemoTools2.cfg
   post.rs    FFmpeg: intro, slow motion, music, text, transitions, volume, final video and Short
-  card.rs    text of the clutch ("1x3"): lands with impact and sends out waves of its outline, frame by frame, in a transparent video
+  card.rs    transparent animated titles for clutches (Duel, Radar, Impact) and freeze frames
   cine.rs    camera path: from in front of the victim to my eyes, as a HLAE campath
   cams.rs    cameras of the other big effects (dive, travelling, dolly zoom, x-ray, orbit, bullet, other angle), only through space the demo or the map proves free
   walls.rs   the walls of a map, read from the installed CS2 (`world_physics` in its .vpk), and the way of the dive through what is empty
@@ -131,10 +131,12 @@ Each match becomes a folder in `Videos\CS2 Highlights\<date>_<map>\`, with the f
 with your name and the numbers on top until the first kill; there is no text on the clips. With music, the best round comes on the main drop (without
 music, it opens the video). The last kill of a 4K, ACE or clutch is in slow motion.
 A clutch counts as won only if I killed everybody who was left (`Round::finished`): with an enemy alive when the bomb explodes, it is a round like the others.
-A won clutch is a single take, without the victims' view in that round (it splits only if 12 s pass between two kills): when it becomes
-1 against N (up to 6 s before the first kill), the game darkens in slow motion for 1.7 s, with "1xN" and a deep impact on top.
-The text always shows: if the clip starts after that (the camera of the intro), it comes in with the clip; in the first clip of the video, right after the title.
-A single kill takes up to 4 s. Each victim's view lasts 1.4 s (1 to 1.5 s with music), only in multikills that are not a clutch. The number of kills
+A won clutch stays together except for long gaps in Cuts mode. A manual choice can add the victims' views.
+Up to 6 s before the first kill of the clutch, the game darkens in slow motion for 1.7 s. The 1xN title stays above the crosshair
+in landscape and portrait. The match page selects `clutch_style` (`duel` by default, `radar`, or `impact`).
+Full Round keeps 1.5 s after a winning shot at round end, subject to the demo's final frames.
+A lone kill takes up to 4 s. A victim gets 2 s before the kill (up to 2.5 s with music) and 22 ticks after it to avoid a spectator switch.
+The transition can hold the last frame. The closing fade leaves at least 400 ms after the final hit. The number of kills
 (title, intro, thumbnail) is the one of the whole match; only the Short of one round has the name of the play. **Order** (`order`): `auto` puts the best round on the main drop, the second at the end, and lets the music choose the
 place of the others; `match` follows the match; `best_last` opens with the second and ends with the best.
 

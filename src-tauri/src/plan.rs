@@ -18,9 +18,13 @@ pub fn take(s: &Settings) -> String {
 
 /// Longest a clip runs (seconds before, after the kill), whatever the settings: a lone kill and the victim's view.
 const LONE: (f64, f64) = (2.5, 1.5);
-const VICTIM: (f64, f64) = (1.0, 0.4);
+/// With the player's HUD, DemoTools2 leaves who died 2 s of the clock later. A recording is slow, so that is only 23 to 41
+/// ticks of the match. shortcut: a constant for up to 480 pictures a second, measure again with motion blur at 120 fps.
+const LEAVES: i32 = 22;
+pub const VICTIM_TAIL: f64 = LEAVES as f64 / TICKRATE as f64;
+const VICTIM: (f64, f64) = (2.0, VICTIM_TAIL);
 /// With a song: what it may choose from in the victim's view, and how far apart the kills of one clip may be.
-const VICTIM_SONG: (f64, f64) = (1.5, 0.8);
+const VICTIM_SONG: (f64, f64) = (2.5, VICTIM.1);
 const APART: f64 = 4.5;
 const CALM: f64 = 7.0; // longest wait between two kills of a clutch kept in one take
 const CARD_WAIT: f64 = 6.0; // the clutch's text: at most this long before its first kill
@@ -304,9 +308,13 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                 if let Some(j) = out.me.last_mut().filter(|j| j.round == rd.num) { j.end = j.end.min(start) } // the clip before it makes room
             }
             before = end.tick + post;
+            // killed right after it: the clip ends on me, not on whoever the camera goes to next
+            if let Some(d) = rd.my_death.filter(|d| !s.clean_hud && *d >= end.tick) { before = before.min(d + LEAVES) }
             let mut switches = vec![];
             if s.play_length == crate::config::PlayLength::FullRound {
-                (start, before) = (rd.start, rd.end);
+                // round_end often lands on the winning shot itself. Keep the hit, kill
+                // feed and reaction before changing POV. finish() caps the last demo.
+                (start, before) = (rd.start, rd.end.max(end.tick + 3 * TICKRATE / 2));
                 if let (Some(death), Some(mate)) = (rd.my_death, rd.fallback_slot) {
                     let switch = death + 2 * TICKRATE;
                     if switch < rd.end { switches.push((switch, mate)) }
@@ -333,7 +341,7 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             for k in ks {
                 out.victim.push(Job {
                     name: safe(&format!("R{:02}_{}_{}", rd.num % ROUNDS, k.weapon, k.victim)) + &hud,
-                    kind: Kind::Victim, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: k.tick - pre, end: k.tick + post, slot: k.victim_slot,
+                    kind: Kind::Victim, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start: (k.tick - pre).max(rd.reset), end: k.tick + post, slot: k.victim_slot,
                     switches: vec![], title: String::new(), badge: String::new(),
                     score: score(std::slice::from_ref(&k), 0), impact: impact(rd), slow: false, cine: None, split: false, freeze: None, before: vec![], card: None, kills: vec![k],
                 });
@@ -488,8 +496,14 @@ pub mod tests {
         let info = synthetic();
         let p = build(&info, &Settings::default(), &HashSet::from([640, 704]));
         assert_eq!(names(&p.victim), ["R01_ak47_c_limpo4_1440x1080b"]); // not the unchecked moment, nor the round with a lone kill
-        assert!((p.victim[0].seconds() - 1.4).abs() < 0.02);
+        assert_eq!(p.victim[0].seconds(), 2.0 + VICTIM_TAIL);
         assert_eq!(p.me.len(), 2);
+        // killed 0.6 s after my last kill: with the whole HUD the camera would go to a teammate
+        let mut dead = info.clone();
+        let last = dead.rounds[&1].kills.iter().map(|k| k.tick).max().unwrap();
+        dead.rounds.get_mut(&1).unwrap().my_death = Some(last + 40);
+        let end = |clean_hud| build(&dead, &Settings { clean_hud, ..Default::default() }, &HashSet::new()).me.iter().filter(|j| j.round == 1).map(|j| j.end).max().unwrap();
+        assert_eq!((end(false), end(true)), (last + 40 + LEAVES, last + 128));
         let only = Settings { only_highlights: true, include_victims: false, ..Default::default() };
         let p = build(&info, &only, &HashSet::new());
         assert!(p.me.iter().all(|j| j.round == 1) && p.victim.is_empty());

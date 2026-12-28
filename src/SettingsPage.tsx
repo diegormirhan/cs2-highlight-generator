@@ -213,6 +213,10 @@ export function EffectsAndEditing({ settings: s, change }: Props) {
       </Row>
     </Group>
     <Group title={tr("Editing", "Edição")}>
+      <Row label={tr("1xN title", "Título 1xN")} hint={tr("When you’re the last player alive on your team", "Quando só você está vivo no seu time")}>
+        <Select label={tr("1xN title", "Título 1xN")} value={s.clutch_style} set={(clutch_style) => change({ clutch_style })}
+          options={[["duel", tr("Duel", "Duelo")], ["radar", "Radar"], ["impact", tr("Impact", "Impacto")]]} />
+      </Row>
       <SwitchRow label={tr("Fixed kill feed", "Kill feed fixo")} hint={tr("Your kills stay on the screen until the round is over, even when it has cuts", "Suas kills ficam na tela até o fim do round, mesmo quando ele tem cortes")} on={s.feed} set={(feed) => change({ feed })} />
       <SwitchRow label={tr("Camera shake", "Tremor de câmera")} hint={tr("On kills with the AWP, the Deagle and grenades", "Nas kills de AWP, Deagle e granada")} on={s.shake} set={(shake) => change({ shake })} />
       <SwitchRow label={tr("Cinema bars", "Faixas pretas de cinema")} hint={tr("Above and below, while a camera flies to your eyes. Not in the Shorts", "Em cima e embaixo, enquanto uma câmera voa até os seus olhos. Não nos Shorts")} on={s.bars} set={(bars) => change({ bars })} />

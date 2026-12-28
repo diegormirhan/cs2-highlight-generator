@@ -74,17 +74,17 @@ pub fn made(output_dir: &Path) -> (HashSet<String>, Vec<(String, String)>) {
     (demos, folders)
 }
 
-/// Double sampling only where the edit will show half speed. Replays have their own rate.
-fn capture_windows(clip: &Clip, start: i32, stop: i32) -> Vec<(i32, i32)> {
-    if clip.pace() != 1.0 { return vec![] }
+/// Double sampling only where the edit will show half speed: `clips` are the ways it shows one recording. Replays have
+/// their own rate.
+fn capture_windows(clips: &[Clip], start: i32, stop: i32) -> Vec<(i32, i32)> {
+    let mut all: Vec<(i32, i32)> = clips.iter().filter(|c| c.pace() == 1.0).flat_map(|c| c.pieces().into_iter().filter(|p| p.2 == 2.0).map(|(a, b, _)| {
+        let tick = |s: f64| (s + c.from) * TICKRATE as f64;
+        ((start + tick(a).floor() as i32).max(start), (start + tick(b).ceil() as i32).min(stop))
+    })).filter(|(a, b)| a < b).collect();
+    all.sort();
     let mut ranges: Vec<(i32, i32)> = vec![];
-    for (a, b, speed) in clip.pieces() {
-        if speed != 2.0 { continue }
-        let tick = |s: f64| (s + clip.from) * TICKRATE as f64;
-        let a = (start + tick(a).floor() as i32).max(start);
-        let b = (start + tick(b).ceil() as i32).min(stop);
-        if a >= b { continue }
-        if let Some(last) = ranges.last_mut().filter(|last| last.1 >= a) {
+    for (a, b) in all {
+        if let Some(last) = ranges.last_mut().filter(|last| last.1 + TICKRATE / 2 >= a) { // not to stop and start again for so little
             last.1 = last.1.max(b);
         } else {
             ranges.push((a, b));
@@ -95,7 +95,8 @@ fn capture_windows(clip: &Clip, start: i32, stop: i32) -> Vec<(i32, i32)> {
 
 /// A clip from a previous run is reused only if it is readable and has the planned length.
 fn reusable(ffmpeg: &Path, path: &Path, seconds: f64) -> bool {
-    path.is_file() && post::probe(ffmpeg, path).is_ok_and(|(d, _)| (d - seconds).abs() < 1.0)
+    // A missing fraction of a second can already hide the decisive shot.
+    path.is_file() && post::probe(ffmpeg, path).is_ok_and(|(d, _)| (d - seconds).abs() < 0.125)
 }
 
 /// Final videos: my kills, the POV of my victims and the replays become one video, round by round, in the planned order.
@@ -117,10 +118,12 @@ fn at(j: &Job, tick: i32) -> f64 {
 fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let kills: Vec<f64> = j.kills.iter().map(|k| at(j, k.tick)).collect();
     let (from, to) = if s.music.is_empty() || s.continuous() { (at(j, j.cut.0), at(j, j.cut.1)) } else { (0.0, j.seconds()) };
+    // A cached recording may include the spectator switch, even with music.
+    let to = if j.kind == Kind::Victim { to.min(kills[0] + plan::VICTIM_TAIL) } else { to };
     let slow = kills.last().copied().filter(|_| s.slowmo && j.slow && j.freeze.is_none());
     let cam = j.cine.filter(|b| b.opens());
     let least = match j.kind {
-        Kind::Victim => (0.5, 0.2),
+        Kind::Victim => (1.4, 0.2),
         Kind::Replay => (0.4 * (kills[0] - from) * j.rate() as f64, 0.4 * (to - kills[0]) * j.rate() as f64),
         Kind::Match => (kills.first().map_or(0.2, |k| k - from - 0.8), to - kills.last().unwrap_or(&(from + 1.0)) - 0.8),
         _ => (cam.map_or(1.0, |b| b.latest() as f64 / TICKRATE as f64), if slow.is_some() || j.freeze.is_some() { 0.6 } else { 0.45 }), // the camera needs this long
@@ -133,7 +136,9 @@ fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
         path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, rate: j.rate(),
         camera_start: cam.map_or(0.0, |b| kills[0] - b.span().0 as f64 / TICKRATE as f64),
         cine: cam.map(|b| kills[0] - b.span().1 as f64 / TICKRATE as f64), beside: j.split.then(|| clip_path(roots, &Job { name: format!("{}_lado", j.name), kind: Kind::Victim, ..j.clone() })).filter(|p| p.is_file()),
-        word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills, ..Default::default()
+        word: kills.last().copied().zip(j.freeze.clone()), freeze: j.freeze.is_some(), kills,
+        hold: if j.kind == Kind::Victim && (s.music.is_empty() || s.continuous()) { s.crossfade.min(0.25) } else { 0.0 }, // a song has its own cuts
+        ..Default::default()
     }
 }
 
@@ -226,7 +231,8 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
         }).collect()
     };
     // The video has the song from its start: what does not fit in it leaves, the weakest rounds first.
-    let room = |rounds: usize| if s.auto_effects { effects::covered(rounds) as f64 * 1.8 } else { wanted.iter().map(|(b, n)| *n.min(&rounds.div_ceil(2)) as f64 * match b { Big::Death => 2.5, Big::Freeze => 1.2, Big::Split => 0.0, Big::Dive => 3.5, b if b.opens() => 1.75, _ => 1.5 }).sum::<f64>() };
+    let death = 1.6 * info.rounds.keys().map(|r| views.iter().filter(|v| v.round == *r).count()).max().unwrap_or(0) as f64; // the round with most views
+    let room = |rounds: usize| if s.auto_effects { effects::covered(rounds) as f64 * 1.8 + (death - 1.8).max(0.0) } else { wanted.iter().map(|(b, n)| *n.min(&rounds.div_ceil(2)) as f64 * match b { Big::Death => death, Big::Freeze => 1.2, Big::Split => 0.0, Big::Dive => 3.5, b if b.opens() => 1.75, _ => 1.5 }).sum::<f64>() };
     let fit = |plan: &Plan, m: &Music, rounds: usize| clips(plan).iter().map(|(_, c)| music::least(c) + 0.3).sum::<f64>() + room(rounds) <= m.length - 2.0;
     while let Some(m) = song.filter(|_| auto && rounds.len() > 3) {
         if fit(&plan, m, rounds.len()) { break }
@@ -294,7 +300,8 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
             Big::Freeze => {
                 let label = word(&info.rounds[&rounds[place]]);
                 plan.me[last].freeze = Some(if label.is_empty() { "1K".into() } else { label });
-                plan.me[last].slow = false;
+                // its take has no extra frames for slow motion: the name keeps another video from using it so
+                if std::mem::take(&mut plan.me[last].slow) { plan.me[last].name.push_str("_normal") }
             }
             Big::Split => plan.me[last].split = true,
             b if b.opens() => {
@@ -335,7 +342,8 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     let fades = post::fades(&cuts, s.crossfade);
     music::arrange(&mut cuts, m, &fades, true);
     for j in plan.me.iter_mut().chain(&mut plan.victim).chain(&mut plan.replay) {
-        let Some(c) = jobs.iter().position(|o| o.name == j.name && o.round == j.round && o.kind == j.kind).map(|i| &cuts[i]) else { continue };
+        // Two victims can share a name and die to the same weapon.
+        let Some(c) = jobs.iter().position(|o| o.name == j.name && o.round == j.round && o.kind == j.kind && o.start == j.start && o.slot == j.slot).map(|i| &cuts[i]) else { continue };
         let tick = |t: f64| j.start + (t * TICKRATE as f64).round() as i32;
         j.cut = (tick(c.from), tick(c.to));
         if j.kind == Kind::Replay { continue } // short, and its camera is of all of it: recorded whole
@@ -347,6 +355,21 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
         plan::finish(info, j);
     }
     plan
+}
+
+/// Resolve paths before naming recordings. A missing opening still has a POV,
+/// whereas a missing replay or alternate Short camera needs no extra take.
+fn available_cameras(plan: &mut Plan, mut available: impl FnMut(&Job) -> bool) {
+    let keep = |j: &Job| j.cine.is_none() || j.cine == Some(Big::Enemy);
+    for j in &mut plan.me {
+        if !keep(j) && !available(j) { j.cine = None; }
+    }
+    plan.short.retain(|j| keep(j) || available(j));
+    plan.replay.retain(|j| keep(j) || available(j));
+    plan.big.retain(|&(b, i)| {
+        b.shot().is_none() && b != Big::Path ||
+            plan.me.iter().chain(&plan.replay).any(|j| j.round == plan.rounds[i] && j.cine == Some(b))
+    });
 }
 
 /// Names each clip after the ticks it has, or takes a recorded one that has them all: another song shows other parts.
@@ -447,7 +470,7 @@ fn short(roots: &[PathBuf], s: &Settings, me: &[&Job], flown: &[&Job], rounds: &
         jobs.sort_by_key(|j| -j.start);
         let (mut left, mut clips) = (ROUND, vec![]);
         for j in jobs {
-            let mut c = whole(roots, s, &Job { freeze: None, slow: j.slow || j.freeze.is_some(), ..(**j).clone() }, top);
+            let mut c = whole(roots, s, &Job { freeze: None, ..(**j).clone() }, top);
             let before = j.cine.map_or(AROUND.0, |b| b.span().1 as f64 / TICKRATE as f64); // without its camera, from my eyes
             c.cine = None;
             (c.from, c.to) = ((c.kills[0] - before).max(c.from), (c.kills[c.kills.len() - 1] + AROUND.1).min(c.to));
@@ -486,11 +509,30 @@ fn short(roots: &[PathBuf], s: &Settings, me: &[&Job], flown: &[&Job], rounds: &
     (out, used)
 }
 
-/// Length of the final video, slow motion and crossfades included.
+/// Preview the same stretches, overlaps and final hold as the export.
+pub fn timings(plan: &Plan, s: &Settings) -> std::collections::HashMap<i32, f64> {
+    let roots = vec![PathBuf::new(); plan.all().map(Job::of).max().unwrap_or(0) + 1];
+    let mut seconds = std::collections::HashMap::new();
+    for (_, jobs) in finals(plan) {
+        let clips: Vec<_> = jobs.iter().map(|j| {
+            let mut c = whole(&roots, s, j, 1.);
+            c.from = c.from.max(at(j, j.cut.0));
+            c.to = c.to.min(at(j, j.cut.1));
+            c
+        }).collect();
+        for (c, overlap) in clips.iter().zip(post::fades(&clips, s.crossfade)) {
+            *seconds.entry(c.round).or_default() += c.length() - overlap;
+        }
+        if let Some(last) = clips.last() {
+            *seconds.entry(last.round).or_default() += post::ending(last).0;
+        }
+    }
+    seconds
+}
+
+#[cfg(test)]
 pub fn duration(plan: &Plan, s: &Settings) -> f64 {
-    let slow = plan.all().filter(|j| j.freeze.is_some()).count() as f64 * post::FREEZE + plan.all().filter(|j| s.slowmo && j.slow).count() as f64 * SLOW + plan.all().filter(|j| j.card.is_some()).count() as f64 * post::CARD;
-    let rounds: HashSet<i32> = plan.all().map(|j| j.round).collect();
-    plan.all().map(Job::shown).sum::<f64>() + slow - s.crossfade * rounds.len().saturating_sub(1) as f64
+    timings(plan, s).values().sum()
 }
 
 #[derive(Clone, Serialize)]
@@ -522,16 +564,28 @@ pub fn run(
     let mut plan = self::plan(info, s, skip, music.as_deref(), &|j| crate::cine::free(demos, info, j), &|j| crate::cine::outdoors(demos, info, j), &past);
     if let Some(text) = plan.notice(s) { say(&text) }
     let roots = demos.iter().zip(&info.maps).map(|(d, m)| output_folder(s, d, m)).collect::<Res<Vec<_>>>()?;
+    let mut paths = std::collections::HashMap::new();
+    let key = |j: &Job| (j.round, j.cine, j.start, j.end);
     if script {
         plan.replay.retain(|j| j.cine == Some(Big::Enemy)); // the others need the free camera of HLAE
         plan.short.clear();
     } else {
         // A take made without the extra frames cannot be reused for slow motion later.
         for j in plan.me.iter_mut().chain(&mut plan.short) {
-            if j.slow && (!s.slowmo || j.freeze.is_some()) {
+            if j.slow && !s.slowmo {
                 j.name.push_str("_normal");
             }
         }
+        available_cameras(&mut plan, |j| {
+            let (m, local) = (j.of(), j.local());
+            if let Some(points) = recording_camera(s, &demos[m], &crate::cine::kills(info, m), &local).filter(|p| !p.is_empty()) {
+                paths.insert(key(&local), points);
+                true
+            } else {
+                say(&t!("Round {} has no camera path. Keeping your POV.", "Round {} sem trajetória de câmera. Mantive a sua visão.", j.round % ROUNDS));
+                false
+            }
+        });
         settle(&mut plan, &roots);
         plan.beside = plan.me.iter().filter(|j| j.split).map(|j| beside(info, j)).collect(); // now that the ticks of mine are settled
     }
@@ -585,16 +639,14 @@ pub fn run(
     let copies = tempfile::tempdir().map_err(err)?; // before `idle`: CS2 leaves them first
     let mut idle: Option<Session> = None;
     for (m, (demo, home)) in demos.iter().zip(&roots).enumerate() {
-        let mut extras = vec![];
+        let earlier = |j: &Job| -> Vec<(i32, i32)> { j.before.iter().copied().filter(|_| s.feed && j.kind == Kind::Me).collect() };
         let todo: Vec<Job> = todo.iter().filter(|j| j.of() == m).map(|j| {
             let (mut j, moved) = (j.local(), j.start - j.local().start);
-            let kills: Vec<_> = j.before.iter().copied().filter(|_| s.feed && j.kind == Kind::Me).collect();
-            if !kills.is_empty() || s.weather == "rain" {
-                j.lead = j.lead.min(plan::lead(info, j.start + moved - EARLY, j.slot) - moved);
-                extras.push(Extra { at: j.lead + 8, slot: j.slot, kills: kills.into_iter().filter(|k| k.0 < j.lead).collect(), ..Default::default() });
-            }
+            if !earlier(&j).is_empty() || s.weather == "rain" { j.lead = j.lead.min(plan::lead(info, j.start + moved - EARLY, j.slot) - moved) }
             j
         }).collect();
+        let mut extras: Vec<Extra> = todo.iter().filter(|j| s.weather == "rain" || !earlier(j).is_empty())
+            .map(|j| Extra { at: resend(j, &todo), slot: j.slot, kills: earlier(j).into_iter().filter(|k| k.0 < j.lead).collect(), ..Default::default() }).collect();
         let scenes: Vec<&Scene> = scenes.iter().filter(|s| s.of == m && !portrait_files(&s.files[0])[1].is_file()).collect();
         if todo.is_empty() && scenes.is_empty() {
             continue;
@@ -605,8 +657,7 @@ pub fn run(
         crate::skins::write(s, &info.me_id, &info.me_name)?;
         let mut session: Option<Session> = None;
         let mut played = demo.clone();
-        let kills = crate::cine::kills(info, m);
-        let cameras: Vec<_> = todo.iter().map(|j| recording_camera(s, demo, &kills, j)).collect();
+        let cameras: Vec<_> = todo.iter().map(|j| paths.get(&key(j)).cloned()).collect();
         let mut exposure = vec![];
         if s.weather == "rain" && !todo.is_empty() {
             match rain(demo, &info.maps[m], &todo, &cameras) {
@@ -656,20 +707,17 @@ pub fn run(
             tried += 1;
             say(&t!("{map}Recording clip {tried} of {missing}", "{map}Gravando clipe {tried} de {missing}"));
             let camera = &cameras[n];
-            if camera.is_none() && j.cine.is_some_and(|b| b != Big::Enemy) {
-                if s.chosen.get(&j.round) == Some(&j.cine) {
-                    return Err(t!("Round {} lacks camera data in the demo.", "Faltam dados de câmera na demo do round {}.", j.round));
-                }
-                say(tr!("Warning: the camera path was left out of this play.", "Aviso: o caminho da câmera ficou de fora nesta jogada."));
-                if j.kind == Kind::Replay {
-                    done += 1; // nothing of it to show
-                    progress(done as f64, total);
-                    continue;
-                }
-            }
             let wet = exposure.get(n).filter(|_| played != *demo).map_or("", String::as_str);
-            let clip = whole(&roots, s, j, 1.0);
-            let windows = capture_windows(&clip, j.start, j.stop);
+            // The text of a clutch waits for the title in a clip that opens a video, and comes later in a Short, which may
+            // be made from the same clip another day.
+            let mut ways = vec![whole(&roots, s, j, 1.0)];
+            if ways[0].card.is_some() && !ways[0].kills.is_empty() {
+                let short = Clip { from: ways[0].from.max(ways[0].kills[0] - AROUND.0), ..ways[0].clone() };
+                let mut opens = Clip { from: at(j, j.cut.0), ..ways[0].clone() };
+                opens.after_title();
+                ways.extend([opens, short]);
+            }
+            let windows = capture_windows(&ways, j.start, j.stop);
             if !session.record_wet(j, &path, camera.as_deref(), wet, &windows, &|part| progress(done as f64 + part, total))? {
                 let _ = std::fs::remove_file(&path);
                 say(&t!("Warning: clip {} failed.", "Aviso: o clipe {} falhou.", j.name));
@@ -728,6 +776,13 @@ pub fn run(
         return Err(tr!("No clip was recorded.", "Nenhum clipe foi gravado.").into());
     }
     Ok(outcome(videos, None, failed))
+}
+
+/// When the earlier kills are sent again for `j`: before it starts, but not inside a clip that ends just before it, which
+/// would show them twice.
+fn resend(j: &Job, all: &[Job]) -> i32 {
+    let at = j.lead + 8;
+    all.iter().filter(|o| o.lead <= at && (at..=j.start).contains(&o.stop)).map(|o| (o.stop + 1).min(j.start)).max().unwrap_or(at)
 }
 
 /// Recording and rain use the same path, including when a manual shot needs a tighter route.
@@ -1095,10 +1150,19 @@ mod tests {
     #[test]
     fn full_round_doubles_only_the_slow_moments() {
         let mut c = Clip { to: 106.0, kills: vec![30.0, 100.0], slow: Some(100.0), ..Default::default() };
-        let windows = |clip: &Clip| capture_windows(clip, 1000, 7803);
+        let windows = |clip: &Clip| capture_windows(std::slice::from_ref(clip), 1000, 7803);
         assert_eq!(windows(&c), [(7387, 7439)]);
         c.card = Some((12.0, 4));
         assert_eq!(windows(&c).len(), 2);
+        // the title moves the text: both places are doubled, once each
+        let mut later = c.clone();
+        later.after_title();
+        assert_eq!(windows(&later).len(), 2);
+        assert_eq!(capture_windows(&[c.clone(), later.clone(), c.clone()], 1000, 7803).len(), 2);
+        later.card = Some((5.0, 4));
+        later.after_title();
+        assert_eq!(later.card, Some((5.5, 4)));
+        assert_eq!(capture_windows(&[c.clone(), later], 1000, 7803).len(), 3);
         c.slow = None;
         c.card = None;
         assert!(windows(&c).is_empty());
@@ -1106,6 +1170,15 @@ mod tests {
         assert!(windows(&c).is_empty());
     }
     use crate::plan::tests::synthetic;
+
+    #[test]
+    fn earlier_kills_come_back_only_in_their_clip() {
+        let p = plan::build(&synthetic(), &Settings::default(), &HashSet::new());
+        let clip = |lead, start, stop| Job { lead, start, stop, end: stop, ..p.me[0].clone() };
+        let (a, b, far) = (clip(110713, 110809, 111157), clip(111090, 111186, 111400), clip(109000, 109096, 109500));
+        let all = [far, a, b];
+        assert_eq!([0, 1, 2].map(|i| resend(&all[i], &all)), [109008, 110721, 111158]);
+    }
 
     /// One scene of each camera (of the dive two: under the sky and under a roof) with the real CS2, hidden, from the local demo that has the most of them (or the one of DEMO):
     /// OUT=<folder> [CAMS=orbit,angle] cargo test --release real_scenes -- --ignored --nocapture
@@ -1244,7 +1317,8 @@ mod tests {
         assert!(of(1, &[])[0].iter().map(|r| tight(&many, *r) + 1.2).sum::<f64>() < 90.0);
         assert_eq!(of(1, &[&[5, 2], &[7], &[99]]), [vec![2, 5], vec![7]]); // the ones the person chose, but not one that left the video
         assert_eq!(choices(&me, &info).iter().map(|c| (c.id, c.badge.as_str(), c.kills.len())).collect::<Vec<_>>(), [(1, info.rounds[&1].label().as_str(), 3), (2, "", 1)]);
-        assert!((duration(&p, &s) - (7.0 + 6.0 + 4.0 + 3.0 * 1.4 + 0.8 - 0.3)).abs() < 0.1);
+        let raw = 7.0 + 6.0 + 4.0 + 3.0 * (2.0 + plan::VICTIM_TAIL) + 0.8;
+        assert!((duration(&p, &s) - (raw + 3.0 * 0.25 - CUT - 3.0 * 0.25 - 0.3)).abs() < 0.01);
     }
 
     #[test]
@@ -1387,6 +1461,84 @@ mod tests {
         let whole_match = Settings { mode: "match".into(), ..s };
         assert!(!whole_match.continuous());
         assert_eq!(plan::build(&info, &whole_match, &skip).whole.len(), 2);
+    }
+
+    #[test]
+    fn missing_camera_keeps_the_play_and_uses_the_pov_cache() {
+        let info = synthetic();
+        let root = tempfile::tempdir().unwrap();
+        for big in [Big::Path, Big::Orbit, Big::Enemy] {
+            let s = Settings { chosen: [(1, Some(big)), (2, None)].into(), shorts: 0, ..Default::default() };
+            let mut p = plan(&info, &s, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+            assert!(p.big.contains(&(big, 0)));
+            available_cameras(&mut p, |_| false);
+            settle(&mut p, &[root.path().to_owned()]);
+            assert_eq!(p.me.iter().filter(|j| j.round == 1).map(|j| j.kills.len()).sum::<usize>(), 3);
+            assert!(p.me.iter().all(|j| j.cine.is_none() && !j.name.ends_with(&Big::Path.tag())));
+            assert_eq!(p.replay.len(), usize::from(big == Big::Enemy));
+            assert_eq!(p.big.len(), p.replay.len());
+        }
+    }
+
+    #[test]
+    fn every_effect_preserves_the_selected_kills_in_all_three_modes() {
+        use crate::config::PlayLength;
+        let mut info = synthetic();
+        info.rounds.get_mut(&1).unwrap().alone_at = 360;
+        for play_length in [PlayLength::Cuts, PlayLength::Uncut, PlayLength::FullRound] {
+            for big in effects::ALL {
+                let s = Settings { play_length, chosen: [(1, Some(big))].into(), shorts: 0, intro: false, ..Default::default() };
+                let p = plan(&info, &s, &HashSet::new(), None, &|_| true, &|_| true, &History::default());
+                assert!(p.big.contains(&(big, 0)), "{play_length:?} {big:?}");
+                let ticks: Vec<_> = p.me.iter().filter(|j| j.round == 1).flat_map(|j| j.kills.iter().map(|k| k.tick)).collect();
+                assert_eq!(ticks, [640, 704, 1472]);
+                for j in p.all() {
+                    let c = whole(&[PathBuf::new()], &s, j, 1.);
+                    assert!(c.kills.iter().all(|&k| c.from <= k && k < c.to), "{play_length:?} {big:?}");
+                    assert!(c.pieces().iter().all(|&(a, b, rate)| a >= 0. && b > a && rate > 0.));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirage_clutch_finishes_before_switching_to_victims() {
+        let mut info = synthetic();
+        let mut rd = info.rounds.remove(&1).unwrap();
+        rd.num = 11;
+        rd.start = 60692;
+        rd.end = 67495;
+        rd.clutch = 4;
+        rd.alone_at = 64489;
+        rd.kills = [64873, 64976, 66578, 67495].into_iter().enumerate().map(|(slot, tick)| Kill {
+            tick, round: 11, victim: format!("v{slot}"), victim_slot: slot as i32 + 2, ..rd.kills[0].clone()
+        }).collect();
+        info.kills = rd.kills.clone();
+        info.rounds = [(11, rd)].into();
+        let s = Settings { play_length: crate::config::PlayLength::FullRound, shorts: 0, slowmo: false,
+            chosen: [(11, Some(Big::Death))].into(), ..Default::default() };
+        let make = |info: &Info| plan(info, &s, &HashSet::new(), None, &|_| false, &|_| false, &History::default());
+        let mut p = make(&info);
+        let root = tempfile::tempdir().unwrap();
+        for (job, old) in [(&p.me[0], "60692-67495"), (p.victim.last().unwrap(), "67431-67520")] {
+            let folder = root.path().join(names(job.kind).1);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{}_{old}.mp4", job.name)), "old").unwrap();
+        }
+        settle(&mut p, &[root.path().to_owned()]);
+        assert_eq!((p.me[0].start, p.me[0].stop, p.me[0].cut), (60692, 67591, (60692, 67591)));
+        assert_eq!(p.victim.len(), 4);
+        for v in &p.victim {
+            assert_eq!((v.kills[0].tick - v.start, v.stop - v.kills[0].tick), (128, 22));
+            let mut cached = v.clone();
+            cached.end += 23;
+            let song = Settings { music: "x".into(), ..Default::default() };
+            let c = whole(&[PathBuf::new()], &song, &cached, 1.);
+            assert_eq!(c.to - c.kills[0], plan::VICTIM_TAIL);
+        }
+        info.over = vec![67495];
+        let last = make(&info);
+        assert_eq!((last.me[0].stop, last.me[0].end), (67523, 67571));
     }
 
     #[test]
@@ -1580,7 +1732,7 @@ mod tests {
             post::tests::make(&ff, &clip_path(&[d.path().into()], j), "320x240", j.seconds(), false);
         }
         let j = &o.plan.me[0];
-        assert!(reusable(&ff, &clip_path(&[d.path().into()], j), j.seconds()) && !reusable(&ff, &clip_path(&[d.path().into()], j), j.seconds() + 4.0));
+        assert!(reusable(&ff, &clip_path(&[d.path().into()], j), j.seconds()) && !reusable(&ff, &clip_path(&[d.path().into()], j), j.seconds() + 0.4));
         assert_eq!(thumb_rounds(&o), [(1, "round 1".into()), (2, "round 2".into())]);
         let f = thumb_frames(&o, 0).unwrap();
         assert!(f.frame.is_some());

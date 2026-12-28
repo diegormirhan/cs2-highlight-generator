@@ -40,6 +40,7 @@ pub struct Settings {
     pub rounds: Vec<i32>, // of this video, as dragged on its page
     pub intro: bool,  // title and numbers over the best round, which opens the video
     pub slowmo: bool, // last kill of a 4K, ACE or clutch
+    pub clutch_style: String, // graphic shown when the player is left alone
     #[serde(skip_serializing, default)]
     pub chosen: std::collections::BTreeMap<i32, Option<crate::effects::Big>>, // of this video: the big effect of these rounds, or none
     // The big effects: how many rounds get each (`effects`).
@@ -123,6 +124,7 @@ impl Default for Settings {
             chosen: Default::default(),
             intro: true,
             slowmo: true,
+            clutch_style: "duel".into(),
             auto_effects: true,
             death_screens: 2,
             camera_paths: 2,
