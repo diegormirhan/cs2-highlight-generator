@@ -295,10 +295,10 @@ fn start(handle: AppHandle, app: State<App>, settings: Settings, skip: HashSet<i
     })
 }
 
-fn show_progress(handle: &AppHandle, done: usize, total: usize) {
+fn show_progress(handle: &AppHandle, done: f64, total: usize) {
     let _ = handle.emit("progress", (done, total));
     if let Some(w) = handle.get_window("main") {
-        let percent = Some((100 * done / total.max(1)) as u64);
+        let percent = Some((100.0 * done / total.max(1) as f64) as u64);
         let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::Normal), progress: percent });
     }
 }
@@ -324,7 +324,7 @@ fn make_shorts(handle: AppHandle, video: PathBuf, rounds: Vec<Vec<i32>>) -> Res<
     with_cs2(&handle, move |handle, say| {
         say(tr!("Reading the match…", "Lendo a partida…"));
         let read = handle.state::<App>().reel.lock().unwrap().take().filter(|r| r.0 == video); // when the rounds were listed
-        let videos = read.map_or_else(|| reel(&video), |r| Ok(r.1))?.shorts(&video, rounds, say, &|done, total| show_progress(handle, done, total), &handle.state::<App>().cancel)?;
+        let videos = read.map_or_else(|| reel(&video), |r| Ok(r.1))?.shorts(&video, rounds, say, &|done, total| show_progress(handle, done as f64, total), &handle.state::<App>().cancel)?;
         Ok(json!({ "folder": video.parent(), "videos": videos, "script": null, "failed": [] }))
     })
 }

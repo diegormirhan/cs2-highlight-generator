@@ -492,7 +492,7 @@ pub struct Outcome {
 
 /// `info`: of all `demos`, joined. `progress(done, total)`: clips recorded plus final videos joined.
 pub fn run(
-    s: &Settings, demos: &[PathBuf], info: &Info, skip: &HashSet<i32>, say: Say, progress: &dyn Fn(usize, usize), cancel: &Arc<AtomicBool>,
+    s: &Settings, demos: &[PathBuf], info: &Info, skip: &HashSet<i32>, say: Say, progress: &dyn Fn(f64, usize), cancel: &Arc<AtomicBool>,
 ) -> Res<Outcome> {
     let ffmpeg = s.ffmpeg_path()?;
     let script = s.recorder == "script";
@@ -546,7 +546,7 @@ pub fn run(
     if done > 0 {
         say(&t!("{done} clips were already done.", "{done} clipes já estavam prontos."));
     }
-    progress(done, total);
+    progress(done as f64, total);
 
     let (mut failed, mut tried) = (vec![], 0);
     let look = format!("{}{}{}", crate::skins::tag(s), s.sky, s.filter);
@@ -638,12 +638,12 @@ pub fn run(
                 say(tr!("Warning: the camera path was left out of this play.", "Aviso: o caminho da câmera ficou de fora nesta jogada."));
                 if j.kind == Kind::Replay {
                     done += 1; // nothing of it to show
-                    progress(done, total);
+                    progress(done as f64, total);
                     continue;
                 }
             }
             let wet = exposure.get(n).filter(|_| played != *demo).map_or("", String::as_str);
-            if !session.record_wet(j, &path, camera.as_deref(), wet)? {
+            if !session.record_wet(j, &path, camera.as_deref(), wet, &|part| progress(done as f64 + part, total))? {
                 let _ = std::fs::remove_file(&path);
                 say(&t!("Warning: clip {} failed.", "Aviso: o clipe {} falhou.", j.name));
                 failed.push(j.name.clone());
@@ -653,7 +653,7 @@ pub fn run(
                 }
             }
             done += 1;
-            progress(done, total);
+            progress(done as f64, total);
         }
         idle = session;
     }
@@ -675,7 +675,7 @@ pub fn run(
     let count = std::cell::Cell::new(done);
     let studio = Studio { s, ffmpeg: &ffmpeg, encoder: &encoder, roots: &roots, root: &root, demos, info, music: music.as_deref(), past: &past, say, cancel, step: &|| {
         count.set(count.get() + 1);
-        progress(count.get(), total)
+        progress(count.get() as f64, total)
     } };
     let mut videos = vec![];
     for (kind, jobs) in finals {

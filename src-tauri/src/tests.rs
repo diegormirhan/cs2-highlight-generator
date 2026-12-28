@@ -254,7 +254,7 @@ fn real_doorways() {
         extra::copy(&path,&copy,&extras).unwrap();
         let mut session = cs2::Session::next(idle,&s,&encoder,&copy,&out.join(format!("{map}.log")),&cancel,&say).unwrap();
         let video = out.join(format!("{map}.mp4"));
-        assert!(session.record_wet(&job,&video,None,&wet[0]).unwrap());
+        assert!(session.record_wet(&job,&video,None,&wet[0], &|_| {}).unwrap());
         assert!(video.with_extension("wet").is_file(), "{map}");
         idle = Some(session);
         done.insert(map.clone());

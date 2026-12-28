@@ -19,6 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+// Only a tick reached during playback counts. Echoed commands and old ticks do not.
+fn clip_tick(line: &str, previous: i32, stop: i32) -> Option<i32> {
+    line.trim().strip_prefix("HL_CLIP_TICK ")?.parse().ok().filter(|&t| t > previous && t < stop)
+}
+
 /// Set for recording and put back on close: CS2 may sync some of them to the Steam Cloud.
 const CVARS: &[(&str, &str)] = &[
     ("engine_no_focus_sleep", "0"),
@@ -252,13 +257,23 @@ impl Netcon {
     }
 
     fn wait_line(&self, timeout: f64, since: usize, hit: impl Fn(&str) -> bool) -> Res<bool> {
-        let t = Instant::now();
+        self.wait_progress(timeout, since, hit, |_| false)
+    }
+
+    fn wait_progress(&self, timeout: f64, mut since: usize, hit: impl Fn(&str) -> bool, mut advanced: impl FnMut(&str) -> bool) -> Res<bool> {
+        let mut t = Instant::now();
         loop {
             if self.cancel.load(Relaxed) {
                 return Err(cancelled().into());
             }
-            if self.last(since, &hit).is_some() {
-                return Ok(true);
+            let end = self.mark();
+            if end > since {
+                let lines = self.lines.lock().unwrap()[since..end].to_vec();
+                since = end;
+                for line in lines {
+                    if hit(&line) { return Ok(true) }
+                    if advanced(&line) { t = Instant::now() }
+                }
             }
             if self.last(0, |l| l.contains("ConnectToGlobalUser failed")).is_some() {
                 return Err(steam_not_ready().into());
@@ -599,10 +614,10 @@ impl<'a> Session<'a> {
     /// hands over to my first person where it ends.
     #[cfg(test)]
     pub fn record(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>) -> Res<bool> {
-        self.record_wet(job, out, points, "")
+        self.record_wet(job, out, points, "", &|_| {})
     }
 
-    pub fn record_wet(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>, wet: &str) -> Res<bool> {
+    pub fn record_wet(&mut self, job: &Job, out: &Path, points: Option<&[crate::cine::Point]>, wet: &str, progress: &dyn Fn(f64)) -> Res<bool> {
         if std::mem::replace(&mut self.dirty, job.stop >= job.round_end) {
             // Seeking leaves it there; seeing a round start takes it away.
             self.con.send("demo_pause");
@@ -665,6 +680,10 @@ impl<'a> Session<'a> {
                 self.con.send(c);
             }
         }
+        // Two seconds of demo can take much longer with slow motion and motion blur.
+        for tick in (job.start + 128..job.stop).step_by(128) {
+            self.con.send(&format!("mirv_cmd addAtTick {tick} echo HL_CLIP_TICK {tick}"));
+        }
         for (t, slot) in &job.switches {
             self.con.send(&format!("mirv_cmd addAtTick {t} spec_player {}", slot + 1));
         }
@@ -676,8 +695,15 @@ impl<'a> Session<'a> {
             self.con.send(&if job.lead < job.start { format!("mirv_cmd addAtTick {} {c}", job.start) } else { c });
         }
         self.con.send("demo_resume");
-        // Normally faster than real time; 10x + margin covers a slow PC.
-        let done = self.con.wait_line(60.0 + 10.0 * ((job.stop - job.lead) * job.rate() as i32) as f64 / 64.0, mark, |l| clip_done(l, job.stop - job.start, !wet.is_empty()));
+        // Limit inactivity, not total capture time. Only the end marker can complete a clip.
+        let mut previous = job.start;
+        let span = job.stop - job.start;
+        let done = self.con.wait_progress(120.0, mark, |l| clip_done(l, span, !wet.is_empty()), |line| {
+            let Some(tick) = clip_tick(line, previous, job.stop) else { return false };
+            previous = tick;
+            progress((tick - job.start) as f64 / span as f64);
+            true
+        });
         for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
@@ -769,6 +795,40 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_can_outlast_the_idle_timeout_but_not_stall() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let con = Netcon::connect(listener.local_addr().unwrap().port(), &dir.path().join("console.log"), 2, Default::default()).unwrap();
+        let (mut game, _) = listener.accept().unwrap();
+        let writer = std::thread::spawn(move || {
+            for tick in [128, 256, 384, 512] {
+                sleep(0.25);
+                writeln!(game, "HL_CLIP_TICK {tick}").unwrap();
+            }
+            writeln!(game, "HL_CLIP_DONE").unwrap();
+            game
+        });
+        let mut previous = 0;
+        assert!(con.wait_progress(0.75, 0, |l| clip_done(l, 640, false), |line| {
+            let Some(tick) = clip_tick(line, previous, 640) else { return false };
+            previous = tick;
+            true
+        }).unwrap());
+        let _game = writer.join().unwrap();
+        assert_eq!(previous, 512);
+        assert!(!con.wait_line(0.1, con.mark(), |_| false).unwrap());
+    }
+
+    #[test]
+    fn long_round_progress_only_counts_new_playback_ticks() {
+        assert_eq!(clip_tick("HL_CLIP_TICK 60820", 60692, 67495), Some(60820));
+        for line in ["HL_CLIP_TICK 60820", "HL_CLIP_TICK 60692", "HL_CLIP_TICK 67495",
+            ">>> mirv_cmd addAtTick 60948 echo HL_CLIP_TICK 60948", "HL_CLIP_DONE"] {
+            assert_eq!(clip_tick(line, 60820, 67495), None);
+        }
+    }
 
     #[test]
     fn a_finished_recording_can_lose_the_echo() {

@@ -38,6 +38,7 @@ export function Run({ run, cancel, back }: { run: RunState; cancel: () => void; 
   useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }); }, [run.log.length, details]);
   const leave = <Button onClick={back}>{run.shorts ? tr("Back to the video", "Voltar ao vídeo") : tr("Back to the match", "Voltar à partida")}</Button>;
   const value = run.total ? run.done / run.total : 0;
+  const clipPercent = Math.floor((run.done % 1) * 100);
 
   return (
     <div className="page run-page">
@@ -64,7 +65,8 @@ export function Run({ run, cancel, back }: { run: RunState; cancel: () => void; 
             <strong>{Math.round(value * 100)}<small>%</small></strong>
           </div>
           <h1 aria-live="polite">{run.cancelling ? tr("Canceling…", "Cancelando…") : run.text || tr("Getting ready…", "Preparando…")}</h1>
-          <p>{remaining(run) || (run.shorts ? tr("With the clips already recorded. CS2 does not open.", "Com os clipes já gravados. O CS2 não abre.") : tr("CS2 records hidden. You can use the PC as usual.", "O CS2 grava escondido. Pode usar o PC normalmente."))}</p>
+          <p>{clipPercent > 0 && !run.cancelling ? tr(`${clipPercent}% of this clip recorded`, `${clipPercent}% deste clipe gravado`) :
+            remaining(run) || (run.shorts ? tr("With the clips already recorded. CS2 does not open.", "Com os clipes já gravados. O CS2 não abre.") : tr("CS2 records hidden. You can use the PC as usual.", "O CS2 grava escondido. Pode usar o PC normalmente."))}</p>
           <div className="actions"><Button onClick={cancel} disabled={run.cancelling}>{tr("Cancel", "Cancelar")}</Button></div>
         </>}
       </div>
