@@ -177,6 +177,12 @@ fn borderless(video: &str, w: u32, h: u32) -> String {
     })
 }
 
+// Read before the game starts: Steam may replace the recording copy at launch.
+fn crosshair_commands(text: &str) -> Vec<String> {
+    let setting = Regex::new(r#"(?m)^\s*"(cl_crosshair[a-z0-9_]*|crosshair)"\s+"(-?[0-9]+(?:\.[0-9]+)?|true|false)"\s*$"#).unwrap();
+    setting.captures_iter(text).map(|c| format!("{} {}", &c[1], &c[2])).collect()
+}
+
 /// Fresh copy of the user's CS2 configuration (crosshair, viewmodel…) with a borderless window. Returns its folder.
 fn recording_config(w: u32, h: u32) -> Res<PathBuf> {
     let root = app_dir().join("cs2_config");
@@ -185,9 +191,10 @@ fn recording_config(w: u32, h: u32) -> Res<PathBuf> {
     fs::create_dir_all(&cfg).map_err(err)?;
     let account = steam::active_user().to_string();
     let user = [steam::find_steam()?, "userdata".into(), account.into(), "730".into(), "local".into(), "cfg".into()];
-    for f in fs::read_dir(user.iter().collect::<PathBuf>()).into_iter().flatten().flatten().map(|e| e.path()) {
+    for entry in fs::read_dir(user.iter().collect::<PathBuf>()).map_err(err)? {
+        let f = entry.map_err(err)?.path();
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if name.ends_with(".vcfg") {
+        if name.ends_with(".vcfg") || name.ends_with(".vcfg_lastclouded") {
             fs::copy(&f, cfg.join(&name)).map_err(err)?;
         } else if name == "cs2_video.txt" {
             fs::write(cfg.join(&name), borderless(&fs::read_to_string(&f).map_err(err)?, w, h)).map_err(err)?;
@@ -326,6 +333,7 @@ pub struct Session<'a> {
     focus: bool,
     volume: String, // zero between clips: snd_mute_losefocus lets a bang through when a recording ends
     restore: Vec<(String, String)>,
+    crosshair: Vec<String>,
     pov_hud: bool,
     pov_on: bool,
     dirty: bool, // the last clip went past the end of its round: the result may still be on the screen
@@ -359,6 +367,7 @@ impl<'a> Session<'a> {
         ensure_hlae_ffmpeg(&hlae, &ffmpeg)?;
         let (w, h) = s.record_size();
         let config = recording_config(w, h)?;
+        let crosshair = crosshair_commands(&fs::read_to_string(config.join("cfg/cs2_user_convars_0_slot0.vcfg")).map_err(err)?);
         let dem = address(&cs2, demo);
         let game = args![
             "-steam", "-insecure", "-windowed", "-noborder", "-w", w, "-h", h, "-novid", "-netconport", s.netcon_port,
@@ -394,7 +403,7 @@ impl<'a> Session<'a> {
             say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
         }
         let pov_hud = skins && !s.clean_hud;
-        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blurred(), focus: s.focus, volume: "1".into(), restore: vec![], pov_hud, pov_on: false, dirty: false, say };
+        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blurred(), focus: s.focus, volume: "1".into(), restore: vec![], crosshair, pov_hud, pov_on: false, dirty: false, say };
         me.dress(s)?;
         if let Some(old) = me.con.get("volume")? {
             me.volume = old.clone();
@@ -458,6 +467,7 @@ impl<'a> Session<'a> {
         if self.restore.is_empty() {
             self.con.send("demoui"); // toggle: hides the playback bar of the first demo; in the next ones it would show it
         }
+        for cmd in &self.crosshair { self.con.send(cmd); }
         for (k, v) in CVARS.iter().chain(if s.clean_hud { CLEAN_HUD } else { FULL_HUD }) {
             if !self.restore.iter().any(|r| r.0 == *k) {
                 if let Some(old) = self.con.get(k)? { self.restore.push((k.to_string(), old)) }
@@ -827,6 +837,7 @@ impl Drop for Session<'_> {
         for (k, v) in &self.restore {
             self.con.send(&format!("{k} {v}"));
         }
+        for cmd in &self.crosshair { self.con.send(cmd); }
         self.con.send("host_writeconfig");
         self.con.send("quit");
         for _ in 0..30 {
@@ -865,6 +876,21 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_crosshair_settings_from_the_player_are_applied() {
+        let text = r#"
+            "cl_crosshairstyle" "4"
+            "cl_crosshairsize" "1.280643"
+            "cl_crosshairgap" "-2"
+            "cl_crosshair_recoil" "false"
+            "cl_crosshaircolor_r" "57"
+            "volume" "0.5"
+            "cl_crosshairdot" "1;quit"
+        "#;
+        assert_eq!(crosshair_commands(text), ["cl_crosshairstyle 4", "cl_crosshairsize 1.280643",
+            "cl_crosshairgap -2", "cl_crosshair_recoil false", "cl_crosshaircolor_r 57"]);
+    }
 
     #[test]
     fn blur_keeps_every_pixel_and_timestamp() {
