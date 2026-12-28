@@ -42,6 +42,15 @@ const FEED: &str = "mirv_deathmsg lifetimeMod 100";
 /// Motion blur: CS2 gives this many frames for each one of the clip, and the last `SHUTTER` of them are mixed.
 const BLUR: u32 = 8;
 const SHUTTER: u32 = 3;
+
+fn blur_filter() -> String {
+    // The old tmix + framestep kept outputs 0, 8, 16, ... . Only inputs
+    // 0, 6, 7, 8, 14, 15, 16, ... contribute to those exact same pictures.
+    // Keep the original timestamps, including the last partial group.
+    let offset = SHUTTER - 1;
+    format!("select='lt(mod(n+{offset},{BLUR}),{SHUTTER})',tmix=frames={SHUTTER},select='not(mod(n,{SHUTTER}))',fps=source_fps/{BLUR}:eof_action=pass")
+}
+
 const CLEAN_HUD: &[(&str, &str)] = &[("cl_draw_only_deathnotices", "1")];
 /// The whole HUD without what only a spectator sees: key hints, full radar.
 const FULL_HUD: &[(&str, &str)] = &[
@@ -394,12 +403,17 @@ impl<'a> Session<'a> {
         me.con.send("volume 0");
         if s.feed { me.con.send(FEED) }
         // "hlblur" is for the clips; the pictures, taken with "hl", stay sharp.
-        for (name, filter) in [("hl", String::new()), ("hlblur", format!("-vf tmix=frames={SHUTTER},framestep={BLUR} "))] {
+        let codec = encoder_args(encoder, &s.bitrate, true).join(" ");
+        let output = "-video_track_timescale 90000 {QUOTE}{AFX_STREAM_PATH}/video.mp4{QUOTE}";
+        for name in ["hl", "hlblur"] {
             me.con.send(&format!("mirv_streams settings remove {name}"));
-            me.con.send(&format!(
-                "mirv_streams settings add ffmpeg {name} \"{filter}{} -video_track_timescale 90000 {{QUOTE}}{{AFX_STREAM_PATH}}/video.mp4{{QUOTE}}\"",
-                encoder_args(encoder, &s.bitrate, true).join(" ")
-            ));
+            // Keep each console command short enough for CS2.
+            if name == "hlblur" {
+                me.con.send(&format!("mirv_streams settings add ffmpeg {name} \"-vf {}\"", blur_filter()));
+                me.con.send(&format!("mirv_streams settings edit {name} options+ \" {codec} {output}\""));
+            } else {
+                me.con.send(&format!("mirv_streams settings add ffmpeg {name} \"{codec} {output}\""));
+            }
         }
         me.con.send("mirv_streams record screen enabled 1");
         me.con.send("mirv_streams record screen settings hl");
@@ -851,6 +865,21 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_keeps_every_pixel_and_timestamp() {
+        let Ok(ffmpeg) = Settings::default().ffmpeg_path() else { return };
+        for (rate, count) in [(480, 1), (480, 24), (960, 25), (960, 103)] {
+            let frames = |filter: &str| {
+                let source = format!("testsrc2=s=128x72:r={rate},format=bgr24,trim=end_frame={count}");
+                let output = command(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", &source,
+                    "-vf", filter, "-pix_fmt", "bgr24", "-f", "framemd5", "-"]).output().unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                output.stdout
+            };
+            assert_eq!(frames(&blur_filter()), frames("tmix=frames=3,framestep=8"));
+        }
+    }
 
     #[test]
     fn joining_normal_and_double_rate_keeps_the_audio_clock() {
