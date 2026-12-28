@@ -301,8 +301,8 @@ pub struct Saved {
 }
 
 fn read(path: &Path) -> Option<Saved> {
-    let name = regex::Regex::new(r"^Replay_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.*)_(\d+)m(\d\d)s( \(\d+\))?\.mp4$").unwrap();
-    let c = name.captures(path.file_name()?.to_str()?)?;
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^Replay_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.*)_(\d+)m(\d\d)s( \(\d+\))?\.mp4$").unwrap());
+    let c = NAME.captures(path.file_name()?.to_str()?)?;
     let m = path.metadata().ok().filter(|m| m.is_file())?;
     let date = DateTime::<Local>::from(m.modified().ok()?).timestamp_millis();
     Some(Saved { path: path.into(), app: c[1].into(), date, size: m.len(), seconds: c[2].parse::<u64>().ok()? * 60 + c[3].parse::<u64>().ok()? })

@@ -29,6 +29,7 @@ pub struct Upload {
     state: &'static str,
     percent: f64,
     id: String,
+    publish_at: Option<String>,
     problem: String, // with "done": why it is there without its thumbnail
 }
 
@@ -41,6 +42,20 @@ pub struct Youtube {
 }
 
 impl Youtube {
+    fn reserve(&self, video: &str, publish_at: Option<String>) -> Res<()> {
+        let mut now = self.upload.lock().unwrap();
+        if ["sending", "thumbnail"].contains(&now.state) {
+            return Err(tr!("Wait for the other video to finish.", "Espere o outro vídeo terminar.").into());
+        }
+        self.stop.store(false, Relaxed);
+        *now = Upload { video: video.into(), state: "sending", publish_at, ..Default::default() };
+        Ok(())
+    }
+
+    fn ask(&self, options: &[(&str, &str)]) -> Res<Answer> {
+        curl(Path::new("."), &[&[("max-time", "60")], options].concat(), self, &|_| ())
+    }
+
     pub fn now(&self) -> Upload {
         self.upload.lock().unwrap().clone()
     }
@@ -99,6 +114,7 @@ impl Answer {
 /// A request by the curl of Windows, from `folder`. `progress`, in %. The options go by its input: other programs can read a command
 /// line, and these have the keys.
 fn curl(folder: &Path, options: &[(&str, &str)], state: &Youtube, progress: &(dyn Fn(f64) + Sync)) -> Res<Answer> {
+    if state.stop.load(Relaxed) { return Err("canceled".into()) }
     let mut p = command(&tools::system("curl.exe")).args(["-K", "-"]).current_dir(folder)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
     let (mut input, mut output, errors) = (p.stdin.take().unwrap(), p.stdout.take().unwrap(), p.stderr.take().unwrap());
@@ -111,7 +127,7 @@ fn curl(folder: &Path, options: &[(&str, &str)], state: &Youtube, progress: &(dy
     let _ = input.write_all(format!("include\nprogress-bar\nconnect-timeout = 20\nuser-agent = CS2-Highlights\n{lines}").as_bytes());
     drop(input);
     let mut out = vec![];
-    std::thread::scope(|s| {
+    let read = std::thread::scope(|s| {
         s.spawn(|| {
             for bar in BufReader::new(errors).split(b'\r').map_while(Result::ok) { // "#####      12.3%"
                 let bar = String::from_utf8_lossy(&bar);
@@ -121,16 +137,18 @@ fn curl(folder: &Path, options: &[(&str, &str)], state: &Youtube, progress: &(dy
             }
         });
         output.read_to_end(&mut out)
-    }).map_err(err)?;
+    });
     if let Some(mut p) = state.curl.lock().unwrap().take() {
+        if read.is_err() { let _ = p.kill(); }
         let _ = p.wait();
     }
+    read.map_err(err)?;
     Ok(Answer::read(&String::from_utf8_lossy(&out)))
 }
 
 /// A short one.
 fn ask(options: &[(&str, &str)]) -> Res<Answer> {
-    curl(Path::new("."), &[&[("max-time", "60")], options].concat(), &Youtube::default(), &|_| ())
+    Youtube::default().ask(options)
 }
 
 fn bearer(key: &str) -> String {
@@ -286,10 +304,14 @@ fn wait(door: &TcpListener, state: &str, going: impl Fn() -> bool) -> Res<Option
 
 /// Asks Google for a key, in exchange for `with`.
 fn token(keys: &Keys, with: &[(&str, &str)]) -> Res<Answer> {
+    request_token(keys, with, &Youtube::default())
+}
+
+fn request_token(keys: &Keys, with: &[(&str, &str)], state: &Youtube) -> Res<Answer> {
     let fields: Vec<String> = [("client_id", keys.id.as_str()), ("client_secret", &keys.secret)].iter().chain(with).map(|(k, v)| format!("{k}={v}")).collect();
     let mut options = vec![("url", "https://oauth2.googleapis.com/token")];
     options.extend(fields.iter().map(|f| ("data-urlencode", f.as_str())));
-    ask(&options)
+    state.ask(&options)
 }
 
 /// The person signs in on Google's page, in their browser. It ends with the account saved, or when they give up.
@@ -325,8 +347,12 @@ pub fn sign_out(state: &Youtube) -> Res<()> {
 
 /// The key of the requests, which lasts an hour.
 fn access() -> Res<String> {
+    upload_access(&Youtube::default())
+}
+
+fn upload_access(state: &Youtube) -> Res<String> {
     let a: Account = load(ACCOUNT).ok_or(tr!("Sign in to YouTube first.", "Entre no YouTube primeiro."))?;
-    let r = token(&keys()?, &[("grant_type", "refresh_token"), ("refresh_token", &a.token)])?;
+    let r = request_token(&keys()?, &[("grant_type", "refresh_token"), ("refresh_token", &a.token)], state)?;
     if r.body["error"] == "invalid_grant" {
         let _ = forget(ACCOUNT);
         return Err(tr!("The sign-in to YouTube expired. Sign in again.", "O acesso ao YouTube venceu. Entre de novo.").into());
@@ -347,20 +373,13 @@ fn tell(handle: &AppHandle, change: impl FnOnce(&mut Upload)) {
 }
 
 /// Sends the video in the background. The event "publish" tells the page how it goes.
-pub fn publish(handle: AppHandle, entry: Entry, privacy: String, kids: bool) -> Res<()> {
-    let entry = library::save(entry)?; // the list has what was published, and the thumbnail a copy that does not change meanwhile
-    let state = handle.state::<Youtube>();
-    {
-        let mut now = state.upload.lock().unwrap();
-        if ["sending", "thumbnail"].contains(&now.state) {
-            return Err(tr!("Wait for the other video to finish.", "Espere o outro vídeo terminar.").into());
-        }
-        *now = Upload { video: entry.video.clone(), state: "sending", ..Default::default() };
-    }
-    state.stop.store(false, Relaxed);
+pub fn publish(handle: AppHandle, entry: Entry, privacy: String, kids: bool, publish_at: Option<String>) -> Res<()> {
+    let publish_at = publish_at.as_deref().map(schedule).transpose()?;
+    // A rejected second publish must not overwrite the first one's metadata or thumbnail.
+    handle.state::<Youtube>().reserve(&entry.video, publish_at.clone())?;
     tell(&handle, |_| ());
     std::thread::spawn(move || {
-        let sent = send(&handle, &entry, &privacy, kids);
+        let sent = library::save(entry).and_then(|e| send(&handle, &e, &privacy, kids, publish_at));
         let gave_up = handle.state::<Youtube>().stop.load(Relaxed);
         if let Some(e) = sent.as_ref().err().filter(|_| !gave_up) {
             log(&format!("YouTube: {e}"));
@@ -374,31 +393,50 @@ pub fn publish(handle: AppHandle, entry: Entry, privacy: String, kids: bool) -> 
     Ok(())
 }
 
-/// What YouTube needs to know of a video. Its visibility always goes: without it, YouTube makes the video public.
-fn about(entry: &Entry, privacy: &str, kids: bool) -> Value {
-    json!({
+// A past publishAt would make the upload public immediately.
+fn schedule(input: &str) -> Res<String> {
+    chrono::DateTime::parse_from_rfc3339(input).ok()
+        .filter(|date| date.timestamp() > chrono::Utc::now().timestamp())
+        .map(|date| date.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .ok_or_else(|| tr!("Choose a future date and time.", "Escolha um horário futuro.").into())
+}
+
+fn about(entry: &Entry, privacy: &str, kids: bool, publish_at: Option<&str>) -> Res<Value> {
+    let mut status = json!({ "privacyStatus": privacy, "selfDeclaredMadeForKids": kids });
+    if let Some(at) = publish_at {
+        status["privacyStatus"] = json!("private");
+        status["publishAt"] = json!(schedule(at)?); // recheck after obtaining the access token
+    }
+    Ok(json!({
         "snippet": { "title": entry.title.trim(), "description": entry.description, "tags": entry.tags, "categoryId": "20" }, // Gaming
-        "status": { "privacyStatus": privacy, "selfDeclaredMadeForKids": kids },
-    })
+        "status": status,
+    }))
 }
 
 /// Returns why the video is there without its thumbnail, or nothing.
-fn send(handle: &AppHandle, entry: &Entry, privacy: &str, kids: bool) -> Res<String> {
+fn send(handle: &AppHandle, entry: &Entry, privacy: &str, kids: bool, publish_at: Option<String>) -> Res<String> {
     let (state, video) = (handle.state::<Youtube>(), Path::new(&entry.video));
     let size = video.metadata().map_err(|_| t!("The file is no longer at {}.", "O arquivo não está mais em {}.", entry.video))?.len();
-    let key = access()?;
-    let session = begin(API, &key, &about(entry, privacy, kids), size)?;
-    let id = upload(&session, key, &access, video, size, &state, &|percent| tell(handle, |u| u.percent = percent))?;
-    if let Err(e) = library::link_youtube(&entry.video, &id) {
-        log(&format!("YouTube: the video is there, but the list was not saved: {e}")); // never a failure: the person would publish it twice
+    if size == 0 { return Err(tr!("The video is empty.", "O vídeo está vazio.").into()) }
+    let key = upload_access(&state)?;
+    let session = begin(API, &key, &about(entry, privacy, kids, publish_at.as_deref())?, size, &state)?;
+    let due = publish_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp());
+    let id = upload(&session, key, &|| upload_access(&state), video, size, &state, &|percent| tell(handle, |u| u.percent = percent), due)?;
+    let mut warnings = Vec::new();
+    if let Err(e) = library::link_youtube(&entry.video, &id, publish_at) {
+        log(&format!("YouTube: the video is there, but the list was not saved: {e}"));
+        warnings.push(tr!("Uploaded, but the local link could not be saved. Do not upload again.", "Enviado, mas não foi possível salvar o link local. Não envie de novo.").to_string());
     }
     tell(handle, |u| (u.state, u.percent, u.id) = ("thumbnail", 100.0, id.clone()));
-    Ok(if entry.thumbnail.is_empty() { String::new() } else { thumbnail(&id, entry, &state).err().unwrap_or_default() })
+    if !entry.thumbnail.is_empty() {
+        if let Err(e) = thumbnail(&id, entry, &state) { warnings.push(e); }
+    }
+    Ok(warnings.join(" "))
 }
 
 /// Opens a session for a video of `size` bytes: the address to send it to.
-fn begin(api: &str, key: &str, about: &Value, size: u64) -> Res<String> {
-    let r = ask(&[
+fn begin(api: &str, key: &str, about: &Value, size: u64, state: &Youtube) -> Res<String> {
+    let r = state.ask(&[
         ("url", &format!("{api}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")), ("header", &bearer(key)),
         ("header", "Content-Type: application/json; charset=UTF-8"), ("header", &format!("X-Upload-Content-Length: {size}")), ("header", "X-Upload-Content-Type: video/mp4"),
         ("data-raw", &about.to_string()),
@@ -407,62 +445,99 @@ fn begin(api: &str, key: &str, about: &Value, size: u64) -> Res<String> {
 }
 
 /// What is left of the file, in one of its own: the new versions of curl refuse to start an upload in the middle.
-fn rest_of(video: &Path, from: u64) -> Res<tempfile::TempPath> {
+fn rest_of(video: &Path, from: u64, state: &Youtube) -> Res<tempfile::TempPath> {
     let (mut all, mut rest) = (std::fs::File::open(video).map_err(err)?, tempfile::NamedTempFile::new().map_err(err)?);
     all.seek(SeekFrom::Start(from)).map_err(err)?;
-    std::io::copy(&mut all, &mut rest).map_err(err)?;
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        if state.stop.load(Relaxed) { return Err("canceled".into()) }
+        let n = all.read(&mut buf).map_err(err)?;
+        if n == 0 { break }
+        rest.write_all(&buf[..n]).map_err(err)?;
+    }
     Ok(rest.into_temp_path())
 }
 
 /// Sends the file and returns the id of the video. When the connection drops, asks YouTube how much arrived and goes on from there.
-/// `renew`: another key, as a long one outlives the first.
-fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &Path, size: u64, state: &Youtube, progress: &(dyn Fn(f64) + Sync)) -> Res<String> {
+/// `renew`: another key, as a long one outlives the first. `due`: when it goes public (Unix time): a video that arrives after it would
+/// be published at once, so the rest is not sent.
+fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &Path, size: u64, state: &Youtube, progress: &(dyn Fn(f64) + Sync), due: Option<i64>) -> Res<String> {
     let (mut auth, mut from, mut misses) = (bearer(&key), 0u64, 0);
     let all = format!("Content-Range: bytes */{size}");
+    let remaining = || due.map(|at| at - chrono::Utc::now().timestamp() - 10);
+    let check_time = || match remaining() {
+        Some(..=0) => Err(tr!("Too little time to finish uploading. Choose a later time.", "Faltou tempo para concluir o envio. Escolha um horário mais tarde.")),
+        left => Ok(left),
+    };
     loop {
-        let rest = if from > 0 { Some(rest_of(video, from)?) } else { None };
+        if state.stop.load(Relaxed) { return Err("canceled".into()) }
+        check_time()?;
+        if size == 0 || video.metadata().map_err(err)?.len() != size {
+            return Err(tr!("The video changed during upload.", "O vídeo mudou durante o envio.").into());
+        }
+        let rest = if from > 0 { Some(rest_of(video, from, state)?) } else { None };
         let (file, part) = (rest.as_deref().unwrap_or(video), format!("Content-Range: bytes {from}-{}/{size}", size.saturating_sub(1)));
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let mut options = vec![("url", session), ("header", &auth), ("header", "Content-Type: video/mp4"), ("upload-file", &name), ("speed-limit", "1"), ("speed-time", "60")];
         if from > 0 {
             options.push(("header", &part));
         }
+        // Copying the unsent part or waking from sleep can consume the remaining time.
+        let left = check_time()?.map(|s| s.to_string());
+        if let Some(s) = &left { options.push(("max-time", s)) }
         let mut r = curl(file.parent().unwrap_or(Path::new(".")), &options, state, &|p| progress((from as f64 * 100.0 + p * (size - from) as f64) / size as f64))?;
+        let mut queried = false;
         loop {
             match r.code {
-                200 | 201 => return r.body["id"].as_str().map(str::to_string).ok_or_else(|| problem(&r)),
+                200 | 201 => {
+                    // A dropped final response can leave only the HTTP headers. Query the same session.
+                    if let Some(id) = r.body["id"].as_str().filter(|id| !id.is_empty()) { return Ok(id.into()) }
+                }
                 308 => {
-                    let next = r.header("range").and_then(|x| x.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |last| last + 1); // "bytes=0-999": none arrived without it
+                    let next = match r.header("range") {
+                        None => 0,
+                        Some(range) => range.strip_prefix("bytes=0-").and_then(|s| s.parse::<u64>().ok())
+                            .and_then(|n| n.checked_add(1)).filter(|n| *n <= size).ok_or_else(|| problem(&r))?,
+                    };
+                    if next < from { return Err(problem(&r)) }
                     if next > from { misses = 0 }
                     from = next;
                 }
-                401 => auth = bearer(&renew()?),
+                401 => { check_time()?; auth = bearer(&renew()?); }
                 _ if r.later() => {}
                 _ => return Err(problem(&r)),
             }
-            let known = r.code == 308;
+            let known = r.code == 308 && from < size;
+            if known { check_time()?; }
+            // If the last response was lost, allow one status-only request even at the cutoff.
+            if queried && remaining().is_some_and(|s| s <= 0) {
+                return Err(tr!("Upload not confirmed. Check YouTube Studio before trying again.", "Envio sem confirmação. Confira o YouTube Studio antes de tentar de novo.").into());
+            }
             misses += 1;
             if misses > 12 { // some 5 minutes without an answer
                 return Err(problem(&r));
             }
-            if (misses > 1 || !known) && !state.rest(1 << misses.min(5)) {
+            let wait = (1 << misses.min(5)).min(remaining().unwrap_or(32).max(0)) as u32;
+            if (misses > 1 || !known) && !state.rest(wait) {
                 return Err("canceled".into());
             }
             if known { break }
-            r = ask(&[("url", session), ("header", &auth), ("header", &all), ("request", "PUT"), ("header", "Content-Type:"), ("data-raw", "")])?;
+            queried = true;
+            let timeout = remaining().unwrap_or(60).clamp(5, 60).to_string();
+            r = curl(Path::new("."), &[("max-time", &timeout), ("url", session), ("header", &auth), ("header", &all), ("request", "PUT"), ("header", "Content-Type:"), ("data-raw", "")], state, &|_| ())?;
         }
     }
 }
 
 fn thumbnail(id: &str, entry: &Entry, state: &Youtube) -> Res<()> {
-    let (key, picture) = (bearer(&access()?), Path::new(&entry.thumbnail)); // another key: sending the video may have taken more than an hour
+    let (key, picture) = (bearer(&upload_access(state)?), Path::new(&entry.thumbnail)); // another key: sending the video may have taken more than an hour
     if library::kind_of(Path::new(&entry.video)) == Some(plan::Kind::Short) { // YouTube only takes it once the Short is processed
         let status = format!("{API}/youtube/v3/videos?part=processingDetails&id={id}");
         for _ in 0..180 {
             if !state.rest(10) {
                 return Ok(());
             }
-            let r = ask(&[("url", &status), ("header", &key)])?;
+            let r = state.ask(&[("url", &status), ("header", &key)])?;
             if !r.later() && r.body["items"][0]["processingDetails"]["processingStatus"] != "processing" { break }
         }
     }
@@ -470,17 +545,21 @@ fn thumbnail(id: &str, entry: &Entry, state: &Youtube) -> Res<()> {
     let kind = if picture.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { "Content-Type: image/png" } else { "Content-Type: image/jpeg" };
     let r = curl(picture.parent().unwrap_or(Path::new(".")), &[
         ("url", &format!("{API}/upload/youtube/v3/thumbnails/set?videoId={id}&uploadType=media")), ("header", &key), ("header", kind), ("data-binary", &name), ("max-time", "300"),
-    ], &Youtube::default(), &|_| ())?;
+    ], state, &|_| ())?;
     match r.code {
         200 => Ok(()),
-        403 => Err(tr!("The thumbnail did not go: YouTube only takes it from channels verified by phone, in youtube.com/verify.", "A thumbnail não foi: o YouTube só aceita de canais verificados por telefone, em youtube.com/verify.").into()),
-        _ => Err(t!("The thumbnail did not go. {}", "A thumbnail não foi. {}", problem(&r))),
+        403 => Err(tr!("The thumbnail did not go: YouTube only takes it from channels verified by phone, in youtube.com/verify.", "Não foi possível enviar a capa. Verifique o canal por telefone em youtube.com/verify.").into()),
+        _ => Err(t!("The thumbnail did not go. {}", "Não foi possível enviar a capa. {}", problem(&r))),
     }
 }
 
 /// The page of the video just published, in the browser of the person.
 pub fn open(state: &Youtube) -> Res<()> {
     win::browse(&format!("https://youtu.be/{}", state.now().id))
+}
+
+pub fn edit_schedule(id: &str) -> Res<()> {
+    win::browse(&format!("https://studio.youtube.com/video/{}/edit", analytics::video_id(id)?))
 }
 
 mod analytics;
@@ -510,6 +589,65 @@ mod tests {
     }
 
     #[test]
+    fn only_one_upload_can_reserve_the_channel() {
+        let state = Youtube::default();
+        let barrier = std::sync::Barrier::new(2);
+        let attempt = |name| { barrier.wait(); state.reserve(name, None).is_ok() };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| attempt("first"));
+            let second = s.spawn(|| attempt("second"));
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+        assert!(state.working());
+        state.stop();
+        assert!(state.reserve("other", None).is_err());
+        assert!(state.stop.load(Relaxed));
+    }
+
+    #[test]
+    fn truncated_confirmation_and_complete_range_only_query_the_existing_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("short.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        let (url, fake) = server(|door| {
+            let (mut s, _, body) = hear(&door, |n| n);
+            assert_eq!(body, b"video");
+            s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{").unwrap();
+            drop(s);
+            for response in [
+                "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-4\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"id\":\"abc\"}",
+            ] {
+                let (mut s, head, body) = hear(&door, |n| n);
+                assert!(head.contains("Content-Range: bytes */5") && body.is_empty());
+                s.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let state = Youtube::default();
+        assert_eq!(upload(&url, "k".into(), &|| unreachable!(), &file, 5, &state, &|_| (), None), Ok("abc".into()));
+        fake.join().unwrap();
+        assert!(upload(&url, "k".into(), &|| unreachable!(), &file, 9, &state, &|_| (), None).is_err());
+        state.stop();
+        assert_eq!(rest_of(&file, 1, &state).unwrap_err(), "canceled");
+        assert!(state.ask(&[("url", &url)]).is_err());
+    }
+
+    #[test]
+    fn invalid_resume_range_never_seeks_outside_the_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("short.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        for end in [5, u64::MAX] {
+            let (url, fake) = server(move |door| {
+                let (mut s, ..) = hear(&door, |n| n);
+                write!(s, "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-{end}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            assert!(upload(&url, "k".into(), &|| unreachable!(), &file, 5, &Youtube::default(), &|_| (), None).is_err());
+            fake.join().unwrap();
+        }
+    }
+
+    #[test]
     fn goes_on_from_where_the_connection_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let (file, bytes) = (dir.path().join("meus_highlights.mp4"), (0..3_000_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>());
@@ -533,7 +671,7 @@ mod tests {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"id\":\"abc\"}").unwrap();
         });
         let seen = Mutex::new(vec![]);
-        let id = upload(&format!("{url}/up?id=1"), "old".into(), &|| Ok("new".into()), &file, 3_000_000, &Youtube::default(), &|p| seen.lock().unwrap().push(p));
+        let id = upload(&format!("{url}/up?id=1"), "old".into(), &|| Ok("new".into()), &file, 3_000_000, &Youtube::default(), &|p| seen.lock().unwrap().push(p), None);
         assert_eq!(id, Ok("abc".into()));
         fake.join().unwrap();
         let seen = seen.into_inner().unwrap();
@@ -551,12 +689,12 @@ mod tests {
             write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{no}", no.len()).unwrap();
         });
         let never = || -> Res<String> { unreachable!() };
-        let e = upload(&url, "k".into(), &never, &file, 5, &Youtube::default(), &|_| ()).unwrap_err();
+        let e = upload(&url, "k".into(), &never, &file, 5, &Youtube::default(), &|_| (), None).unwrap_err();
         fake.join().unwrap();
         assert!(e.contains("tomorrow") || e.contains("amanhã"), "{e}");
         let state = Youtube::default(); // nobody answers, and the person gives up
         state.stop();
-        assert_eq!(upload("http://127.0.0.1:9", "k".into(), &never, &file, 5, &state, &|_| ()), Err("canceled".into()));
+        assert_eq!(upload("http://127.0.0.1:9", "k".into(), &never, &file, 5, &state, &|_| (), None), Err("canceled".into()));
     }
 
     #[test]
@@ -570,8 +708,57 @@ mod tests {
             assert_eq!(said["status"], json!({ "privacyStatus": "private", "selfDeclaredMadeForKids": false }));
             s.write_all(b"HTTP/1.1 200 OK\r\nlocation: https://there/up?id=9\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        assert_eq!(begin(&url, "k", &about(&entry, "private", false), 77), Ok("https://there/up?id=9".into()));
+        assert_eq!(begin(&url, "k", &about(&entry, "private", false, None).unwrap(), 77, &Youtube::default()), Ok("https://there/up?id=9".into()));
         fake.join().unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_video_never_arrives_after_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, "video").unwrap();
+        // this address takes nothing: only the date can stop it before the first try
+        let e = upload("http://127.0.0.1:9", "k".into(), &|| unreachable!(), &file, 5, &Youtube::default(), &|_| (), Some(chrono::Utc::now().timestamp() + 5)).unwrap_err();
+        assert!(e.contains("Choose a later time") || e.contains("mais tarde"), "{e}");
+    }
+
+    #[test]
+    fn at_the_cutoff_only_ask_whether_the_video_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, "video").unwrap();
+        let (url, fake) = server(|door| {
+            let (mut s, _, body) = hear(&door, |n| n);
+            assert_eq!(body, b"video");
+            // No reply to the upload. Its time limit closes the connection.
+            s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            assert_eq!(s.read(&mut [0]).unwrap(), 0);
+            let (mut s, head, body) = hear(&door, |n| n);
+            assert!(body.is_empty() && head.contains("Content-Range: bytes */5"));
+            s.write_all(b"HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-2\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let due = chrono::Utc::now().timestamp() + 12;
+        let e = upload(&url, "k".into(), &|| unreachable!(), &file, 5, &Youtube::default(), &|_| (), Some(due)).unwrap_err();
+        fake.join().unwrap();
+        assert!(e.contains("Choose a later time") || e.contains("mais tarde"), "{e}");
+    }
+
+    #[test]
+    fn schedules_in_utc_without_publishing_early() {
+        let entry = Entry { publish_at: Some("2099-01-01T00:00:00Z".into()), ..Default::default() };
+        for (local, utc) in [
+            ("2098-12-31T23:30:00-03:00", "2099-01-01T02:30:00Z"),
+            ("2099-03-01T00:15:00+05:30", "2099-02-28T18:45:00Z"),
+        ] {
+            let body = about(&entry, "public", true, Some(local)).unwrap();
+            assert_eq!(body["status"], json!({"privacyStatus":"private","publishAt":utc,"selfDeclaredMadeForKids":true}));
+        }
+        for bad in ["", "2099-02-30T10:00:00Z", "2099-02-01T10:00", "2020-01-01T00:00:00Z"] {
+            assert!(about(&entry, "private", false, Some(bad)).is_err());
+        }
+        // A previous schedule must never leak into an immediate upload.
+        assert_eq!(about(&entry, "unlisted", false, None).unwrap()["status"],
+            json!({"privacyStatus":"unlisted","selfDeclaredMadeForKids":false}));
     }
 
     #[test]

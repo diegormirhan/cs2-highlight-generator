@@ -1,6 +1,6 @@
 [package]
 name = "cs2-highlights"
-version = "5.2.2"
+version = "6.0.0"
 edition = "2021"
 
 [lib]

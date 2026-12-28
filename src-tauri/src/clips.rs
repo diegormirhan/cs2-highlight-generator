@@ -481,10 +481,10 @@ pub fn list(s: &Settings) -> Vec<Saved> {
 }
 
 pub fn saved(dir: &Path) -> Vec<Saved> {
-    let name = regex::Regex::new(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+)_([^_ ]+)( \(\d+\))?\.mp4$").unwrap();
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+)_([^_ ]+)( \(\d+\))?\.mp4$").unwrap());
     let read = |e: fs::DirEntry| {
         let file = e.file_name().to_string_lossy().into_owned();
-        let c = name.captures(&file)?;
+        let c = NAME.captures(&file)?;
         let date = DateTime::<Local>::from(e.metadata().ok()?.modified().ok()?).timestamp_millis();
         Some(Saved { path: e.path(), map: c[1].into(), label: c[2].into(), date })
     };

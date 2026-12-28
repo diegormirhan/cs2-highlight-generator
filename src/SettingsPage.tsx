@@ -2,10 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
-import { type Accounts, api, type ClipOptions, type Settings, type Tool } from "./api";
-import { keyName } from "./Clips";
+import { type Accounts, api, type ClipOptions, keyName, type KillGap, type Settings, type Tool } from "./api";
 import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry, ZOOMS } from "./ui";
 import { tr } from "./i18n";
+import { ClutchTitle } from "./ClutchTitle";
+import { GapPreview, TransitionPreview } from "./EditingPreview";
 
 const SIZES: [string, string][] = [["1280x720", "720p"], ["1920x1080", "1080p"], ["2560x1440", "1440p"]];
 const ENCODERS: [string, string][] = [["h264_amf", tr("H.264 (AMD card)", "H.264 (placa AMD)")], ["hevc_amf", tr("HEVC (AMD card)", "HEVC (placa AMD)")], ["av1_amf", tr("AV1 (AMD card)", "AV1 (placa AMD)")], ["libx264", tr("H.264 (processor)", "H.264 (processador)")]];
@@ -201,8 +202,9 @@ export function ClipSettings({ settings, change }: Props) {
 }
 
 /** Settings of the videos the app makes, for the tabs of the matches and of the videos. */
-export function EffectsAndEditing({ settings: s, change }: Props) {
+export function EffectsAndEditing({ settings: s, change, gaps, clutches }: Props & { gaps?: KillGap[]; clutches?: { round: number; against: number }[] }) {
   return <>
+    {s.mode !== "match" && <ClutchTitle value={s.clutch_style} set={(clutch_style) => change({ clutch_style })} clutches={clutches} />}
     <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background, sky and rain are recorded in CS2: changing them records the clips again. Color and snow are not.", "Desfoques, céu e chuva são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e neve, não.")}>
       <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer. Off while it rains", "Giros mais suaves, mas a gravação demora mais. Desligado quando chove")} on={s.blur} set={(blur) => change({ blur })} />
       <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
@@ -213,25 +215,17 @@ export function EffectsAndEditing({ settings: s, change }: Props) {
       </Row>
     </Group>
     <Group title={tr("Editing", "Edição")}>
-      <Row label={tr("1xN title", "Título 1xN")} hint={tr("When you’re the last player alive on your team", "Quando só você está vivo no seu time")}>
-        <Select label={tr("1xN title", "Título 1xN")} value={s.clutch_style} set={(clutch_style) => change({ clutch_style })}
-          options={[["duel", tr("Duel", "Duelo")], ["radar", "Radar"], ["impact", tr("Impact", "Impacto")]]} />
-      </Row>
       <SwitchRow label={tr("Fixed kill feed", "Kill feed fixo")} hint={tr("Your kills stay on the screen until the round is over, even when it has cuts", "Suas kills ficam na tela até o fim do round, mesmo quando ele tem cortes")} on={s.feed} set={(feed) => change({ feed })} />
       <SwitchRow label={tr("Camera shake", "Tremor de câmera")} hint={tr("On kills with the AWP, the Deagle and grenades", "Nas kills de AWP, Deagle e granada")} on={s.shake} set={(shake) => change({ shake })} />
       <SwitchRow label={tr("Cinema bars", "Faixas pretas de cinema")} hint={tr("Above and below, while a camera flies to your eyes. Not in the Shorts", "Em cima e embaixo, enquanto uma câmera voa até os seus olhos. Não nos Shorts")} on={s.bars} set={(bars) => change({ bars })} />
-      <Row label={tr("Different from the last videos", "Diferente dos últimos vídeos")} hint={tr("How many videos back the effects must not repeat. At zero, always the same recipe", "Quantos vídeos para trás os efeitos não repetem. Em zero, sempre a mesma receita")}>
-        <Stepper label={tr("Videos to look back at", "Vídeos para comparar")} value={s.variety_memory} set={(variety_memory) => change({ variety_memory })} min={0} max={10} />
-      </Row>
-      <Row label={tr("Zoom of the Shorts", "Zoom dos Shorts")} hint={tr("Height of the game on a screen of 1920", "Altura do jogo na tela de 1920")}>
-        <Stepper label={tr("Height of the game in the Shorts", "Altura do jogo nos Shorts")} value={s.tall} set={(tall) => change({ tall })} min={1240} max={1920} step={20} />
-      </Row>
-      <Row label={tr("Join close kills", "Juntar kills próximas")} hint={tr("Kills of the same round up to this far apart have no cut between them", "Kills do mesmo round com até este intervalo ficam sem corte entre elas")}>
+      <Row label={tr("Join close kills", "Juntar kills próximas")} hint={tr("Keep a gap between two clips if it fits this limit", "Se o espaço entre dois clipes for de até esse tempo, o vídeo segue sem pular.")}>
         <Stepper label={tr("Join close kills", "Juntar kills próximas")} value={s.join_gap} set={(join_gap) => change({ join_gap })} min={0} max={20} unit=" s" />
       </Row>
-      <Row label={tr("Transition between clips", "Transição entre clipes")} hint={tr("At zero, a straight cut", "Em zero, o corte é seco")}>
+      <GapPreview settings={s} gaps={gaps} />
+      <Row label={tr("Transition between clips", "Transição entre clipes")} hint={tr("At zero, a straight cut. From 0.2 s, the scenes and the beat can change the effect and shorten the mix", "Em zero, corte seco. A partir de 0,2 s, as cenas e a batida podem mudar o efeito e encurtar a mistura")}>
         <Stepper label={tr("Transition between clips", "Transição entre clipes")} value={s.crossfade} set={(crossfade) => change({ crossfade })} min={0} max={1} step={0.1} unit=" s" />
       </Row>
+      <TransitionPreview seconds={s.crossfade} />
       <SwitchRow label={tr("Even out the volume", "Equilibrar o volume")} hint={tr("Brings the sound to the level YouTube uses", "Deixa o som no nível que o YouTube usa")} on={s.normalize_audio} set={(normalize_audio) => change({ normalize_audio })} />
     </Group>
   </>;

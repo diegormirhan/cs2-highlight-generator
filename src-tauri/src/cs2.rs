@@ -279,6 +279,7 @@ impl Netcon {
 
     fn wait_progress(&self, timeout: f64, mut since: usize, hit: impl Fn(&str) -> bool, mut advanced: impl FnMut(&str) -> bool) -> Res<bool> {
         let mut t = Instant::now();
+        let mut checked = 0;
         loop {
             if self.cancel.load(Relaxed) {
                 return Err(cancelled().into());
@@ -292,9 +293,10 @@ impl Netcon {
                     if advanced(&line) { t = Instant::now() }
                 }
             }
-            if self.last(0, |l| l.contains("ConnectToGlobalUser failed")).is_some() {
+            if self.last(checked, |l| l.contains("ConnectToGlobalUser failed")).is_some() {
                 return Err(steam_not_ready().into());
             }
+            checked = end;
             if self.closed.load(Relaxed) {
                 return Err(tr!("CS2 closed by itself while recording. Make it again: the finished clips are used.", "O CS2 fechou sozinho durante a gravação. Gere de novo: os clipes prontos são aproveitados.").into());
             }
@@ -609,7 +611,7 @@ impl<'a> Session<'a> {
         self.settle(mark)?;
         self.con.send("demo_resume");
         let done = self.con.wait_line(40.0, mark, |l| l.trim() == "HL_PORTRAIT");
-        for c in ["demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_campath enabled 0", "mirv_campath clear", "mirv_streams remove hlme", "cl_drawhud 1", "r_drawparticles 1", "spec_mode 1"] {
+        for c in ["mirv_cmd clear", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_campath enabled 0", "mirv_campath clear", "mirv_streams remove hlme", "cl_drawhud 1", "r_drawparticles 1", "spec_mode 1"] {
             self.con.send(c);
         }
         if !done? {
@@ -691,14 +693,31 @@ impl<'a> Session<'a> {
         let base = self.fps * job.rate() * if self.blur { BLUR } else { 1 };
         let mut parts = 1;
         let mut first = base;
+        // The text of a clutch goes behind the weapon, whose matte is recorded only in the slow moments: (part, from, to).
+        let gun = wet.is_empty() && job.card.is_some();
+        let mut guns: Vec<(usize, f64, f64)> = vec![];
         for &(a, b) in windows {
             for (tick, fps) in [(a, base * 2), (b, base)] {
-                if tick == job.start { first = fps; continue }
                 if tick >= job.stop { continue }
-                for cmd in ["mirv_streams record end".into(), format!("host_framerate {fps}"), "mirv_streams record start".into()] {
-                    self.con.send(&format!("mirv_cmd addAtTick {tick} {cmd}"));
+                if tick == job.start { first = fps } else {
+                    self.con.send(&format!("mirv_cmd addAtTick {tick} mirv_streams record end"));
+                    if gun { self.con.send(&format!("mirv_cmd addAtTick {tick} mirv_streams edit hlwet record {}", (tick == a) as u8)) }
+                    for cmd in [format!("host_framerate {fps}"), "mirv_streams record start".into()] {
+                        self.con.send(&format!("mirv_cmd addAtTick {tick} {cmd}"));
+                    }
+                    parts += 1;
                 }
-                parts += 1;
+                let at = |t: i32| (t.min(job.stop) - job.start) as f64 / crate::demo::TICKRATE as f64;
+                if gun && tick == a { guns.push((parts - 1, at(a), at(b))) }
+            }
+        }
+        if gun {
+            self.con.send("mirv_streams settings remove hlgun");
+            // with motion blur one frame of each `BLUR`: it could not keep up with all of them
+            let some = if self.blur { format!("select='not(mod(n,{BLUR}))',") } else { String::new() };
+            self.con.send(&format!("mirv_streams settings add ffmpeg hlgun \"-vf {some}scale=iw/2:ih/2:flags=fast_bilinear,format=gray,lut=y='if(gt(val,26),235,62)' -c:v libx264 -preset ultrafast -crf 12 -video_track_timescale 90000 {{QUOTE}}{{AFX_STREAM_PATH}}/mask.mp4{{QUOTE}}\""));
+            for c in ["mirv_streams add viewModelMatte hlwet".into(), "mirv_streams edit hlwet settings hlgun".into(), format!("mirv_streams edit hlwet record {}", guns.iter().any(|g| g.0 == 0) as u8)] {
+                self.con.send(&c);
             }
         }
         self.con.send(&format!("host_framerate {first}"));
@@ -744,7 +763,8 @@ impl<'a> Session<'a> {
             progress((tick - job.start) as f64 / span as f64);
             true
         });
-        for c in ["volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
+        // The clear first: seeking to the next clip goes by these ticks again, and would start recording there.
+        for c in ["mirv_cmd clear", "volume 0", "demo_pause", "mirv_streams record end", "host_framerate 0", "mirv_streams record screen settings hl", "r_dof_override 0"] {
             self.con.send(c);
         }
         if points.is_some() {
@@ -752,9 +772,12 @@ impl<'a> Session<'a> {
                 self.con.send(c);
             }
         }
-        if !wet.is_empty() { self.con.send("mirv_streams remove hlwet"); }
+        if gun || !wet.is_empty() { self.con.send("mirv_streams remove hlwet"); }
         let done = done?;
-        let files = finalized(&take, parts * if wet.is_empty() { 1 } else { 2 }, true);
+        let files = finalized(&take, parts * if wet.is_empty() { 1 } else { 2 } + guns.len(), true);
+        if done && !guns.is_empty() && !gun_matte(&self.ffmpeg, &take, out, &guns, job.seconds(), self.fps * 2, &self.con.cancel)? {
+            let _ = fs::remove_file(out.with_extension("wet")); // the text goes over the weapon
+        }
         if parts > 1 && done {
             return join_parts(&self.ffmpeg, &take, out, parts, job.seconds(), job.stop < job.end, wet, &self.con.cancel);
         }
@@ -777,9 +800,9 @@ impl<'a> Session<'a> {
         let (ok, _) = crate::post::run(&self.ffmpeg, &a, &AtomicBool::new(false))?;
         if ok {
             let matte = out.with_extension("wet");
-            if let Some(file) = find("mask.mp4") {
+            if let Some(file) = find("mask.mp4").filter(|_| guns.is_empty()) {
                 fs::rename(file, matte).map_err(err)?;
-            } else {
+            } else if guns.is_empty() {
                 let _ = fs::remove_file(matte);
                 if !wet.is_empty() { (self.say)(tr!("The rain matte was unavailable.", "Não foi possível recortar a arma na chuva.")); }
             }
@@ -789,6 +812,23 @@ impl<'a> Session<'a> {
     }
 }
 
+const MASK: &str = "hlwet/mask.mp4"; // of a part: each stream but the screen has a folder of its own
+
+/// The mattes of the parts `guns`, (part, from, to) in seconds of the clip, as one of `seconds`, black between them.
+fn gun_matte(ffmpeg: &Path, take: &Path, out: &Path, guns: &[(usize, f64, f64)], seconds: f64, fps: u32, cancel: &AtomicBool) -> Res<bool> {
+    let (mut a, mut graph, mut end) = (args!["-loglevel", "error", "-y"], String::new(), 0.0);
+    for (i, (part, from, to)) in guns.iter().enumerate() {
+        let file = take.join(format!("take{part:04}")).join(MASK);
+        if !file.metadata().is_ok_and(|m| m.len() > 0) { return Ok(false) }
+        a.extend(args!["-i", file.display()]);
+        graph += &format!("[{i}:v]setpts=PTS-STARTPTS,fps={fps},tpad=stop=-1:stop_mode=clone,trim=duration={:.5},tpad=start_duration={:.5}:color=black,setsar=1[g{i}];", to - from, from - end);
+        end = *to;
+    }
+    graph += &(0..guns.len()).map(|i| format!("[g{i}]")).collect::<String>();
+    a.extend(args!["-filter_complex", format!("{graph}concat=n={},tpad=stop_duration={seconds}:color=black,trim=duration={seconds}", guns.len()), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p", "-f", "mp4", out.with_extension("wet").display()]);
+    crate::post::run(ffmpeg, &a, cancel).map(|r| r.0)
+}
+
 // The MP4s share a time base even when their frame rates differ. Keep their
 // timestamps and concatenate PCM before encoding audio once.
 fn join_parts(ffmpeg: &Path, take: &Path, out: &Path, count: usize, seconds: f64, pad: bool, wet: &str, cancel: &AtomicBool) -> Res<bool> {
@@ -796,10 +836,10 @@ fn join_parts(ffmpeg: &Path, take: &Path, out: &Path, count: usize, seconds: f64
     for i in 0..count {
         let dir = take.join(format!("take{i:04}"));
         let ready = |file: &str| dir.join(file).metadata().is_ok_and(|m| m.len() > 0);
-        if !ready("video.mp4") || !ready("audio.wav") || (!wet.is_empty() && !ready("mask.mp4")) { return Ok(false) }
+        if !ready("video.mp4") || !ready("audio.wav") || (!wet.is_empty() && !ready(MASK)) { return Ok(false) }
     }
     let list = |file: &str| -> Res<Vec<String>> {
-        let path = take.join(format!("{file}.ffconcat"));
+        let path = take.join(format!("{}.ffconcat", file.replace('/', "_")));
         let lines = (0..count).map(|n| format!("file take{n:04}/{file}\n")).collect::<String>();
         fs::write(&path, lines).map_err(err)?;
         Ok(args!["-f", "concat", "-i", path.display()])
@@ -819,7 +859,7 @@ fn join_parts(ffmpeg: &Path, take: &Path, out: &Path, count: usize, seconds: f64
     if !run(&args)? { return Ok(false) }
     if !wet.is_empty() {
         let mut mask = args!["-loglevel", "error", "-y"];
-        mask.extend(list("mask.mp4")?);
+        mask.extend(list(MASK)?);
         mask.extend(args!["-vf", format!("drawbox=t=fill:color=black:enable='not({wet})'"), "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-f", "mp4", out.with_extension("wet").display()]);
         if !run(&mask)? { return Ok(false) }
     }
@@ -921,9 +961,18 @@ mod tests {
                 "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=0.8", "-map", "0:v", "-video_track_timescale", "90000",
                 "-c:v", "libx264", "-preset", "ultrafast", dir.join("video.mp4").display(), "-map", "1:a", dir.join("audio.wav").display()];
             assert!(crate::post::run(&ffmpeg, &args, &cancel).unwrap().0);
-            fs::copy(dir.join("video.mp4"), dir.join("mask.mp4")).unwrap();
+            fs::create_dir_all(dir.join("hlwet")).unwrap();
+            fs::copy(dir.join("video.mp4"), dir.join(MASK)).unwrap();
         }
         let out = root.path().join("joined.mp4");
+        // the weapon's matte of the slow part alone: as long as the clip, and black around it
+        assert!(gun_matte(&ffmpeg, &take, &out, &[(1, 0.8, 1.6)], 2.4, 120, &cancel).unwrap());
+        assert!((crate::post::probe(&ffmpeg, &out.with_extension("wet")).unwrap().0 - 2.4).abs() < 0.04);
+        for (t, seen) in [(0.4, false), (1.2, true), (2.0, false)] {
+            let spread = crate::post::grab(&ffmpeg, &out.with_extension("wet"), t, "null", &root.path().join("one.png")).unwrap();
+            assert_eq!(spread > 10.0, seen, "{t}: {spread}");
+        }
+        assert!(!gun_matte(&ffmpeg, &take, &out, &[(7, 0.0, 1.0)], 2.4, 120, &cancel).unwrap());
         assert!(join_parts(&ffmpeg, &take, &out, 3, 2.4, false, "between(t,0,1)", &cancel).unwrap());
         let (duration, audio) = crate::post::probe(&ffmpeg, &out).unwrap();
         assert!(audio && (duration - 2.4).abs() < 0.04);

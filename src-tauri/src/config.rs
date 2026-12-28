@@ -40,7 +40,7 @@ pub struct Settings {
     pub rounds: Vec<i32>, // of this video, as dragged on its page
     pub intro: bool,  // title and numbers over the best round, which opens the video
     pub slowmo: bool, // last kill of a 4K, ACE or clutch
-    pub clutch_style: String, // graphic shown when the player is left alone
+    pub clutch_style: String, // of the "1x3" (`clutch::STYLES`); anything else: each at its turn
     #[serde(skip_serializing, default)]
     pub chosen: std::collections::BTreeMap<i32, Option<crate::effects::Big>>, // of this video: the big effect of these rounds, or none
     // The big effects: how many rounds get each (`effects`).
@@ -58,10 +58,8 @@ pub struct Settings {
     pub enemy_replays: usize,
     pub splits: usize,
     pub bars: bool, // black bars of cinema while a camera flies into my eyes
-    pub variety_memory: usize, // how many videos back the next one has to differ from; 0 = off
     pub shake: bool,   // on the shots of the AWP and the Deagle, and on grenades
     pub feed: bool, // my kills stay in the kill feed until the round is over, through its cuts too
-    pub tall: u32, // height of the game in a Short, of its 1920
     pub shorts: usize, // also makes this many vertical videos with the best rounds
     #[serde(skip_serializing, default)]
     pub short_rounds: Vec<Vec<i32>>, // instead of the best ones, the rounds of each Short of this video
@@ -124,7 +122,7 @@ impl Default for Settings {
             chosen: Default::default(),
             intro: true,
             slowmo: true,
-            clutch_style: "duel".into(),
+            clutch_style: "auto".into(),
             auto_effects: true,
             death_screens: 2,
             camera_paths: 2,
@@ -139,10 +137,8 @@ impl Default for Settings {
             enemy_replays: 0,
             splits: 0,
             bars: false,
-            variety_memory: 3,
             shake: false,
             feed: true,
-            tall: 1500,
             shorts: 1,
             short_rounds: vec![],
             music: String::new(),
@@ -198,20 +194,28 @@ impl Settings {
 
     /// Keeps the good values of a hand-edited or older file: each bad or unknown key falls back to its default.
     pub fn parse(text: &str) -> Self {
-        let mut all = serde_json::to_value(Self::default()).unwrap();
+        let defaults = serde_json::to_value(Self::default()).unwrap();
+        let mut all = defaults.clone();
         if let Ok(serde_json::Value::Object(data)) = serde_json::from_str(text) {
             if !data.contains_key("play_length") && data.get("uncut").is_some_and(|v| v == true) {
                 all["play_length"] = "uncut".into();
             }
             for (k, v) in data {
-                let Some(old) = all.get(&k).cloned() else { continue };
+                if all.get(&k).is_none() { continue }
                 all[&k] = if k == "shorts" && v.is_boolean() { v.as_bool().map(usize::from).into() } else { v }; // it was a switch
-                if serde_json::from_value::<Self>(all.clone()).is_err() {
-                    all[&k] = old;
-                }
             }
         }
-        let mut s: Self = serde_json::from_value(all).unwrap_or_default();
+        // A normal file needs one decode. Only isolate bad fields on failure.
+        let mut s = Self::deserialize(&all).unwrap_or_else(|_| {
+            let mut valid = defaults;
+            for (k, v) in all.as_object().unwrap() {
+                if valid[k] == *v { continue }
+                let old = valid[k].take();
+                valid[k] = v.clone();
+                if Self::deserialize(&valid).is_err() { valid[k] = old }
+            }
+            serde_json::from_value(valid).unwrap_or_default()
+        });
         if s.recorder != "script" {
             s.recorder = "hlae".into(); // the old screen recorder is gone
         }
@@ -267,11 +271,15 @@ pub fn installed(tool: &str) -> PathBuf {
 }
 
 /// Never leaves a half-written file behind.
-pub fn write_atomic(path: &Path, text: &str) -> Res<()> {
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> Res<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("Missing parent directory")?;
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    tmp.write_all(text.as_ref()).map_err(err)?;
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // Windows denies a file being put in the place of another twice at once
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    tmp.persist(path).map(drop).map_err(err)
 }
 
 /// Folder holding tools/ and ffmpeg/: next to the exe, or the repo root in dev.
@@ -294,6 +302,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_reports_never_share_a_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("match.json");
+        std::fs::write(path.with_extension("tmp"), "another writer").unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for byte in 1..=4u8 {
+                let (file, start) = (&path, &barrier);
+                scope.spawn(move || {
+                    start.wait();
+                    write_atomic(file, vec![byte; 65536]).unwrap();
+                });
+            }
+        });
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data.len(), 65536);
+        assert!(data.iter().all(|&b| b == data[0]));
+        assert_eq!(std::fs::read_to_string(path.with_extension("tmp")).unwrap(), "another writer");
+    }
+
+    #[test]
     fn bad_values_fall_back() {
         let s = Settings::parse(r#"{"pre": 3, "fps": "60", "overlay": 1, "zzz": 1, "order": "chrono", "post": 1.5, "recorder": "screen"}"#);
         assert_eq!((s.pre, s.fps, s.post, s.recorder.as_str()), (3.0, 60, 1.5, "hlae"));
@@ -304,6 +333,7 @@ mod tests {
         let s = Settings::parse(r#"{"pre": 3, "fps": 60, "optimize": 1}"#);
         assert_eq!((s.pre, s.optimize.clone()), (3.0, Default::default()));
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());
+        assert_eq!(Settings::parse(r#"{"variety_memory":0,"tall":1920}"#), Settings::default());
         assert_eq!(Settings::parse(r#"{"uncut":true}"#).play_length, PlayLength::Uncut);
         assert_eq!(Settings::parse(r#"{"uncut":true,"play_length":"full_round"}"#).play_length, PlayLength::FullRound);
         assert_eq!(Settings::parse(r#"{"play_length":"bad"}"#).play_length, PlayLength::Cuts);

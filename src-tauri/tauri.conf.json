@@ -27,7 +27,7 @@
     ],
     "security": {
       "assetProtocol": { "enable": true, "scope": [] },
-      "csp": "default-src 'self'; img-src 'self' blob: data: http://skin.localhost; media-src http://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' blob: data: http://skin.localhost https://assets.csnades.gg; media-src http://asset.localhost https://assets.csnades.gg; frame-src https://www.youtube.com/embed/; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": { "active": false, "icon": ["icons/icon.ico", "icons/icon.png"] }

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type Choice, type Entry, isHighlights, isShort, type Settings, type Site, type ThumbSource, type Texts, type Upload as Sent, when } from "./api";
 import { FONTS, fontName, styled } from "./fonts";
 import { Cover, type PlayFn } from "./Player";
-import { Publish } from "./Publish";
+import { Publish, useScheduled } from "./Publish";
 import { choosePlaces, chosenPlaces, headlines, headlineKey, makeThumbs, PALETTES, styleOf, STYLES } from "./thumbs";
 import { VideoSettings } from "./SettingsPage";
 import { ShortsPicker } from "./Shorts";
@@ -13,6 +13,11 @@ import { Button, Confirm, CopyButton, Options, Picture, Segmented, Select, Switc
 import { tr } from "./i18n";
 
 const date = (e: Entry) => when(new Date(e.saved.replace(" ", "T")).getTime());
+
+function PublishBadge({ entry }: { entry: Entry }) {
+  const at = useScheduled(entry.publish_at);
+  return <span className="chip">{at ? tr(`Goes live ${at}`, `Sai ${at}`) : <><Check size={12} strokeWidth={3} />{tr("Published", "Publicado")}</>}</span>;
+}
 
 let lastTab: "videos" | "shorts" = "videos"; // kept when the user looks at another page
 export const showShorts = () => { lastTab = "shorts"; };
@@ -65,7 +70,7 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
         <div className="empty"><h2>{tab === "shorts" ? tr("No Shorts", "Nenhum Short") : tr("No videos", "Nenhum vídeo")}</h2><p>{tab === "shorts" ? tr("Choose how many you want when you make the video, or open a video and click Make Shorts.", "Escolha quantos quer na hora de gerar o vídeo, ou abra um vídeo e clique em Gerar Shorts.") : tr("The full videos you make show up here.", "Os vídeos completos que você gerar aparecem aqui.")}</p></div>
       )}
       {entries?.length === 0 && (
-        <div className="empty"><h2>{tr("No videos yet", "Nenhum vídeo ainda")}</h2><p>{tr("The videos you make show up here, with the title, description and thumbnail ready for YouTube.", "Os vídeos que você gerar aparecem aqui, com título, descrição e thumbnail prontos para o YouTube.")}</p></div>
+        <div className="empty"><h2>{tr("No videos yet", "Nenhum vídeo ainda")}</h2><p>{tr("The videos you make show up here, with the title, description and thumbnail ready for YouTube.", "Os vídeos que você gerar aparecem aqui, com título, descrição e capa prontos para o YouTube.")}</p></div>
       )}
       <div className="grid">
         {shown.map((e) => (
@@ -73,7 +78,7 @@ export function Videos({ settings, change, entries, refresh, choose, play }: { s
             <button type="button" className="poster" onClick={() => (picked ? mark(e.video) : choose(e))} aria-label={picked ? e.title : tr(`Open ${e.title}`, `Abrir ${e.title}`)}
               role={picked ? "checkbox" : undefined} aria-checked={picked ? picked.includes(e.video) : undefined}>
               <Cover entry={e} version={Date.parse(e.saved)} />
-              {e.published && <span className="chip"><Check size={12} strokeWidth={3} />{tr("Published", "Publicado")}</span>}
+              {e.published && <PublishBadge entry={e} />}
               {picked && <span className="check" aria-hidden><Check size={13} strokeWidth={3.5} /></span>}
             </button>
             {!picked && <button type="button" className="play" aria-label={tr(`Watch ${e.title}`, `Assistir ${e.title}`)} onClick={(x) => play(e, x.currentTarget.parentElement!.querySelector(".poster")!)}><Play size={16} fill="currentColor" /></button>}
@@ -149,6 +154,7 @@ function TitleFonts({ input, title, set }: { input: React.RefObject<HTMLInputEle
 
 export function VideoPage({ entry, settings, changeSettings, refresh, back, play, busy, makeShorts, upload, publishing, setPublishing }: Props) {
   const [e, setE] = useState(entry);
+  const scheduled = useScheduled(e.publish_at);
   const [tags, setTags] = useState(entry.tags.join(", "));
   const [texts, setTexts] = useState<Texts | null>(null);
   const [source, setSource] = useState<ThumbSource | null>(null);
@@ -250,9 +256,9 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
     else post("youtube", `${SITES[0][3]} ${tr("To publish from the app, put your Google keys in Settings.", "Para publicar pelo app, coloque suas chaves do Google em Ajustes.")}`);
   });
   useEffect(() => {
-    if (entry.youtube_id) setE((old) => ({ ...old, youtube_id: entry.youtube_id }));
-  }, [entry.youtube_id]);
-  useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true, youtube_id: upload.id })); }, [upload?.id]);
+    if (entry.youtube_id) setE((old) => ({ ...old, youtube_id: entry.youtube_id, publish_at: entry.publish_at }));
+  }, [entry.youtube_id, entry.publish_at]);
+  useEffect(() => { if (upload?.id && upload.video === entry.video) setE((old) => ({ ...old, published: true, youtube_id: upload.id, publish_at: upload.publish_at })); }, [upload?.id]);
   const editTags = (text: string) => { setTags(text); edit({ tags: text.split(",").map((t) => t.trim()).filter(Boolean) }); };
   const ownImage = () => attempt(async () => {
     const p = await pickFile({ filters: [{ name: tr("Image", "Imagem"), extensions: ["jpg", "jpeg", "png"] }] });
@@ -308,7 +314,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
             <h2>Thumbnail</h2>
             <Button look="plain" icon={<ImageIcon size={15} />} onClick={ownImage}>{tr("Use another image…", "Usar outra imagem…")}</Button>
           </div>
-          <div className={`strip ${short ? "tall" : ""} ${drawing ? "drawing" : ""}`} role="radiogroup" aria-label={tr("Thumbnail style", "Estilo da thumbnail")} aria-busy={drawing}>
+          <div className={`strip ${short ? "tall" : ""} ${drawing ? "drawing" : ""}`} role="radiogroup" aria-label={tr("Thumbnail style", "Estilo da capa")} aria-busy={drawing}>
             {files.map((f) => {
               const style = styleOf(f);
               return (
@@ -348,7 +354,12 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
             <input id="tags" value={tags} onChange={(x) => editTags(x.target.value)} />
           </div>
           <div className="rows">
-            <div className="row">
+            {scheduled && e.youtube_id ? <div className="row">
+              <div className="row-text"><span>{tr(`Goes live ${scheduled}`, `Agendado para ${scheduled}`)}</span>
+                <small>{tr("Change or cancel in YouTube Studio", "Altere ou cancele no YouTube Studio")}</small>
+              </div>
+              <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.editSchedule(e.youtube_id!))}>YouTube Studio</Button>
+            </div> : <div className="row">
               <div className="row-text"><span>{tr("I already published it", "Já publiquei")}</span></div>
               {e.youtube_id && <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.visit(e.youtube_id!))}>{tr("Watch on YouTube", "Ver no YouTube")}</Button>}
               <Switch label={tr("I already published it", "Já publiquei")} on={e.published} set={(on) => {
@@ -359,13 +370,13 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
                   if (on && !e.youtube_id) await syncUploads(refresh, notify);
                 });
               }} />
-            </div>
+            </div>}
           </div>
           {source?.frames.frame && (
             <div className="thumb-settings">
-              <h2>{tr("Thumbnail settings", "Ajustes da thumbnail")}</h2>
+              <h2>{tr("Thumbnail settings", "Ajustes da capa")}</h2>
               <fieldset className="thumb-tools" disabled={drawing}>
-                <Select label={tr("Thumbnail text", "Texto da thumbnail")} value={writing ? "custom" : headline || "auto"}
+                <Select label={tr("Thumbnail text", "Texto da capa")} value={writing ? "custom" : headline || "auto"}
                   options={[["auto", tr("Automatic text", "Texto automático")], ...headlines.map((s): [string, string] => [s, s]), ["custom", tr("Custom text", "Texto personalizado")]]}
                   set={(v) => {
                     setWriting(v === "custom");
@@ -379,7 +390,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
                 </>}
               </fieldset>
               <div className="thumb-tools">
-                <div className="swatches" role="radiogroup" aria-label={tr("Thumbnail colors", "Cores da thumbnail")}>
+                <div className="swatches" role="radiogroup" aria-label={tr("Thumbnail colors", "Cores da capa")}>
                   {Object.entries(PALETTES).map(([key, p]) => (
                     <button key={key} type="button" role="radio" aria-checked={key === palette} aria-label={p.label} title={p.label} disabled={drawing}
                       style={{ background: `linear-gradient(160deg, ${p.light}, ${p.dark})` }}
@@ -388,7 +399,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
                 </div>
                 {places.length > 2 && (
                   <div className="thumb-matches">
-                    <small>{tr("Choose 2 or 3 matches for multi-map thumbnails", "Escolha 2 ou 3 partidas para as thumbnails com vários mapas")}</small>
+                    <small>{tr("Choose 2 or 3 matches for multi-map thumbnails", "Escolha 2 ou 3 partidas para as capas com vários mapas")}</small>
                     {[...new Set(places.map(p => p.map))].map(map => (
                       <div key={map} role="group" aria-label={map}>
                         <span>{map}</span>
@@ -405,7 +416,7 @@ export function VideoPage({ entry, settings, changeSettings, refresh, back, play
                   </div>
                 )}
                 {source.rounds.length > 0 && (
-                  <Select label={tr("Thumbnail background", "Fundo da thumbnail")} value={round} set={(r) => redraw(r, palette)}
+                  <Select label={tr("Thumbnail background", "Fundo da capa")} value={round} set={(r) => redraw(r, palette)}
                     options={[["0", tr("Background: best round", "Fundo: melhor round")], ...source.rounds.map(([r, name]): [string, string] => [`${r}`, tr(`Background: ${name}`, `Fundo: ${name}`)])]} />
                 )}
               </div>

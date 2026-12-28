@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 /// In the name of a clip that starts with my earlier kills of the round in the kill feed.
 pub const FED: &str = "_feed";
+/// In the name of a clip with the player's HUD that goes to a teammate after my death: the older ones went twice.
+pub const MATE: &str = "_mate";
 /// Any end `take` gave to the name of a clip, before the skins. 2 = recorded at 1280x960 with the player's graphics; 3 = the kill feed fades. "rain" = it fell indoors too.
 pub const TAKES: &str = r"_(?:hud|limpo)(?:2|[34]_\d+x\d+[a-z]*)";
 /// End of the name of every clip: how it is recorded, so that the ones made in another way are not reused.
@@ -21,6 +23,8 @@ const LONE: (f64, f64) = (2.5, 1.5);
 /// With the player's HUD, DemoTools2 leaves who died 2 s of the clock later. A recording is slow, so that is only 23 to 41
 /// ticks of the match. shortcut: a constant for up to 480 pictures a second, measure again with motion blur at 120 fps.
 const LEAVES: i32 = 22;
+/// After my death the camera goes to a teammate: with the player's HUD before DemoTools2 picks one of its own, or it would jump twice.
+fn goes_on(s: &Settings, death: i32) -> i32 { death + if s.clean_hud { 2 * TICKRATE } else { LEAVES } }
 pub const VICTIM_TAIL: f64 = LEAVES as f64 / TICKRATE as f64;
 const VICTIM: (f64, f64) = (2.0, VICTIM_TAIL);
 /// With a song: what it may choose from in the victim's view, and how far apart the kills of one clip may be.
@@ -30,7 +34,7 @@ const CALM: f64 = 7.0; // longest wait between two kills of a clutch kept in one
 const CARD_WAIT: f64 = 6.0; // the clutch's text: at most this long before its first kill
 const CARD_ROOM: f64 = crate::post::CARD_ROOM; // and at least this long
 
-const WEAPONS: &[(&str, &str)] = &[
+pub const WEAPONS: &[(&str, &str)] = &[
     ("ak47", "AK-47"), ("m4a1_silencer", "M4A1-S"), ("m4a1", "M4A4"), ("awp", "AWP"), ("deagle", "Desert Eagle"),
     ("usp_silencer", "USP-S"), ("glock", "Glock-18"), ("hkp2000", "P2000"), ("p250", "P250"),
     ("fiveseven", "Five-SeveN"), ("tec9", "Tec-9"), ("cz75a", "CZ75-Auto"), ("elite", "Dual Berettas"),
@@ -40,7 +44,7 @@ const WEAPONS: &[(&str, &str)] = &[
     ("nova", "Nova"), ("xm1014", "XM1014"), ("mag7", "MAG-7"), ("sawedoff", "Sawed-Off"), ("m249", "M249"),
     ("negev", "Negev"), ("hegrenade", "HE"), ("inferno", "Molotov"), ("molotov", "Molotov"),
     ("flashbang", "Flashbang"), ("smokegrenade", "Smoke"), ("decoy", "Decoy"),
-    ("taser", "Zeus"),
+    ("taser", "Zeus"), ("planted_c4", "C4"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -124,8 +128,8 @@ impl Plan {
 }
 
 pub fn safe(name: &str) -> String {
-    let re = regex::Regex::new(r"[^\w\-+.]+").unwrap();
-    re.replace_all(name, "_").trim_matches('_').chars().take(120).collect()
+    static UNSAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[^\w\-+.]+").unwrap());
+    UNSAFE.replace_all(name, "_").trim_matches('_').chars().take(120).collect()
 }
 
 pub fn weapon_name(w: &str) -> String {
@@ -236,6 +240,7 @@ pub fn finish(info: &Info, j: &mut Job) {
     if j.stop < j.end {
         j.end = j.end.min(j.stop + 48);
     }
+    j.switches.retain(|s| s.0 < j.stop);
     // a free camera takes some frames to get hold of the picture, and the HUD to fade
     let settle = if j.cine.is_some_and(|b| b == Big::Path || b.shot().is_some()) { 8 } else { 0 };
     j.lead = lead(info, j.start, j.slot) - settle;
@@ -261,11 +266,12 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             };
             if let Some(death) = rd.my_death {
                 match rd.fallback_slot.filter(|_| s.match_spectate_when_dead) {
-                    Some(mate) => job.switches.push((death + 2 * TICKRATE, mate)),
-                    None => job.end = job.end.min(death + 2 * TICKRATE),
+                    Some(mate) => job.switches.push((goes_on(s, death), mate)),
+                    None => job.end = job.end.min(goes_on(s, death)),
                 }
             }
             finish(info, &mut job);
+            if !job.switches.is_empty() && !s.clean_hud { job.name = job.name.replace(&hud, &format!("{MATE}{hud}")) }
             job.cut = (job.start, job.end);
             job.kills.retain(|k| k.tick <= job.end);
             out.whole.push(job);
@@ -315,9 +321,13 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
                 // round_end often lands on the winning shot itself. Keep the hit, kill
                 // feed and reaction before changing POV. finish() caps the last demo.
                 (start, before) = (rd.start, rd.end.max(end.tick + 3 * TICKRATE / 2));
-                if let (Some(death), Some(mate)) = (rd.my_death, rd.fallback_slot) {
-                    let switch = death + 2 * TICKRATE;
-                    if switch < rd.end { switches.push((switch, mate)) }
+                if let Some(death) = rd.my_death {
+                    let switch = goes_on(s, death);
+                    match rd.fallback_slot.filter(|_| switch < rd.end) {
+                        Some(mate) => switches.push((switch, mate)),
+                        None if !s.clean_hud && death >= end.tick => before = switch, // nobody to go to: it ends on me
+                        None => {}
+                    }
                 }
             }
             let mut weapons: Vec<&str> = vec![];
@@ -327,8 +337,9 @@ pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
             let victims = group.iter().map(|k| k.victim.as_str()).collect::<Vec<_>>().join("+");
             let earlier: Vec<_> = rd.kills.iter().filter(|k| k.tick < first.tick).map(|k| (k.tick, k.victim_slot)).collect();
             let fed = if s.feed && !earlier.is_empty() { FED } else { "" };
+            let went = if switches.is_empty() || s.clean_hud { "" } else { MATE };
             out.me.push(Job {
-                before: earlier, name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + fed + &hud,
+                before: earlier, name: safe(&format!("R{:02}_{}_{victims}", rd.num % ROUNDS, weapons.join("-"))) + fed + went + &hud,
                 kind: Kind::Me, round: rd.num, lead: 0, stop: 0, cut: (0, 0), reset: rd.reset, round_end: rd.end, start, end: before, slot: first.my_slot,
                 switches, title: title(info, rd, &badge), badge,
                 slow: climax && (rd.kills.len() > 3 || rd.clutch > 0), cine: None, split: false, freeze: None, card: card.map(|c| (c, rd.clutch)),

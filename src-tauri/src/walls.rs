@@ -131,14 +131,16 @@ fn kv3(b: &[u8]) -> Option<Value> {
 }
 
 /// The triangles of everything solid to the eye: without what only stops players, grenades or sound, and without the sky.
-fn triangles(b: &[u8]) -> Option<Vec<[V3; 3]>> {
+/// `through`: without what a player sees through either, glass and fences.
+fn triangles(b: &[u8], through: bool) -> Option<Vec<[V3; 3]>> {
     let (list, count) = (8 + u32(b, 8)?, u32(b, 12)?);
     let at = (0..count).map(|i| list + i * 12).find(|at| b.get(*at..*at + 4) == Some(b"PHYS"))?;
     let from = at + 4 + u32(b, at + 4)?;
     let map = kv3(b.get(from..from + u32(b, at + 8)?)?)?;
     let seen: Vec<bool> = map.get("m_collisionAttributes").list().iter().map(|a| {
         let is = a.get("m_InteractAsStrings").list();
-        is.is_empty() || is.iter().any(|t| matches!(t, Value::Text(t) if ["solid", "window", "passbullets"].contains(&t.as_str())))
+        let any = |of: &[&str]| is.iter().any(|t| matches!(t, Value::Text(t) if of.contains(&t.as_str())));
+        is.is_empty() || any(&["solid", "window", "passbullets"]) && !(through && any(&["window", "passbullets"]))
     }).collect();
     let seen = |v: &&Value| matches!(v.get("m_nCollisionAttributeIndex"), Value::Num(n) if seen.get(*n as usize) == Some(&true));
     let points = |b: &[u8]| -> Vec<V3> { b.chunks_exact(12).map(|p| std::array::from_fn(|i| f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()).into())).collect() };
@@ -169,6 +171,18 @@ fn triangles(b: &[u8]) -> Option<Vec<[V3; 3]>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Where a line goes through a triangle, from 0 to 1. Möller and Trumbore.
+fn crosses(from: &V3, way: &V3, [a, b, c]: &[V3; 3]) -> Option<f64> {
+    let (u, v) = (sub(b, a), sub(c, a));
+    let p = cross(way, &v);
+    let det = dot(&u, &p);
+    if det.abs() < 1e-9 { return None }
+    let s = sub(from, a);
+    let q = cross(&s, &u);
+    let (x, y, t) = (dot(&s, &p) / det, dot(way, &q) / det, dot(&v, &q) / det);
+    (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
+}
+
 pub struct Walls(pub Vec<[V3; 3]>);
 
 impl Walls {
@@ -179,16 +193,7 @@ impl Walls {
     fn intersections(&self, from: &V3, to: &V3) -> impl Iterator<Item=f64> + '_ {
         let way = sub(to, from);
         let from = *from;
-        self.0.iter().filter_map(move |[a, b, c]| { // Möller and Trumbore
-            let (u, v) = (sub(b, a), sub(c, a));
-            let p = cross(&way, &v);
-            let det = dot(&u, &p);
-            if det.abs() < 1e-9 { return None }
-            let s = sub(&from, a);
-            let q = cross(&s, &u);
-            let (x, y, t) = (dot(&s, &p) / det, dot(&way, &q) / det, dot(&v, &q) / det);
-            (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
-        })
+        self.0.iter().filter_map(move |t| crosses(&from, &way, t))
     }
     /// Where the way from one point to another goes through something, from 0 to 1, in order.
     pub fn hits(&self, from: &V3, to: &V3) -> Vec<f64> {
@@ -197,19 +202,83 @@ impl Walls {
         out
     }
     pub fn read(cs2: &Path, map: &str) -> Res<Walls> {
-        let base = cs2.join(r"game\csgo\maps");
-        let mut f = std::fs::File::open(base.join(format!("{map}.vpk"))).map_err(err)?;
-        let bad = || format!("the walls of {map} are in a format this app does not know");
-        let mut b = vec![0; 28];
-        f.read_exact(&mut b).map_err(err)?;
-        // only the index: the whole file has hundreds of MB
-        (&mut f).take(u32(&b, 8).ok_or_else(bad)? as u64).read_to_end(&mut b).map_err(err)?;
-        let pak = Pak::index(base, b).ok_or_else(bad)?;
-        let &(_, offset, len, ..) = pak.files.get(&format!("maps/{map}/world_physics.vmdl_c")).filter(|f| f.0 == 0x7fff && f.4 == 0).ok_or_else(bad)?;
-        let mut b = vec![];
-        f.seek(SeekFrom::Start((pak.data + offset) as u64)).map_err(err)?;
-        f.take(len as u64).read_to_end(&mut b).map_err(err)?;
-        triangles(&b).map(Walls).ok_or_else(bad)
+        triangles(&physics(cs2, map)?, false).map(Walls).ok_or_else(|| unknown(map))
+    }
+}
+
+fn unknown(map: &str) -> String {
+    format!("the walls of {map} are in a format this app does not know")
+}
+
+fn physics(cs2: &Path, map: &str) -> Res<Vec<u8>> {
+    let base = cs2.join(r"game\csgo\maps");
+    let mut f = std::fs::File::open(base.join(format!("{map}.vpk"))).map_err(err)?;
+    let bad = || unknown(map);
+    let mut b = vec![0; 28];
+    f.read_exact(&mut b).map_err(err)?;
+    // only the index: the whole file has hundreds of MB
+    (&mut f).take(u32(&b, 8).ok_or_else(bad)? as u64).read_to_end(&mut b).map_err(err)?;
+    let pak = Pak::index(base, b).ok_or_else(bad)?;
+    let &(_, offset, len, ..) = pak.files.get(&format!("maps/{map}/world_physics.vmdl_c")).filter(|f| f.0 == 0x7fff && f.4 == 0).ok_or_else(bad)?;
+    let mut b = vec![];
+    f.seek(SeekFrom::Start((pak.data + offset) as u64)).map_err(err)?;
+    f.take(len as u64).read_to_end(&mut b).map_err(err)?;
+    Ok(b)
+}
+
+// ---------- who sees whom ----------
+
+/// The same walls sorted in boxes inside boxes, for the many looks of `coach`: a millionth of a second each instead of a hundredth.
+pub struct Sight { boxes: Vec<Bounds>, walls: Vec<[[f32; 3]; 3]> }
+struct Bounds { lo: [f32; 3], hi: [f32; 3], at: u32, walls: u32 } // a leaf has `walls` from `at` on; the others, one box next to them and the other at `at`
+
+impl Sight {
+    pub fn read(cs2: &Path, map: &str) -> Res<Sight> {
+        triangles(&physics(cs2, map)?, true).map(Sight::new).ok_or_else(|| unknown(map))
+    }
+    pub fn new(walls: Vec<[V3; 3]>) -> Sight {
+        let mut s = Sight { boxes: vec![], walls: walls.into_iter().map(|t| t.map(|p| p.map(|x| x as f32))).collect() };
+        let n = s.walls.len();
+        s.split(0, n);
+        s
+    }
+    fn split(&mut self, from: usize, to: usize) {
+        let part = &mut self.walls[from..to];
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in part.iter().flatten() { for i in 0..3 { (lo[i], hi[i]) = (lo[i].min(p[i]), hi[i].max(p[i])) } }
+        let me = self.boxes.len();
+        self.boxes.push(Bounds { lo, hi, at: from as u32, walls: (to - from) as u32 });
+        if to - from <= 4 { return }
+        let axis = (0..3).max_by(|a, b| (hi[*a] - lo[*a]).total_cmp(&(hi[*b] - lo[*b]))).unwrap();
+        let middle = |t: &[[f32; 3]; 3]| t[0][axis] + t[1][axis] + t[2][axis];
+        part.select_nth_unstable_by((to - from) / 2, |a, b| middle(a).total_cmp(&middle(b)));
+        self.boxes[me].walls = 0;
+        self.split(from, (from + to) / 2);
+        self.boxes[me].at = self.boxes.len() as u32;
+        self.split((from + to) / 2, to);
+    }
+    /// Whether nothing is between two points.
+    pub fn clear(&self, from: &V3, to: &V3) -> bool {
+        let way = sub(to, from);
+        let (mut stack, mut n) = ([0u32; 64], 1);
+        while n > 0 {
+            n -= 1;
+            let b = &self.boxes[stack[n] as usize];
+            let (mut a, mut z) = (0.0f64, 1.0f64);
+            for i in 0..3 {
+                let (lo, hi) = (f64::from(b.lo[i]) - 0.01, f64::from(b.hi[i]) + 0.01);
+                if way[i].abs() < 1e-9 { if from[i] < lo || from[i] > hi { z = -1.0 } } else {
+                    let (p, q) = ((lo - from[i]) / way[i], (hi - from[i]) / way[i]);
+                    (a, z) = (a.max(p.min(q)), z.min(p.max(q)));
+                }
+            }
+            if a > z { continue }
+            if b.walls == 0 {
+                (stack[n], stack[n + 1]) = (stack[n] + 1, b.at);
+                n += 2;
+            } else if self.walls[b.at as usize..(b.at + b.walls) as usize].iter().any(|t| crosses(from, &way, &t.map(|p| p.map(f64::from))).is_some()) { return false }
+        }
+        true
     }
 }
 

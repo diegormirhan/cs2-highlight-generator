@@ -40,6 +40,7 @@ const SLACK: f64 = 12.0; // units beside a body taken as empty too
 const DOLLY: usize = 64; // ticks of the dolly zoom itself
 const NEAR: f64 = 50.0; // from me, where it ends
 const AHEAD: f64 = 340.0; // on its way, how far the dive looks
+const BODY_ROOM: f64 = 40.0; // from the eyes of who is filmed: closer, the camera is inside
 const SNIPERS: [&str; 4] = ["awp", "ssg08", "scar20", "g3sg1"];
 
 impl Shot {
@@ -98,28 +99,33 @@ fn compact(big: Big, sc: &Scene, sp: &Space, start: i32) -> Option<Vec<Point>> {
     let ticks: Vec<_> = (start.max(k - before)..=end).collect();
     if ticks.len() < 2 { return None }
     if big == Big::Bullet { return projectile(sc, &ticks, true) }
-    let (mut ways, mut room, mut zoom) = (vec![], vec![], vec![]);
     let yaw = look(&sc.eye(k), &sc.enemy(k))[1];
-    for (i, &t) in ticks.iter().enumerate() {
-        let q = ease(i as f64 / (ticks.len() - 1) as f64);
-        let (me, foe) = (sc.eye(t), sc.enemy(t));
-        let (center, dir, radius, target) = match big {
-            Big::Dive => (me, [0.0, 0.0, 1.0], 330.0 - 240.0*q, add(&me, &flat(yaw), 32.0)),
-            Big::Travel => (me, flat(yaw + 115.0 - 50.0*q), 100.0, me),
-            Big::Dolly => (me, flat(yaw + 180.0), 150.0 - 100.0*q, me),
-            Big::Orbit => (me, flat(yaw + 110.0 + 140.0*q), 120.0, me),
-            Big::Angle => (me, flat(yaw + 125.0), 130.0, lerp(me, foe, 0.25)),
-            Big::Xray => (foe, flat(yaw + 25.0), 75.0, me), // beside the line between us: not through his head
-            Big::Path => (foe, flat(yaw + 65.0 + 50.0*q), 88.0, foe),
-            _ => return None,
-        };
-        room.push(match &sp.walls {
-            Some(w) => w.hits(&center, &add(&center, &dir, radius)).first().map_or(radius, |h| (radius*h - 10.0).max(0.0)),
-            None => sp.reach(&center, &dir, radius),
-        });
-        ways.push((center, dir, target));
-        zoom.push(if big == Big::Dolly { 38.0 + 52.0*q } else { FOV });
-    }
+    let from = |side: f64| -> Option<(Vec<(V3, V3, V3)>, Vec<f64>)> {
+        ticks.iter().enumerate().map(|(i, &t)| {
+            let q = ease(i as f64 / (ticks.len() - 1) as f64);
+            let (me, foe) = (sc.eye(t), sc.enemy(t));
+            let (center, turn, radius, target) = match big {
+                Big::Dive => (me, None, 330.0 - 240.0*q, add(&me, &flat(yaw), 32.0)),
+                Big::Travel => (me, Some(115.0 - 50.0*q), 100.0, me),
+                Big::Dolly => (me, Some(180.0), 150.0 - 100.0*q, me),
+                Big::Orbit => (me, Some(110.0 + 140.0*q), 120.0, me),
+                Big::Angle => (me, Some(125.0), 130.0, lerp(me, foe, 0.25)),
+                Big::Xray => (foe, Some(25.0), 75.0, me), // beside the line between us: not through his head
+                Big::Path => (foe, Some(65.0 + 50.0*q), 88.0, foe),
+                _ => return None,
+            };
+            let dir = turn.map_or([0.0, 0.0, 1.0], |turn| flat(yaw + side * turn));
+            let room = match &sp.walls {
+                Some(w) => w.hits(&center, &add(&center, &dir, radius)).first().map_or(radius, |h| (radius*h - 10.0).max(0.0)),
+                None => sp.reach(&center, &dir, radius),
+            };
+            Some(((center, dir, target), room))
+        }).collect::<Option<Vec<_>>>().map(|all| all.into_iter().unzip())
+    };
+    // From the side with more room. With a wall at both, the camera would be inside a body, where nothing of it is drawn.
+    let (ways, room) = [from(-1.0)?, from(1.0)?].into_iter().max_by(|a, b| low(&a.1).total_cmp(&low(&b.1)))?;
+    if low(&room) < BODY_ROOM { return None }
+    let zoom: Vec<f64> = (0..ticks.len()).map(|i| if big == Big::Dolly { 38.0 + 52.0 * ease(i as f64 / (ticks.len() - 1) as f64) } else { FOV }).collect();
     // Comes closer before a wall and leaves it slowly, instead of jumping there.
     let cam: Vec<V3> = ways.iter().zip(hug(&room, 31)).map(|((c, dir, _), r)| add(c, dir, r)).collect();
     let mut ang: Vec<_> = ways.iter().zip(&cam).map(|((_, _, target), c)| look(c, target)).collect();
@@ -203,6 +209,7 @@ static WALLS: Mutex<Vec<(String, Option<Arc<Walls>>)>> = Mutex::new(vec![]);
 pub fn forget() {
     SPACES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     WALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::coach::forget();
 }
 
 /// Reading it takes seconds: kept for the last matches, like the tracks of `cine`.
@@ -667,6 +674,21 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_camera_takes_the_side_without_the_wall() {
+        let k = kill("awp");
+        let mut sc = scene(&k, 600.0, &[]);
+        for r in &mut sc.me { r[0] = -140.0 } // standing, or I would walk through the wall
+        let me = sc.eye(KILL);
+        let b = crate::effects::Big::Angle; // it stays: easy to tell where
+        let sides = |walls: &[f64]| Space { walls: Some(Arc::new(Walls(walls.iter().flat_map(|x| wall([me[0] + x, -3000.0, -500.0], [me[0] + x, 3000.0, -500.0], [me[0] + x, 3000.0, 900.0], [me[0] + x, -3000.0, 900.0])).collect()))), dives: Mutex::default(), ..square() };
+        for near in [25.0, -25.0] {
+            let p = compact(b, &sc, &sides(&[near]), KILL - b.span().0).expect("the other side is free");
+            assert!(p.iter().all(|p| (p.1[0] - me[0]) * near < 0.0 && dist(&p.1, &sc.eye(p.0)) > 60.0));
+        }
+        assert!(compact(b, &sc, &sides(&[25.0, -25.0]), KILL - b.span().0).is_none());
+    }
+
+    #[test]
     fn a_manual_camera_does_not_fly_through_smoke() {
         let k = kill("awp");
         let smoke = |sc: &Scene| Smoke { up: 0, gone: i32::MAX, at: lerp(sc.eye(KILL), sc.enemy(KILL), 0.5) };
@@ -861,6 +883,14 @@ mod tests {
                     turns.extend(p.as_ref().filter(|_| ok).map(|p| p.windows(2).map(|w| (w[1].2[1] - w[0].2[1]).abs()).fold(0.0, f64::max)));
                     if let Some(e) = p.and_then(|p| wrong(shot, &Scene::new(&seen, k).unwrap(), &p)) { bad += 1; eprintln!("   {shot:?} R{} tick {}: {e}", k.round, k.tick) }
                 }
+                let manual: Vec<_> = info.kills.iter().map(|k| {
+                    let (b, sc) = (crate::effects::ALL.into_iter().find(|b| b.shot() == Some(shot)).unwrap(), Scene::new(&seen, k)?);
+                    let p = compact(b, &sc, &*space(demo).unwrap(), k.tick - b.span().0)?;
+                    Some(p[..p.len() / 2 - 1].iter().map(|p| dist(&p.1, &sc.eye(p.0)).min(dist(&p.1, &sc.enemy(p.0)))).fold(f64::MAX, f64::min))
+                }).collect();
+                let inside = manual.iter().flatten().filter(|d| **d < 30.0).count();
+                if shot != Shot::Bullet { bad += inside as i32 }
+                eprintln!("{shot:?}: by hand {} of {}, {inside} inside a body", manual.iter().flatten().count(), manual.len());
                 eprintln!("{shot:?}: suits {fit}, flies {flown} of them, {any} of all; {:.0} ms a kill; turns {turns:.1?}", t.elapsed().as_secs_f64() * 1000.0 / all.len() as f64);
             }
         }

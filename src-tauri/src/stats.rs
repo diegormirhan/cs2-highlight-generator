@@ -1,13 +1,13 @@
 //! The user's numbers: of the whole career, which Steam keeps, and of each match, counted from its demo.
 //! Each of these is kept in `stats\<demo>.json`: it stays after the demo is deleted. The interface adds them up.
 use crate::config::{app_dir, err, write_atomic, Res, Settings};
-use crate::demo::{self, Event, Query, TICKRATE};
-use crate::{history, matches, plan, rating, steam};
+use crate::demo::{self, Event, TICKRATE};
+use crate::{coach, history, matches, plan, rating, report, steam};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 1; // changes with what is counted: older files are counted again
+const VERSION: u32 = 3; // changes with what is counted: older files are counted again
 const TRADE: i32 = 5 * TICKRATE;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -55,16 +55,16 @@ pub struct Stats {
     pub weapons: BTreeMap<String, Weapon>,
 }
 
-fn grenade(weapon: &str) -> bool {
+pub fn grenade(weapon: &str) -> bool {
     ["hegrenade", "inferno", "molotov", "incgrenade", "flashbang", "smokegrenade", "decoy"].contains(&weapon)
 }
 
-fn gun(weapon: &str) -> bool {
+pub fn gun(weapon: &str) -> bool {
     !grenade(weapon) && !weapon.contains("knife") && !["bayonet", "taser", "c4", "world", ""].contains(&weapon)
 }
 
 /// When a gun hurts, CS2 calls it by the one it was made from.
-fn made_from(weapon: &str) -> &str {
+pub fn made_from(weapon: &str) -> &str {
     match weapon {
         "m4a1_silencer" => "m4a1",
         "usp_silencer" => "hkp2000",
@@ -75,23 +75,15 @@ fn made_from(weapon: &str) -> &str {
     }
 }
 
-fn name(e: &Event) -> String {
+pub fn name(e: &Event) -> String {
     let w = e.str("weapon");
     w.strip_prefix("weapon_").unwrap_or(&w).to_string()
 }
 
-fn count(path: &Path, me: &str) -> Res<Stats> {
-    let info = demo::parse(path, me)?;
-    let out = demo::scan(path, Query {
-        events: &["player_hurt", "player_death", "weapon_fire", "player_blind", "rank_update"],
-        player: &["team_num"],
-        other: &["total_rounds_played", "is_warmup_period"],
-        ..Default::default()
-    })?;
-    let mut events: Vec<Event> = out.game_events.iter().map(Event).filter(|e| !e.is("is_warmup_period"))
-        .filter(|e| e.0.name == "rank_update" || info.over.iter().all(|t| e.0.tick <= *t)) // leaving after the end "kills" me
-        .collect();
-    events.sort_by_key(|e| e.0.tick);
+pub fn count(m: &demo::Match, info: &demo::Info) -> Stats {
+    let me = info.me_id.as_str();
+    let mut events = m.events();
+    events.retain(|e| e.0.name == "rank_update" || info.over.iter().all(|t| e.0.tick <= *t)); // leaving after the end "kills" me
     let of = |n: &'static str| events.iter().filter(move |e| e.0.name == n);
     let enemies = |e: &Event| e.int("attacker_team_num") != e.int("user_team_num");
     let mine = |e: &Event| e.str("attacker_steamid") == me && e.str("user_steamid") != me && enemies(e);
@@ -101,7 +93,7 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
         version: VERSION,
         player: me.into(),
         name: info.me_name.clone(),
-        map: plan::place(&info),
+        map: plan::place(info),
         score: (played.iter().filter(|r| r.won).count() as i32, played.iter().filter(|r| !r.won).count() as i32),
         rounds: played.len() as i32,
         kills: info.kills.len() as i32,
@@ -109,7 +101,7 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
         headshots: info.kills.iter().filter(|k| k.headshot).count() as i32,
         wallbangs: info.kills.iter().filter(|k| k.wallbang).count() as i32,
         smokes: info.kills.iter().filter(|k| k.thrusmoke).count() as i32,
-        clutches: played.iter().filter(|r| r.alone > 0 && r.won).count() as i32,
+        clutches: played.iter().filter(|r| r.clutch > 0).count() as i32,
         clutches_lost: played.iter().filter(|r| r.alone > 0 && !r.won).count() as i32,
         ..Default::default()
     };
@@ -134,19 +126,22 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
         (0..=TRADE).contains(&gap) && a.str("user_steamid") == b.str("attacker_steamid") && a.int("attacker_team_num") == b.int("user_team_num") && enemies(a) && enemies(b)
     };
     s.trades = deaths.iter().filter(|d| mine(d) && deaths.iter().any(|b| avenges(d, b))).count() as i32;
+    let mut before = 0; // a surrender in the freeze time has the start of the round before it
     for r in &played {
-        let here: Vec<_> = deaths.iter().filter(|d| (r.start..=r.end).contains(&d.0.tick)).collect();
+        let here: Vec<_> = deaths.iter().filter(|d| (r.start.max(before + 1)..=r.end).contains(&d.0.tick)).collect();
+        before = r.end;
         let died = here.iter().position(|d| d.str("user_steamid") == me);
-        s.opening_deaths += (died == Some(0)) as i32;
+        s.opening_deaths += here.iter().find(|d| d.opposing_teams()).is_some_and(|d| d.str("user_steamid") == me) as i32;
         let traded = died.is_some_and(|i| here.iter().any(|d| avenges(d, here[i])));
-        s.kast += (died.is_none() || traded || !r.kills.is_empty() || here.iter().any(|d| assisted(d))) as i32;
+        s.kast += (died.is_none() || traded || r.kills.iter().any(|k| k.tick <= r.end) || here.iter().any(|d| assisted(d))) as i32;
     }
 
     // Damage beyond the health the victim had left doesn't count.
-    let mut health: HashMap<(String, i64), i64> = HashMap::new();
+    let mut health: HashMap<String, i64> = HashMap::new();
     let mut bullets = HashSet::new(); // a shotgun hurts many times with one shot
     let mut fired: HashMap<String, String> = HashMap::new(); // my last shot with each kind of gun
     for e in events.iter() {
+        if e.0.name == "round_freeze_end" { health.clear() } // who was hurt after the round ended is well again
         if e.0.name == "weapon_fire" && e.str("user_steamid") == me {
             let weapon = name(e);
             if gun(&weapon) {
@@ -158,7 +153,7 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
         if e.0.name != "player_hurt" {
             continue;
         }
-        let left = health.entry((e.str("user_steamid"), e.int("total_rounds_played"))).or_insert(100);
+        let left = health.entry(e.str("user_steamid")).or_insert(100);
         let damage = e.int("dmg_health").min(*left).max(0) as i32;
         *left = e.int("health").max(0);
         if !mine(e) {
@@ -181,11 +176,11 @@ fn count(path: &Path, me: &str) -> Res<Stats> {
     s.flashed = of("player_blind").filter(|e| mine(e)).count() as i32;
     s.premier = of("rank_update").find(|e| e.str("user_steamid") == me && e.int("rank_type_id") == matches::PREMIER as i64)
         .map(|e| (e.int("rank_old") as i32, e.int("rank_new") as i32)).filter(|r| r.1 > 0);
-    if let Some(l) = rating::board(path)?.0.get(me) {
+    if let Some(l) = rating::board(m).0.get(me) {
         (s.rating, s.swing) = (Some(l.rating), l.swing);
     }
     s.weapons = std::mem::take(&mut s.weapons).into_iter().map(|(w, n)| (plan::weapon_name(&w), n)).collect();
-    Ok(s)
+    s
 }
 
 fn folder() -> PathBuf {
@@ -286,8 +281,9 @@ pub fn known() -> Res<Known> {
     let mut done = HashSet::new();
     for f in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
         let s = std::fs::read_to_string(f.path()).ok().and_then(|t| serde_json::from_str::<Stats>(&t).ok());
-        if let Some(s) = s.filter(|s| s.version == VERSION && s.player == me) {
-            if s.rating.is_some() || s.rounds == 0 {
+        if let Some(s) = s.filter(|s| s.version <= VERSION && s.player == me) {
+            // Keep a previous result visible if its demo no longer exists.
+            if s.version == VERSION && (s.rounds == 0 || s.rating.is_some() && report::ready(&f.path(), s.date, &me) && coach::done(&f.path(), &me)) {
                 done.insert(f.file_name());
             }
             if s.rounds > 0 {
@@ -305,15 +301,27 @@ fn file(demo: &Path) -> PathBuf {
     folder().join(format!("{}.json", demo.file_stem().unwrap_or_default().to_string_lossy()))
 }
 
-/// Counts one demo and keeps the result. A match without the user is kept empty, so that it isn't read every time.
+/// When the match was played, in ms.
+pub fn date(demo: &Path) -> i64 {
+    matches::info(demo, steam::my_account()).map(|m| m.date)
+        .or_else(|| Some(chrono::DateTime::<chrono::Local>::from(demo.metadata().ok()?.modified().ok()?).timestamp_millis())).unwrap_or(0)
+}
+
+/// Counts one demo and keeps the result, with the report of its page. A match without the user is kept empty, so that it isn't read every time.
 pub fn add(demo: &Path) -> Res<()> {
     let me = steam::my_steamid64().ok_or(tr!("Open Steam with your account to see your numbers.", "Abra a Steam com a sua conta para ver seus números."))?;
+    let old = std::fs::read_to_string(file(demo)).ok().and_then(|t| serde_json::from_str::<Stats>(&t).ok());
+    if old.is_some_and(|s| s.version == VERSION && s.player == me && s.rating.is_some()) && report::done(demo) && coach::done(demo, &me) { return Ok(()) }
     let there = demo::players(demo)?.iter().any(|p| p.0 == me);
-    let mut s = if there { count(demo, &me)? } else { Stats { version: VERSION, player: me, ..Default::default() } };
-    let official = matches::info(demo, steam::my_account());
-    let modified = demo.metadata().and_then(|m| m.modified()).map_err(err)?;
-    s.date = official.as_ref().map_or_else(|| chrono::DateTime::<chrono::Local>::from(modified).timestamp_millis(), |m| m.date);
-    if let Some(m) = official.filter(|_| there) {
+    let date = date(demo);
+    let mut s = if there {
+        let m = demo::whole(demo)?;
+        let r = report::add(&m, demo, date, Some(&me))?;
+        if let Err(e) = coach::add(&m, &r, demo) { crate::log(&format!("No analysis of this match: {e}")) }
+        count(&m, &demo::parse(demo, &me)?)
+    } else { Stats { version: VERSION, player: me, ..Default::default() } };
+    s.date = date;
+    if let Some(m) = matches::info(demo, steam::my_account()).filter(|_| there) {
         s.score = m.score;
     }
     std::fs::create_dir_all(folder()).map_err(err)?;
@@ -346,7 +354,7 @@ mod tests {
         let account = steam::account(&me);
         for d in steam::list_demos(&steam::replays_dir(&cs2)) {
             let Some(m) = matches::info(&d, account) else { continue };
-            let s = count(&d, &me).unwrap();
+            let s = count(&demo::whole(&d).unwrap(), &demo::parse(&d, &me).unwrap());
             assert_eq!((s.deaths, s.score, &s.map), (m.deaths, m.score, &m.map));
             assert!((s.kills - m.kills).abs() <= 1, "{} {}", s.kills, m.kills); // Valve takes one off for killing a teammate
             assert!(s.kast <= s.rounds && s.hits <= s.shots && s.headshots <= s.kills);

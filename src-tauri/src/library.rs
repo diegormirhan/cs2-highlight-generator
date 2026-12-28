@@ -3,7 +3,7 @@
 //! Every generated final video shows up on its own (`sync` scans the output folder); each one has a small
 //! summary next to it (same name, .json; older runs: highlights.json) so the texts can be suggested later. The list lives in
 //! %APPDATA%\CS2HighlightGenerator\videos_salvos.json, one entry per video file (same format as the Python version).
-use crate::config::{app_dir, err, write_atomic, Res};
+use crate::config::{app_dir, err, Res};
 use crate::demo::Info;
 use crate::plan::{self, Kind};
 use chrono::{DateTime, Local};
@@ -26,6 +26,7 @@ pub struct Entry {
     pub saved: String,     // "YYYY-MM-DD HH:MM"
     pub published: bool,
     pub youtube_id: String,
+    pub publish_at: Option<String>, // UTC, only after YouTube accepts a scheduled upload
     pub hidden: bool, // removed from the list: kept so the folder scan doesn't bring it back
     pub auto: bool,   // listed by the folder scan and never saved by the user: its texts follow the suggestions
 }
@@ -54,7 +55,8 @@ pub struct Texts {
 /// Me for meus_highlights.mp4 or meus_highlights_2.mp4 (a later run of the same demo); None if not a final video.
 pub fn kind_of(video: &Path) -> Option<Kind> {
     let name = video.file_name()?.to_string_lossy();
-    let c = Regex::new(r"^(meus_highlights|pov_vitimas|partida_inteira|short)(_\d+)?\.mp4$").unwrap().captures(&name)?;
+    static VIDEO: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^(meus_highlights|pov_vitimas|partida_inteira|short)(_\d+)?\.mp4$").unwrap());
+    let c = VIDEO.captures(&name)?;
     Some(match &c[1] {
         "meus_highlights" => Kind::Me,
         "pov_vitimas" => Kind::Victim,
@@ -71,17 +73,50 @@ fn file() -> PathBuf {
     app_dir().join("videos_salvos.json")
 }
 
-/// Newest first, hidden ones included; a damaged file or entry is skipped, never an error in the UI.
-fn load() -> Vec<Entry> {
-    let items: Vec<serde_json::Value> =
-        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+/// A missing list is new. An unreadable one must never be replaced with an empty list.
+fn read_entries(path: &Path) -> Res<Vec<Entry>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e)),
+    };
+    let items = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes);
+    let count = items.as_ref().ok().map(Vec::len);
+    let items = items.unwrap_or_default();
     let mut out: Vec<Entry> = items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).filter(|e: &Entry| !e.video.is_empty()).collect();
+    if count != Some(out.len()) {
+        // Keep even malformed bytes before a scan rebuilds the list. A failed backup blocks writes.
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let backup = path.with_extension(format!("damaged-{:016x}.json", hash.finish()));
+        if !backup.is_file() {
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(err)?;
+            std::io::Write::write_all(&mut tmp, &bytes).map_err(err)?;
+            tmp.as_file().sync_all().map_err(err)?;
+            tmp.persist_noclobber(backup).map_err(err)?;
+        }
+    }
     out.sort_by(|a, b| b.saved.cmp(&a.saved));
-    out
+    Ok(out)
+}
+
+fn load() -> Res<Vec<Entry>> {
+    read_entries(&file())
 }
 
 fn store(entries: &[Entry]) -> Res<()> {
-    write_atomic(&file(), &serde_json::to_string_pretty(entries).map_err(err)?)
+    std::fs::create_dir_all(app_dir()).map_err(err)?;
+    let bytes = serde_json::to_vec_pretty(entries).map_err(err)?;
+    replace(&file(), |out| std::io::Write::write_all(out, &bytes))
+}
+
+/// Don't truncate an existing list or cover if writing or flushing the new one fails.
+fn replace(dst: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Res<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap()).map_err(err)?;
+    write(tmp.as_file_mut()).map_err(err)?;
+    tmp.as_file().sync_all().map_err(err)?;
+    tmp.persist(dst).map_err(err)?;
+    Ok(())
 }
 
 /// Adds or replaces the entry of `entry.video`. Its thumbnail is copied next to the video.
@@ -95,7 +130,8 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
         let ext = src.extension().unwrap_or_default().to_string_lossy().to_lowercase();
         let dst = video.with_file_name(format!("{}_thumbnail.{ext}", video.file_stem().unwrap_or_default().to_string_lossy()));
         if key(&entry.thumbnail) != key(&dst.to_string_lossy()) {
-            std::fs::copy(src, &dst).map_err(|e| t!("Could not copy the thumbnail: {e}", "Não consegui copiar a thumbnail: {e}"))?;
+            replace(&dst, |tmp| std::io::copy(&mut std::fs::File::open(src)?, tmp).map(|_| ()))
+                .map_err(|e| t!("Could not copy the thumbnail: {e}", "Não consegui copiar a thumbnail: {e}"))?;
         }
         entry.thumbnail = dst.to_string_lossy().into();
     }
@@ -103,10 +139,11 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
         entry.saved = Local::now().format(STAMP).to_string();
     }
     (entry.hidden, entry.auto) = (false, false);
-    let mut all = load();
+    let mut all = load()?;
     // A pending autosave can arrive after an upload finishes.
     if let Some(old) = all.iter().find(|e| key(&e.video) == key(&entry.video)) {
         entry.youtube_id.clone_from(&old.youtube_id);
+        entry.publish_at.clone_from(&old.publish_at);
         entry.published = old.published;
     }
     all.retain(|e| key(&e.video) != key(&entry.video));
@@ -117,7 +154,7 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
 
 fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
+    let mut all = load()?;
     all.iter_mut().filter(|e| key(&e.video) == key(video)).for_each(change);
     store(&all)
 }
@@ -126,13 +163,13 @@ fn update(video: &str, change: impl Fn(&mut Entry)) -> Res<()> {
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn published() -> impl Iterator<Item = Entry> {
-    load().into_iter().filter(|e| e.published && !e.hidden)
+    load().unwrap_or_default().into_iter().filter(|e| e.published && !e.hidden)
 }
 
 pub fn restore_uploads(found: &[(String, String)]) -> Res<usize> {
     if found.is_empty() { return Ok(0) }
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
+    let mut all = load()?;
     let mut count = 0;
     for (path, id) in found {
         if all.iter().any(|e| &e.youtube_id == id) { continue }
@@ -145,9 +182,10 @@ pub fn restore_uploads(found: &[(String, String)]) -> Res<usize> {
     Ok(count)
 }
 
-pub fn link_youtube(video: &str, id: &str) -> Res<()> {
+pub fn link_youtube(video: &str, id: &str, publish_at: Option<String>) -> Res<()> {
     update(video, |e| {
         e.youtube_id = id.into();
+        e.publish_at.clone_from(&publish_at);
         e.published = true;
     })
 }
@@ -164,7 +202,7 @@ pub fn set_hidden(video: &str, on: bool) -> Res<()> {
 /// To the recycle bin, with its summary and thumbnail, and off the list. The separate clips stay, for the next video.
 pub fn delete(video: &str) -> Res<()> {
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
+    let mut all = load()?;
     let at = all.iter().position(|e| key(&e.video) == key(video)).ok_or(tr!("That video is not on the list.", "Esse vídeo não está na lista."))?;
     let file = Path::new(&all[at].video);
     if file.exists() {
@@ -287,16 +325,21 @@ fn fresh(video: &Path) -> Entry {
 /// Lists every final video under `output_dir` and refreshes the ones the user never saved; returns the visible entries.
 pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
+    let mut all = load()?;
     let before = all.clone();
+    let mut index = std::collections::HashMap::new();
+    for (i, e) in all.iter().enumerate() { index.entry(key(&e.video)).or_insert(i); }
     let dirs = std::fs::read_dir(output_dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
     let files = dirs.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()));
     for video in files.filter(|f| kind_of(f).is_some() && f.is_file()) {
         let name = key(&video.to_string_lossy());
-        match all.iter_mut().find(|e| key(&e.video) == name) {
-            Some(e) if e.auto => *e = Entry { hidden: e.hidden, published: e.published, youtube_id: e.youtube_id.clone(), ..fresh(&video) },
+        match index.get(&name).map(|&i| &mut all[i]) {
+            Some(e) if e.auto => *e = Entry { hidden: e.hidden, published: e.published, youtube_id: e.youtube_id.clone(), publish_at: e.publish_at.clone(), ..fresh(&video) },
             Some(_) => {}
-            None => all.push(fresh(&video)),
+            None => {
+                index.insert(name, all.len());
+                all.push(fresh(&video));
+            }
         }
     }
     all.sort_by(|a, b| b.saved.cmp(&a.saved));
@@ -309,8 +352,8 @@ pub fn sync(output_dir: &Path) -> Res<Vec<Entry>> {
 
 /// The folders of the matches and of the compilations (<date>_<time>_<map>): beside them there may be others of the person.
 pub fn matches(dir: &Path) -> Vec<PathBuf> {
-    let name = Regex::new(r"^\d{4}-\d\d-\d\d_\d{4}(\d\d)?_").unwrap();
-    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && name.is_match(&p.file_name().unwrap_or_default().to_string_lossy())).collect()
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\d_\d{4}(\d\d)?_").unwrap());
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && NAME.is_match(&p.file_name().unwrap_or_default().to_string_lossy())).collect()
 }
 
 /// Takes them to another folder and returns how many files; the list follows, with the texts of each video.
@@ -326,7 +369,7 @@ pub fn relocate(from: &Path, to: &Path, problems: &mut Vec<String>) -> usize {
 fn follow(from: &Path, to: &Path) -> Res<()> {
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let there = |p: &str| Path::new(p).strip_prefix(from).ok().map(|p| to.join(p)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
-    let (mut moved, mut others): (Vec<Entry>, Vec<Entry>) = load().into_iter().partition(|e| there(&e.video).is_some());
+    let (mut moved, mut others): (Vec<Entry>, Vec<Entry>) = load()?.into_iter().partition(|e| there(&e.video).is_some());
     for e in &mut moved {
         (e.video, e.thumbnail) = (there(&e.video).unwrap(), there(&e.thumbnail).unwrap_or(std::mem::take(&mut e.thumbnail)));
     }
@@ -410,9 +453,12 @@ mod tests {
         let links = [(second.clone(), "ABC-123_xyz".into()), (nuke.clone(), "not_sent_01".into())];
         assert_eq!(restore_uploads(&links).unwrap(), 1);
         assert_eq!(restore_uploads(&links).unwrap(), 0);
-        assert!(of(&nuke, &load()).unwrap().youtube_id.is_empty());
-        link_youtube(&me, "ABC-123_xyz").unwrap();
-        assert_eq!(save(saved).unwrap().youtube_id, "ABC-123_xyz");
+        assert!(of(&nuke, &load().unwrap()).unwrap().youtube_id.is_empty());
+        let when = Some("2099-01-01T02:30:00Z".to_string());
+        link_youtube(&me, "ABC-123_xyz", when.clone()).unwrap();
+        let after = save(saved).unwrap();
+        assert_eq!(after.youtube_id, "ABC-123_xyz");
+        assert_eq!(after.publish_at, when);
         set_hidden(&nuke, true).unwrap();
         let all = sync(&out).unwrap();
         assert_eq!((all.len(), of(&me, &all).unwrap().title.as_str()), (2, "My title")); // the scan keeps edits
@@ -444,6 +490,38 @@ mod tests {
         let all = sync(&there).unwrap();
         assert_eq!((all.len(), all.iter().filter(|e| e.title == "My title" && Path::new(&e.video).starts_with(&there) && Path::new(&e.thumbnail).starts_with(&there)).count()), (2, 1));
         std::fs::write(file(), "{broken").unwrap();
-        assert!(load().is_empty()); // a damaged file never breaks the app
+        assert!(load().unwrap().is_empty()); // a damaged file never breaks the app
+    }
+
+    #[test]
+    fn disk_full_leaves_the_previous_file_and_no_half_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let dst = d.path().join("previous.json");
+        std::fs::write(&dst, b"original").unwrap();
+        let result = replace(&dst, |tmp| {
+            std::io::Write::write_all(tmp, b"incomplete")?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn preserves_the_original_when_recovering_a_damaged_list() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("list.json");
+        assert!(read_entries(&path).unwrap().is_empty());
+        assert!(read_entries(d.path()).is_err());
+        let mixed = br#"[{"video":"ok.mp4","published":true},{"video":3}]"#;
+        std::fs::write(&path, mixed).unwrap();
+        for _ in 0..2 {
+            let saved = read_entries(&path).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].published);
+        }
+        let backups: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).filter(|f| f != &path).collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), mixed);
     }
 }

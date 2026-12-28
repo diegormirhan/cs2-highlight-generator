@@ -5,6 +5,7 @@
 //! Each match is kept as a `<demo>.info` file, the same format CS2 leaves next to the demos it downloads.
 use crate::config::{app_dir, err, Res};
 use crate::history::Past;
+use crate::report::Player;
 use crate::{plan, steam, win};
 use csgoproto::*;
 use prost::Message;
@@ -77,7 +78,7 @@ fn read(bytes: &[u8], account: u32) -> Option<(Past, bool)> {
         assists: of(&end.assists),
         deaths: *end.deaths.get(i)?,
         mvps: of(&end.mvps),
-        hs: 100 * of(&end.enemy_headshots) / kills.max(1),
+        hs: (100 * i64::from(of(&end.enemy_headshots)) / i64::from(kills.max(1))).clamp(0, 100) as i32,
         seconds: end.match_duration(),
     }, reservation.game_type() & 0xff == 8))
 }
@@ -86,6 +87,32 @@ fn read(bytes: &[u8], account: u32) -> Option<(Past, bool)> {
 pub fn info(demo: &Path, account: u32) -> Option<Past> {
     let name = format!("{}.info", demo.file_name()?.to_string_lossy());
     [demo.with_file_name(&name), folder().join(&name)].iter().find_map(|p| read(&std::fs::read(p).ok()?, account)).map(|m| m.0)
+}
+
+/// The match of the history with this date (ms), and the name of its demo.
+pub fn find(date: i64, account: u32) -> Option<(String, Past)> {
+    names().into_iter().find_map(|n| Some((n.clone(), read(&std::fs::read(folder().join(n + ".info")).ok()?, account)?.0)).filter(|m| m.1.date / 1000 == date / 1000))
+}
+
+/// The scoreboard of the ten, as Valve keeps it. It has no names.
+pub fn board(date: i64, account: u32) -> Vec<Player> {
+    let bytes = find(date, account).and_then(|m| std::fs::read(folder().join(m.0 + ".info")).ok());
+    bytes.and_then(|b| everybody(&b, account)).unwrap_or_default()
+}
+
+fn everybody(bytes: &[u8], account: u32) -> Option<Vec<Player>> {
+    let m = CDataGccStrike15V2MatchInfo::decode(bytes).ok()?;
+    let end = m.roundstatsall.last().or(m.roundstats_legacy.as_ref())?;
+    let ids = &end.reservation.as_ref()?.account_ids;
+    let second = |i: usize| i >= ids.len() / 2;
+    let mine = second(ids.iter().position(|a| *a == account)?);
+    Some(ids.iter().enumerate().filter(|(_, a)| **a != 0).filter_map(|(i, a)| {
+        let kills = *end.kills.get(i)?;
+        Some(Player {
+            id: steam::steamid64(*a), me: *a == account, mine: second(i) == mine, kills, deaths: *end.deaths.get(i)?, assists: end.assists.get(i).copied(),
+            hs: end.enemy_headshots.get(i).map(|h| (100 * i64::from(*h) / i64::from(kills.max(1))).clamp(0, 100) as f64), ..Default::default()
+        })
+    }).collect())
 }
 
 /// The Premier and Competitive matches of the history: Steam's page takes a while to list the last ones.
@@ -289,27 +316,29 @@ pub fn download(to: &Path, progress: &dyn Fn(u64, u64)) -> Res<()> {
 fn fetch(mut stream: impl Read + Write, host: &str, path: &str, to: &Path, progress: &dyn Fn(u64, u64)) -> Res<()> {
     write!(stream, "GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n").map_err(err)?;
     let mut stream = BufReader::with_capacity(1 << 18, stream);
-    let (mut head, mut line) = (String::new(), String::new());
-    while stream.read_line(&mut line).map_err(err)? > 2 && head.len() < 1 << 16 {
-        head += &std::mem::take(&mut line).to_lowercase();
+    let mut head = String::new();
+    let mut headers = Read::by_ref(&mut stream).take(1 << 16);
+    loop {
+        let bytes = headers.read_line(&mut head).map_err(err)?;
+        if bytes == 0 { return Err(tr!("Incomplete demo response.", "Resposta incompleta do servidor de demos.").into()) }
+        if head.ends_with("\r\n\r\n") || head.ends_with("\n\n") { break }
     }
+    head.make_ascii_lowercase();
     match head.split_whitespace().nth(1) {
         Some("200") => {}
         Some("404") => return Err(t!("Valve has already deleted that demo. It keeps each one for about {KEPT_DAYS} days.", "A Valve já apagou essa demo. Ela guarda cada uma por uns {KEPT_DAYS} dias.")),
         other => return Err(t!("Valve's demo server answered {}.", "O servidor de demos da Valve respondeu {}.", other.unwrap_or(tr!("something unexpected", "algo inesperado")))),
     }
-    let total = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
-    let part = to.with_extension("part");
-    let mut from = bzip2::read::MultiBzDecoder::new(Counted { from: stream, done: 0, total, progress });
-    let result = std::fs::File::create(&part).and_then(|mut f| std::io::copy(&mut from, &mut f));
-    let complete = from.get_ref().done >= total;
-    match result {
-        Ok(_) if complete => std::fs::rename(&part, to).map_err(err),
-        r => {
-            let _ = std::fs::remove_file(&part);
-            Err(t!("The download stopped halfway. Try again.{}", "O download parou no meio. Tente de novo.{}", r.err().map(|e| format!(" ({e})")).unwrap_or_default()))
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+        .map(|s| s.trim().parse::<u64>()).transpose().map_err(err)?;
+    let mut from = bzip2::read::MultiBzDecoder::new(Counted { from: stream, done: 0, total: length.unwrap_or(0), progress });
+    steam::save_demo(to, |f| {
+        let size = std::io::copy(&mut from, f)?;
+        if length.is_some_and(|expected| from.get_ref().done != expected) {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Content-Length"));
         }
-    }
+        Ok(size)
+    }).map_err(|e| t!("The download stopped halfway. Try again. ({e})", "O download parou no meio. Tente de novo. ({e})"))
 }
 
 #[cfg(test)]
@@ -342,6 +371,16 @@ mod tests {
         let get = |s| fetch(s, "h", "/p", &to, &|_, _| {});
         assert!(get(reply("404 Not Found", b"")).unwrap_err().contains("deleted"));
         assert!(get(reply("200 OK", &packed[..packed.len() / 2])).unwrap_err().contains("stopped"));
+        for size in [packed.len() - 1, packed.len() + 1] {
+            let mut response = format!("HTTP/1.0 200 OK\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+            response.extend_from_slice(&packed);
+            assert!(get(Server(Cursor::new(response), vec![])).is_err());
+        }
+        let mut invalid = packed.clone();
+        invalid[0] = 0;
+        assert!(get(reply("200 OK", &invalid)).is_err());
+        let head = format!("HTTP/1.0 200 OK\r\nX: {}\r\n\r\n", "x".repeat(70000));
+        assert!(get(Server(Cursor::new(head.into_bytes()), vec![])).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0); // nothing left behind
         get(reply("200 OK", &packed)).unwrap();
         assert!(std::fs::read(&to).unwrap() == demo);
@@ -358,6 +397,14 @@ mod tests {
         assert_eq!(read(&file(32776, Some(false)), 6), Some((m.clone(), true)));
         assert_eq!(read(&file(32776, None), 6), Some((Past { premier: false, ..m }, true)));
         assert!(!read(&file(0x100a, None), 6).unwrap().1);
+        let both = everybody(&file(32776, None), 6).unwrap();
+        assert_eq!(both.iter().map(|p| (p.id.as_str(), p.mine, p.me, p.kills, p.deaths, p.assists, p.hs, p.adr)).collect::<Vec<_>>(),
+            [("76561197960265733", false, false, 1, 2, Some(3), Some(0.0), None), ("76561197960265734", true, true, 20, 10, Some(4), Some(65.0), None)]);
+        let mut partial = CDataGccStrike15V2MatchInfo::decode(file(32776, None).as_slice()).unwrap();
+        partial.roundstatsall[0].assists.pop();
+        partial.roundstatsall[0].enemy_headshots.clear();
+        let players = everybody(&partial.encode_to_vec(), 6).unwrap();
+        assert_eq!((players.len(), players[1].assists, players[0].hs), (2, None, None));
     }
 
     #[test]

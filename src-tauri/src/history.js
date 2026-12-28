@@ -10,35 +10,58 @@ JSON.stringify((() => {
 
   const me = String(window.g_steamID || "");
   if (!/^7656\d{13}$/.test(me)) return { state: "login" };
-  const account = String(BigInt(me) - 76561197960265728n);
+  const base = 76561197960265728n;
   const home = location.pathname.replace(/\/gcpd\/.*/, "").toLowerCase(); // /id/name or /profiles/number
   const all = [];
   window.cs2hl = { state: "reading", count: 0 };
 
   const text = (e) => (e ? e.textContent.replace(/\s+/g, " ").trim() : "");
-  const mine = (row) => !!row.querySelector(`[data-miniprofile="${account}"]`) || [...row.querySelectorAll("a[href]")].some((a) => {
-    const path = new URL(a.getAttribute("href"), SITE).pathname.replace(/\/$/, "").toLowerCase();
-    return path === home || path === `/profiles/${me}`;
-  });
+  const identity = (row) => {
+    const low = row.querySelector("[data-miniprofile]")?.getAttribute("data-miniprofile");
+    if (/^[1-9]\d{0,9}$/.test(low) && Number(low) <= 4294967295) return String(BigInt(low) + base);
+    for (const link of row.querySelectorAll("a[href]")) {
+      const url = new URL(link.getAttribute("href"), SITE);
+      if (url.origin !== SITE) continue;
+      const path = url.pathname.replace(/\/$/, "").toLowerCase();
+      if (path === home) return me;
+      const id = /^\/profiles\/(7656\d{13})$/.exec(path);
+      if (id) return id[1];
+    }
+    return "";
+  };
 
   const read = (match, tab) => {
     const about = [...match.querySelectorAll(".csgo_scoreboard_inner_left td")].map(text);
     const rows = [...match.querySelectorAll(".csgo_scoreboard_inner_right tr")];
     const date = about.map((t) => /(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)/.exec(t)).find(Boolean);
     const middle = rows.findIndex((r) => r.querySelector(".csgo_scoreboard_score"));
-    const own = rows.findIndex(mine);
+    const ids = rows.map(identity);
+    const own = ids.indexOf(me);
     const score = /(\d+)\s*:\s*(\d+)/.exec(text(rows[middle]));
     if (!date || own < 0 || !score) return null;
-    const heads = [...rows[0].querySelectorAll("th")].map(text), cells = [...rows[own].querySelectorAll("td")].map(text);
-    const cell = (name, at) => cells[heads.includes(name) ? heads.indexOf(name) : at] || "";
+    const heads = [...rows[0].querySelectorAll("th")].map(text);
     const n = (t) => parseInt(t.replace(/\D/g, ""), 10) || 0;
-    const stars = cells[5] || "";
+    const line = (row) => {
+      const cells = [...row.querySelectorAll("td")].map(text);
+      const cell = (name, at) => cells[heads.includes(name) ? heads.indexOf(name) : at] || "";
+      const stars = cells[5] || "";
+      return { kills: n(cell("K", 2)), assists: n(cell("A", 3)), deaths: n(cell("D", 4)), mvps: stars.includes("★") ? n(stars) || 1 : 0, hs: n(cell("HSP", 6)) };
+    };
+    const { mvps, ...numbers } = line(rows[own]);
+    const players = [];
+    for (const [i, row] of rows.entries()) {
+      if (i === middle || row.querySelector("th")) continue;
+      if (row.querySelectorAll("td").length < 7) return null;
+      const { mvps: _, ...of } = line(row);
+      players.push({ id: ids[i], name: text(row.querySelector(".playerNickname") || row.querySelector("td")), mine: (i < middle) === (own < middle), ...of });
+    }
+    if (!players.some(p => p.id === me) || !players.some(p => !p.mine)) return null;
     const time = about.map((t) => /Duration:\s*([\d:]+)/.exec(t)).find(Boolean);
     const points = [Number(score[1]), Number(score[2])];
     return {
       date: Date.parse(`${date[1]}T${date[2]}Z`), premier: tab === TABS[0], map: about[0].replace(/^(Competitive|Premier|Ranked)\s+/i, ""),
       score: own < middle ? points : points.reverse(),
-      kills: n(cell("K", 2)), assists: n(cell("A", 3)), deaths: n(cell("D", 4)), mvps: stars.includes("★") ? n(stars) || 1 : 0, hs: n(cell("HSP", 6)),
+      ...numbers, mvps, players,
       seconds: time ? time[1].split(":").reduce((t, p) => t * 60 + Number(p), 0) : 0,
     };
   };
@@ -59,13 +82,16 @@ JSON.stringify((() => {
       let html = await (await get(url)).text();
       let token = (/g_sGcContinueToken\s*=\s*['"]([^'"]+)['"]/.exec(html) || [])[1];
       for (let page = 0; page < 500; page++) {
-        const doc = new DOMParser().parseFromString(html.includes("<html") ? html : `<table class="csgo_scoreboard_root">${html}</table>`, "text/html");
+        const doc = new DOMParser().parseFromString(page ? `<table class="csgo_scoreboard_root">${html}</table>` : html, "text/html");
         const found = [...doc.querySelectorAll(".csgo_scoreboard_inner_right")].map((t) => read(t.closest("table.csgo_scoreboard_root > tbody > tr") || t.parentElement.parentElement, tab));
-        const good = found.filter(Boolean);
-        if (found.length && !good.length) throw new Error(tr("Steam's page of matches changed and the app could not read it.", "A página de partidas da Steam mudou e o app não conseguiu ler."));
-        all.push(...good);
+        const empty = !token && !doc.querySelector(".csgo_scoreboard_inner_left") &&
+          (page ? !html.trim() : !!doc.querySelector("table.csgo_scoreboard_root") || /no (?:match history|matches (?:found|played))\b/i.test(text(doc.body)));
+        if (doc.querySelector('form[action*="/login"], #loginForm, #error_box') || (!found.length && !empty) || found.some(m => !m)) {
+          throw new Error(tr("Could not read the match history. Check your Steam sign-in and try again.", "Não consegui ler o histórico de partidas. Confira se você está conectado à Steam e tente de novo."));
+        }
+        all.push(...found);
         window.cs2hl = { state: "reading", count: all.length };
-        if (!token || !found.length || good.some((m) => m.date <= SINCE)) break;
+        if (!token || !found.length || found.some((m) => m.date <= SINCE)) break;
         await wait(350);
         const next = await (await get(`${url}&ajax=1&continue_token=${encodeURIComponent(token)}&sessionid=${encodeURIComponent(window.g_sessionID || "")}`)).json();
         if (!next.success) throw new Error(tr("Steam stopped the reading. Try again in a little while.", "A Steam interrompeu a leitura. Tente de novo daqui a pouco."));

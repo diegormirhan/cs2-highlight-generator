@@ -1,4 +1,6 @@
 /* ncs.io inside the app: only its list of songs and its player. The button of each song is the site's own download link. */
+/* Keep the track playing in the bottom bar without the floating YouTube video. */
+.yt-floating { display: none !important }
 .gp-strip, header.top .wrap > :not(.account-slot), .tabbar, footer, .skip, .navp, section.ah, .fm-hero, .fm-pls, .fm-who-strip, nav.shelf, .fm-lic,
 .ck, [class*="_launcher"], .preview-signin-invite, .hp-full-invite, .music-player-picker, .hp-open, .hp-acts, .hp-aura,
 .lrow-header, .lrow-vers, .lrow-acts .like-split, .lrow-streams, .lrow-count, .lrow-n, .tw-marks { display: none !important }

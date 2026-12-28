@@ -17,6 +17,44 @@ fn local_demo(code: &str) -> Option<PathBuf> {
     demos.into_iter().find(|d| d.to_string_lossy().contains(code))
 }
 
+/// CLIPS=<folder with mp4 files> cargo test --release probe_clips -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_clips() {
+    let ff = Settings::default().ffmpeg_path().unwrap();
+    let dir = local("CLIPS").unwrap();
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "mp4")).collect();
+    assert!(!files.is_empty());
+    let read = || {
+        let start = std::time::Instant::now();
+        let results: Vec<_> = files.iter().map(|p| post::probe(&ff, p).unwrap()).collect();
+        eprintln!("{} clips in {:?}", files.len(), start.elapsed());
+        results
+    };
+    assert_eq!(read(), read());
+}
+
+/// DEMO=code[,code...] cargo test --release reopen_matches -- --ignored --nocapture
+#[test]
+#[ignore]
+fn reopen_matches() {
+    let paths: Vec<_> = local("DEMO").unwrap().split(',').map(|code| local_demo(code).unwrap()).collect();
+    let id = me().unwrap();
+    let read = || {
+        let start = std::time::Instant::now();
+        let mut matches = vec![];
+        for p in &paths {
+            let roster = demo::players(p).unwrap();
+            let info = demo::parse(p, &id).unwrap();
+            matches.push((roster, info));
+        }
+        eprintln!("{} demos in {:?}", matches.len(), start.elapsed());
+        serde_json::to_value(matches).unwrap()
+    };
+    assert_eq!(read(), read());
+}
+
 /// Dumps the analysis of every local demo, to compare with the Python version.
 /// cargo test --release dump -- --ignored --nocapture
 #[test]
@@ -265,4 +303,32 @@ fn real_doorways() {
     assert!(!done.is_empty());
     let s = Settings { width: 1920, height: 1080, crossfade: 0.0, ..s };
     post::compile_video(&s, &s.ffmpeg_path().unwrap(), &encoder, post::Edit { clips, ..Default::default() }, &out.join("doorways.mp4"), &Default::default()).unwrap();
+}
+
+/// The transitions over clips already recorded, without CS2. A line of CLIPS is "from;to;second of the kill;path", with "slow" at
+/// its end; JOINS says the kinds, or the scenes and SONG choose them:
+/// CLIPS=<file> OUT=<video> [JOINS=Scope,Wide] [SONG=<mp3>] [TALL=1] cargo test --release real_transitions -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_transitions() {
+    use transitions::Kind::*;
+    let s = Settings { encoder: "libx264".into(), bitrate: "14M".into(), ..Default::default() };
+    let ff = s.ffmpeg_path().unwrap();
+    let list = std::fs::read_to_string(local("CLIPS").unwrap()).unwrap();
+    let clips: Vec<post::Clip> = list.lines().filter(|l| !l.is_empty()).enumerate().map(|(i, l)| {
+        let p: Vec<&str> = l.split(';').collect();
+        let [from, to, kill] = [0, 1, 2].map(|i| p[i].parse::<f64>().unwrap());
+        let kills = if kill > 0.0 { vec![kill] } else { vec![] };
+        post::Clip { path: p[3].into(), from, to, slow: kills.first().copied().filter(|_| p.contains(&"slow")), kills, round: i as i32, least: (1.0, 0.45), weight: 0.5, ..Default::default() }
+    }).collect();
+    let joins: Vec<_> = local("JOINS").map_or(vec![], |j| j.split(',').map(|j| [Cut, Fade, Scope, Wide, Flash, Turn, Weapon, Focus].into_iter().find(|k| format!("{k:?}") == j).unwrap()).collect());
+    let song = local("SONG").map(|m| music::Music::load(&ff, std::path::Path::new(&m)).unwrap());
+    for w in clips.windows(2) {
+        let (a, b) = transitions::see(&ff, &w[0], &w[1], s.crossfade);
+        eprintln!("{:?}\n  {a:?}\n  {b:?}", transitions::choose(None, &a, &b, &[]));
+    }
+    let start = std::time::Instant::now();
+    let vertical = local("TALL").is_some();
+    post::compile_video(&s, &ff, "libx264", post::Edit { clips, joins, vertical, music: song.as_ref(), ..Default::default() }, std::path::Path::new(&local("OUT").unwrap()), &Default::default()).unwrap();
+    eprintln!("made in {:?}", start.elapsed());
 }

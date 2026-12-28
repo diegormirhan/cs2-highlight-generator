@@ -74,10 +74,10 @@ pub fn made(output_dir: &Path) -> (HashSet<String>, Vec<(String, String)>) {
     (demos, folders)
 }
 
-/// Double sampling only where the edit will show half speed: `clips` are the ways it shows one recording. Replays have
+/// Double sampling only where the edit will slow down: `clips` are the ways it shows one recording. Replays have
 /// their own rate.
 fn capture_windows(clips: &[Clip], start: i32, stop: i32) -> Vec<(i32, i32)> {
-    let mut all: Vec<(i32, i32)> = clips.iter().filter(|c| c.pace() == 1.0).flat_map(|c| c.pieces().into_iter().filter(|p| p.2 == 2.0).map(|(a, b, _)| {
+    let mut all: Vec<(i32, i32)> = clips.iter().filter(|c| c.pace() == 1.0).flat_map(|c| c.slowed().into_iter().map(|[a, .., b]| {
         let tick = |s: f64| (s + c.from) * TICKRATE as f64;
         ((start + tick(a).floor() as i32).max(start), (start + tick(b).ceil() as i32).min(stop))
     })).filter(|(a, b)| a < b).collect();
@@ -133,6 +133,7 @@ fn whole(roots: &[PathBuf], s: &Settings, j: &Job, top: f64) -> Clip {
     let least = (card.map_or(least.0, |c| if cam.is_some() { least.0 } else if c.0 < from { post::CARD_ROOM } else { least.0.max(kills[0] - c.0 + 0.3) }), least.1);
     let hard = j.kills.iter().filter(|k| j.kind != Kind::Replay && ["awp", "deagle", "hegrenade"].contains(&k.weapon.as_str())).map(|k| at(j, k.tick)).collect();
     Clip {
+        pov: card.map(|_| (j.local().start, j.slot)),
         path: clip_path(roots, j), enemy: j.kind == Kind::Victim || j.cine == Some(Big::Enemy), from, to, card, slow, least, round: j.round, weight: j.impact / top.max(0.1), hard, rate: j.rate(),
         camera_start: cam.map_or(0.0, |b| kills[0] - b.span().0 as f64 / TICKRATE as f64),
         cine: cam.map(|b| kills[0] - b.span().1 as f64 / TICKRATE as f64), beside: j.split.then(|| clip_path(roots, &Job { name: format!("{}_lado", j.name), kind: Kind::Victim, ..j.clone() })).filter(|p| p.is_file()),
@@ -217,10 +218,10 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     }
     let sort = |plan: &mut Plan, rounds: &[i32]| plan.me.sort_by_key(|j| rounds.iter().position(|r| *r == j.round)); // stable
     sort(&mut plan, &rounds);
-    if song.is_some() {
-        let opens = &mut plan.me[0];
+    let lead = |plan: &mut Plan| if let Some(opens) = plan.me.first_mut().filter(|_| song.is_some()) {
         opens.start = opens.start.min(opens.kills[0].tick - (LONG * TICKRATE as f64) as i32);
-    }
+    };
+    lead(&mut plan);
     let clips = |plan: &Plan| -> Vec<(Job, Clip)> {
         let top = top(plan.me.iter());
         let all = finals(plan).swap_remove(0).1;
@@ -234,12 +235,13 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     let death = 1.6 * info.rounds.keys().map(|r| views.iter().filter(|v| v.round == *r).count()).max().unwrap_or(0) as f64; // the round with most views
     let room = |rounds: usize| if s.auto_effects { effects::covered(rounds) as f64 * 1.8 + (death - 1.8).max(0.0) } else { wanted.iter().map(|(b, n)| *n.min(&rounds.div_ceil(2)) as f64 * match b { Big::Death => death, Big::Freeze => 1.2, Big::Split => 0.0, Big::Dive => 3.5, b if b.opens() => 1.75, _ => 1.5 }).sum::<f64>() };
     let fit = |plan: &Plan, m: &Music, rounds: usize| clips(plan).iter().map(|(_, c)| music::least(c) + 0.3).sum::<f64>() + room(rounds) <= m.length - 2.0;
+    let weakest = |plan: &Plan, rounds: &[i32]| rounds[1..rounds.len() - 1].iter().copied().min_by(|a, b| {
+        let of = |r: i32| plan.me.iter().filter(|j| j.round == r).map(|j| j.impact).fold(0.0, f64::max);
+        of(*a).total_cmp(&of(*b))
+    }).unwrap();
     while let Some(m) = song.filter(|_| auto && rounds.len() > 3) {
         if fit(&plan, m, rounds.len()) { break }
-        let weak = rounds[1..rounds.len() - 1].iter().copied().min_by(|a, b| {
-            let of = |r: i32| plan.me.iter().filter(|j| j.round == r).map(|j| j.impact).fold(0.0, f64::max);
-            of(*a).total_cmp(&of(*b))
-        }).unwrap();
+        let weak = weakest(&plan, &rounds);
         rounds.retain(|r| *r != weak);
         plan.me.retain(|j| j.round != weak);
     }
@@ -250,6 +252,7 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
         }
         rounds = music::order(&groups, m, s.crossfade.max(CUT), CUT).into_iter().map(|i| rounds[i]).collect();
         sort(&mut plan, &rounds);
+        lead(&mut plan); // the song may open with another one
     }
     let of = |plan: &Plan, r: i32| (plan.me.iter().position(|j| j.round == r).unwrap(), plan.me.iter().rposition(|j| j.round == r).unwrap());
     // The last kill of the round that suits it; the orbit is of the last one or of none.
@@ -340,7 +343,25 @@ pub fn plan(info: &Info, s: &Settings, skip: &HashSet<i32>, song: Option<&Music>
     let Some(m) = song else { return plan };
     let (jobs, mut cuts): (Vec<Job>, Vec<Clip>) = clips(&plan).into_iter().unzip();
     let fades = post::fades(&cuts, s.crossfade);
-    music::arrange(&mut cuts, m, &fades, true);
+    if music::arrange(&mut cuts, m, &fades, true).is_empty() && auto && plan.rounds.len() > 3 {
+        // The effects took more than `room` had left for them: with the weakest rounds out the video follows the song again.
+        // When that does not help either, none leaves for nothing: the song just plays.
+        let (mut left, mut fewer, mut skip) = (plan.rounds.clone(), cuts.clone(), skip.clone());
+        while left.len() > 3 {
+            let weak = weakest(&plan, &left);
+            left.retain(|r| *r != weak);
+            fewer.retain(|c| c.round != weak);
+            skip.extend(info.rounds[&weak].kills.iter().map(|k| k.tick));
+            let fades = post::fades(&fewer, s.crossfade);
+            if !music::arrange(&mut fewer, m, &fades, true).is_empty() {
+                let p = self::plan(info, s, &skip, song, free, sky, past);
+                let mut c: Vec<Clip> = clips(&p).into_iter().map(|c| c.1).collect();
+                let fades = post::fades(&c, s.crossfade);
+                if !music::arrange(&mut c, m, &fades, true).is_empty() { return p }
+                break;
+            }
+        }
+    }
     for j in plan.me.iter_mut().chain(&mut plan.victim).chain(&mut plan.replay) {
         // Two victims can share a name and die to the same weapon.
         let Some(c) = jobs.iter().position(|o| o.name == j.name && o.round == j.round && o.kind == j.kind && o.start == j.start && o.slot == j.slot).map(|i| &cuts[i]) else { continue };
@@ -374,6 +395,8 @@ fn available_cameras(plan: &mut Plan, mut available: impl FnMut(&Job) -> bool) {
 
 /// Names each clip after the ticks it has, or takes a recorded one that has them all: another song shows other parts.
 fn settle(plan: &mut Plan, roots: &[PathBuf]) {
+    // List each POV folder once even when a compilation has dozens of kills.
+    let mut folders = std::collections::HashMap::new();
     for j in plan.me.iter_mut().chain(&mut plan.victim).chain(&mut plan.replay).chain(&mut plan.short) {
         let l = j.local();
         let start = format!("{}_", j.name);
@@ -382,10 +405,21 @@ fn settle(plan: &mut Plan, roots: &[PathBuf]) {
             continue;
         }
         let folder = clip_path(roots, j);
-        let old = std::fs::read_dir(folder.parent().unwrap()).into_iter().flatten().flatten().filter_map(|f| {
-            let name = f.file_name().to_string_lossy().into_owned();
-            let (a, b) = name.strip_prefix(&start)?.strip_suffix(".mp4")?.split_once('-')?;
-            let (a, b) = (a.parse::<i32>().ok()?, b.parse::<i32>().ok()?);
+        let dir = folder.parent().unwrap();
+        let takes = folders.entry(dir.to_owned()).or_insert_with(|| {
+            let mut takes = std::collections::HashMap::<String, Vec<(i32, i32)>>::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let file = entry.file_name();
+                let name = file.to_string_lossy();
+                let Some((base, ticks)) = name.strip_suffix(".mp4").and_then(|s| s.rsplit_once('_')) else { continue };
+                let Some((a, b)) = ticks.split_once('-') else { continue };
+                if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) {
+                    takes.entry(base.to_owned()).or_default().push((a, b));
+                }
+            }
+            takes
+        });
+        let old = takes.get(&j.name).into_iter().flatten().filter_map(|&(a, b)| {
             (a <= l.cut.0 && b >= l.cut.1.min(l.end)).then_some((b - a, a, b))
         }).min();
         let (a, b) = old.map_or((l.start, l.end), |o| (o.1, o.2));
@@ -560,7 +594,7 @@ pub fn run(
     if !s.music.is_empty() && !script { say(tr!("Listening to the song…", "Ouvindo a música…")) }
     let music = if script { None } else { Music::cached(&ffmpeg, &s.music)? };
     say(tr!("Choosing the effects…", "Escolhendo os efeitos…"));
-    let past = History::load(s);
+    let past = History::load();
     let mut plan = self::plan(info, s, skip, music.as_deref(), &|j| crate::cine::free(demos, info, j), &|j| crate::cine::outdoors(demos, info, j), &past);
     if let Some(text) = plan.notice(s) { say(&text) }
     let roots = demos.iter().zip(&info.maps).map(|(d, m)| output_folder(s, d, m)).collect::<Res<Vec<_>>>()?;
@@ -576,13 +610,15 @@ pub fn run(
                 j.name.push_str("_normal");
             }
         }
+        let mut kills = std::collections::HashMap::new();
         available_cameras(&mut plan, |j| {
             let (m, local) = (j.of(), j.local());
-            if let Some(points) = recording_camera(s, &demos[m], &crate::cine::kills(info, m), &local).filter(|p| !p.is_empty()) {
+            let ticks = kills.entry(m).or_insert_with(|| crate::cine::kills(info, m));
+            if let Some(points) = recording_camera(s, &demos[m], ticks, &local).filter(|p| !p.is_empty()) {
                 paths.insert(key(&local), points);
                 true
             } else {
-                say(&t!("Round {} has no camera path. Keeping your POV.", "Round {} sem trajetória de câmera. Mantive a sua visão.", j.round % ROUNDS));
+                say(&t!("The camera chosen does not fit in round {}. Keeping your view.", "A câmera escolhida não cabe no round {}. Mantive a sua visão.", j.round % ROUNDS));
                 false
             }
         });
@@ -837,18 +873,28 @@ struct Studio<'a> {
 }
 
 impl Studio<'_> {
-    fn save(&self, kind: Kind, clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta, big: &effects::Used) -> Res<PathBuf> {
+    fn save(&self, kind: Kind, mut clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta, big: &effects::Used) -> Res<PathBuf> {
         if self.cancel.load(Relaxed) {
             return Err(cancelled().into());
         }
         let (out, short) = (new_name(self.root.join(names(kind).0)), kind == Kind::Short);
         let song = if short { "" } else { &self.s.music }; // a Short has the sound of the game and of the effects only
-        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { clips, lines, vertical: short, music: self.music.filter(|_| !short), vary: (self.s.variety_memory > 0).then_some(self.past.made + short as u32) }, &out, self.cancel)?;
+        let titles = clips.iter().filter(|c| c.card.is_some()).count() as u32;
+        // `past` is from before the first video of this run
+        let nth_title = History::load().titles;
+        for (i, c) in clips.iter_mut().filter(|c| c.card_at().is_some()).enumerate() {
+            if !crate::clutch::uses_map(&self.s.clutch_style, nth_title + i as u32) { continue }
+            let m = (c.round / ROUNDS) as usize;
+            if let Some((demo, map)) = self.demos.get(m).zip(self.info.maps.get(m)) {
+                c.scene = crate::clutch::Scene::read(demo, map, c);
+            }
+        }
+        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { joins: vec![], nth_title, clips, lines, vertical: short, music: self.music.filter(|_| !short), vary: Some(self.past.made.wrapping_add(short as u32)) }, &out, self.cancel)?;
         // lets "Videos" suggest the texts of this video, and make Shorts of it later
         let meta = library::Meta { credit: crate::songs::credit(song), music: song.into(), demos: self.demos.to_vec(), ..meta };
         std::fs::write(out.with_extension("json"), serde_json::to_string(&meta).map_err(err)?).map_err(err)?;
         // Offline test recordings must not change the next automatic selection.
-        if !cfg!(test) && kind != Kind::Match { History::add(short, big)? }
+        if !cfg!(test) && kind != Kind::Match { History::add(short, big, titles)? }
         (self.step)();
         Ok(out)
     }
@@ -904,7 +950,8 @@ fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, cine: Option<Big>, pr
         let files = std::fs::read_dir(clip_path(roots, &j).parent()?).ok()?.flatten();
         let (_, file, (a, b)) = files.filter_map(|f| {
             let name = f.file_name().to_string_lossy().into_owned();
-            let c = kind.captures(name.strip_prefix(&base).or_else(|| name.strip_prefix(base.strip_suffix(plan::FED)?))?)?; // or an older one, without them
+            // or an older one, without them
+            let c = kind.captures([&base, &base.replace(plan::MATE, ""), &base.replace(plan::FED, "").replace(plan::MATE, "")].into_iter().find_map(|b| name.strip_prefix(b.as_str()))?)?;
             let ticks = match c.get(3) {
                 Some(_) => (c[4].parse().ok()?, c[5].parse().ok()?),
                 None => probe(&f.path()).filter(|d| (d - l.seconds()).abs() < 1.0).map(|_| (l.start, l.end))?, // older: always the planned length
@@ -964,7 +1011,7 @@ impl Reel {
         }
         let ffmpeg = s.ffmpeg_path()?;
         progress(0, total);
-        Studio { s, ffmpeg: &ffmpeg, encoder: &post::pick_encoder(&ffmpeg, &s.encoder), roots: &self.roots, root: video.parent().unwrap(), demos: &self.demos, info: &self.info, music: None, past: &History::load(s), say, cancel, step: &|| {
+        Studio { s, ffmpeg: &ffmpeg, encoder: &post::pick_encoder(&ffmpeg, &s.encoder), roots: &self.roots, root: video.parent().unwrap(), demos: &self.demos, info: &self.info, music: None, past: &History::load(), say, cancel, step: &|| {
             done.set(done.get() + 1);
             progress(done.get(), total)
         } }.shorts(&mine, &flown)
@@ -1151,7 +1198,7 @@ mod tests {
     fn full_round_doubles_only_the_slow_moments() {
         let mut c = Clip { to: 106.0, kills: vec![30.0, 100.0], slow: Some(100.0), ..Default::default() };
         let windows = |clip: &Clip| capture_windows(std::slice::from_ref(clip), 1000, 7803);
-        assert_eq!(windows(&c), [(7387, 7439)]);
+        assert_eq!(windows(&c), [(7374, 7455)]);
         c.card = Some((12.0, 4));
         assert_eq!(windows(&c).len(), 2);
         // the title moves the text: both places are doubled, once each
@@ -1253,8 +1300,10 @@ mod tests {
             let (demos, t) = ([demo], std::time::Instant::now());
             let p = plan(&info, &s, &HashSet::new(), None, &|j| crate::cine::free(&demos, &info, j), &|j| crate::cine::outdoors(&demos, &info, j), &History::default());
             let left: Vec<String> = (0..p.rounds.len()).filter(|i| !p.big.iter().any(|b| b.1 == *i)).map(|i| info.rounds[&p.rounds[i]].label()).collect();
-            bad += (p.big.len() < effects::covered(p.rounds.len()) || left.iter().any(|l| ["3K", "4K", "ACE"].iter().any(|k| l.contains(k)))) as i32;
-            eprintln!("{}: {} of {} in {:.1} s, {:?}, without: {left:?}", info.maps[0], p.big.len(), p.rounds.len(), t.elapsed().as_secs_f64(), p.big.iter().map(|b| b.0).collect::<Vec<_>>());
+            // lone kills that no camera suits, or only the one beside them
+            let none = (0..p.can.len()).filter(|i| !p.big.iter().any(|b| b.1 == *i) && p.can[*i].iter().all(|c| p.big.iter().any(|b| b.0 == *c && b.1.abs_diff(*i) == 1))).count();
+            bad += (p.big.len() < effects::covered(p.rounds.len()).min(p.rounds.len() - none) || left.iter().any(|l| ["3K", "4K", "ACE"].iter().any(|k| l.contains(k)))) as i32;
+            eprintln!("{}: {} of {} in {:.1} s, {:?}, without: {left:?}, {none} take nothing", info.maps[0], p.big.len(), p.rounds.len(), t.elapsed().as_secs_f64(), p.big.iter().map(|b| b.0).collect::<Vec<_>>());
         }
         assert_eq!(bad, 0);
     }
@@ -1458,6 +1507,15 @@ mod tests {
         assert_eq!(p.me.len(), 2);
         assert_eq!(p.me[0].cut, (0, 3000));
         assert!(p.me[0].switches.is_empty());
+        // with the player's HUD DemoTools2 would go to somebody else first
+        assert_eq!(plan::build(&info, &Settings { clean_hud: false, ..s.clone() }, &skip).me[0].switches, [(5122, 3)]);
+        // killed after my last kill with nobody left to go to: it ends on me, and nothing is asked of the camera after the end
+        let mut alone = info.clone();
+        let rd = alone.rounds.get_mut(&2).unwrap();
+        let death = rd.kills.iter().map(|k| k.tick).max().unwrap() + 10;
+        (rd.my_death, rd.fallback_slot) = (Some(death), None);
+        let j = plan::build(&alone, &Settings { clean_hud: false, ..s.clone() }, &skip).me.remove(0);
+        assert_eq!((j.end, j.switches.len()), (death + 22, 0));
         let whole_match = Settings { mode: "match".into(), ..s };
         assert!(!whole_match.continuous());
         assert_eq!(plan::build(&info, &whole_match, &skip).whole.len(), 2);
@@ -1495,7 +1553,7 @@ mod tests {
                 for j in p.all() {
                     let c = whole(&[PathBuf::new()], &s, j, 1.);
                     assert!(c.kills.iter().all(|&k| c.from <= k && k < c.to), "{play_length:?} {big:?}");
-                    assert!(c.pieces().iter().all(|&(a, b, rate)| a >= 0. && b > a && rate > 0.));
+                    assert!(c.pieces().iter().all(|&(a, b, from, to)| a >= 0. && b > a && from > 0. && to > 0.));
                 }
             }
         }
@@ -1611,6 +1669,24 @@ mod tests {
             at -= fade;
             for k in &c.kills { assert!(m.near(at + c.shown(*k)) < 0.05, "{} at {:.2}: {:.3}", c.rate, at + c.shown(*k), m.near(at + c.shown(*k))) }
             at += c.length();
+        }
+    }
+
+    /// With every effect on, a song too short for all the rounds leaves some of them out: what stays follows it.
+    #[test]
+    fn a_short_song_is_still_followed() {
+        let info = rounds(14);
+        let s = Settings { music: "x".into(), shorts: 0, ..Default::default() };
+        let m = music::tests::short();
+        let p = plan(&info, &s, &HashSet::new(), Some(&m), &|_| true, &|_| true, &History::default());
+        assert!(p.rounds.len() >= 3 && p.rounds.len() < 14, "{:?}", p.rounds);
+        let mut clips: Vec<Clip> = finals(&p).swap_remove(0).1.iter().map(|j| whole(&[PathBuf::new()], &s, j, 1.0)).collect();
+        let fades = post::fades(&clips, s.crossfade);
+        assert!(!music::arrange(&mut clips, &m, &fades, true).is_empty());
+        // one that cannot be followed at all takes no round away
+        for n in [6, 12] {
+            let p = plan(&rounds(n), &s, &HashSet::new(), Some(&music::tests::silent()), &|_| true, &|_| true, &History::default());
+            assert_eq!(p.rounds.len(), n as usize);
         }
     }
 

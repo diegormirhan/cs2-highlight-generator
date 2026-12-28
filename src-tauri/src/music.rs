@@ -4,7 +4,7 @@
 //! and sections from how much the sound changes around each beat (Foote's novelty), drops from the sections that get
 //! louder. The fit: dynamic programming over every beat of the song a clip could start on.
 use crate::config::{err, Res};
-use crate::post::{command, freeze_part, slow_part, Clip, FREEZE};
+use crate::post::{command, freeze_part, Clip, EASE, FREEZE};
 use std::f64::consts::{LN_2, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,20 +33,23 @@ pub struct Music {
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 enum Beat { Half, Beat, Bar, Section }
 
-/// In place, `x` as (real, imaginary) with a power of two of them.
-fn fft(x: &mut [(f64, f64)]) {
-    let n = x.len();
-    if n == 1 {
-        return;
-    }
-    let (mut even, mut odd): (Vec<_>, Vec<_>) = (x.iter().copied().step_by(2).collect(), x.iter().copied().skip(1).step_by(2).collect());
-    fft(&mut even);
-    fft(&mut odd);
-    for k in 0..n / 2 {
-        let (sin, cos) = (-TAU * k as f64 / n as f64).sin_cos();
-        let o = (odd[k].0 * cos - odd[k].1 * sin, odd[k].0 * sin + odd[k].1 * cos);
-        x[k] = (even[k].0 + o.0, even[k].1 + o.1);
-        x[k + n / 2] = (even[k].0 - o.0, even[k].1 - o.1);
+/// Radix-2 FFT. The input is already in bit-reversed order. Reuse the
+/// rotations for every pair of frames instead of allocating at each split.
+fn fft(x: &mut [(f64, f64); SIZE]) {
+    static ROOTS: std::sync::LazyLock<[(f64, f64); SIZE / 2]> = std::sync::LazyLock::new(||
+        std::array::from_fn(|k| (-TAU * k as f64 / SIZE as f64).sin_cos()));
+    let roots = &*ROOTS;
+    for stage in 1..=SIZE.ilog2() {
+        let n = 1 << stage;
+        for block in x.chunks_exact_mut(n) {
+            let (even, odd) = block.split_at_mut(n / 2);
+            for (k, (a, b)) in even.iter_mut().zip(odd).enumerate() {
+                let (sin, cos) = roots[k * (SIZE / n)];
+                let o = (b.0 * cos - b.1 * sin, b.0 * sin + b.1 * cos);
+                *b = (a.0 - o.0, a.1 - o.1);
+                *a = (a.0 + o.0, a.1 + o.1);
+            }
+        }
     }
 }
 
@@ -61,7 +64,10 @@ fn bands(pcm: &[f64]) -> Vec<[f64; BANDS]> {
         // two real frames in one transform
         frames.clone().step_by(2).flat_map(|f| {
             let at = |f: usize, i: usize| pcm.get((f * HOP + i).wrapping_sub(SIZE / 2)).copied().unwrap_or(0.0) * window[i];
-            let mut x: Vec<(f64, f64)> = (0..SIZE).map(|i| (at(f, i), at(f + 1, i))).collect();
+            let mut x = std::array::from_fn(|k| {
+                let i = k.reverse_bits() >> (usize::BITS - SIZE.ilog2());
+                (at(f, i), at(f + 1, i))
+            });
             fft(&mut x);
             let mut out = [[0.0; BANDS]; 2];
             for b in 0..BANDS {
@@ -121,7 +127,17 @@ fn beats(hits: &[f64], bpm: f64) -> Vec<usize> {
 /// How much the song changes at each beat, comparing the `half` beats before it with the ones after.
 fn novelty(beats: &[[f64; BANDS]], half: usize) -> Vec<f64> {
     let n = beats.len();
-    let like = |a: usize, b: usize| (-beats[a].iter().zip(&beats[b]).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / BANDS as f64).exp();
+    // Adjacent windows share almost every pair. Only store the narrow
+    // diagonal used by these windows, keeping the original summation order.
+    let stride = 2 * half;
+    let mut pairs = vec![1.0; stride * n];
+    for a in 0..n {
+        for b in a + 1..(a + stride).min(n) {
+            let distance = beats[a].iter().zip(&beats[b]).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
+            pairs[a * stride + b - a] = (-distance / BANDS as f64).exp();
+        }
+    }
+    let like = |a: usize, b: usize| pairs[a.min(b) * stride + a.abs_diff(b)];
     (0..n).map(|i| {
         let h = half.min(i).min(n - i);
         if h < half.min(4) {
@@ -136,17 +152,14 @@ fn novelty(beats: &[[f64; BANDS]], half: usize) -> Vec<f64> {
 }
 
 impl Music {
-    /// The last song stays in memory: the screen asks for it at every change.
+    /// The last song stays in memory until it changes on disk.
     pub fn cached(ffmpeg: &Path, path: &str) -> Res<Option<Arc<Self>>> {
-        static LAST: Mutex<Option<Arc<Music>>> = Mutex::new(None);
+        static LAST: crate::file_cache::FileCache<Arc<Music>> = Mutex::new(Vec::new());
         if path.is_empty() {
             return Ok(None);
         }
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_ref().is_none_or(|m| m.path != Path::new(path)) {
-            *last = Some(Arc::new(Self::load(ffmpeg, Path::new(path))?));
-        }
-        Ok(last.clone())
+        let path = Path::new(path);
+        crate::file_cache::cached(&LAST, 1, path, &ffmpeg.to_string_lossy(), || Self::load(ffmpeg, path).map(Arc::new)).map(Some)
     }
 
     pub fn load(ffmpeg: &Path, path: &Path) -> Res<Self> {
@@ -284,6 +297,12 @@ impl Music {
         level(&self.sum, from, to)
     }
 
+    /// How marked the song is where a cut falls: 0 and 0.25 inside a bar, 0.5 where one starts, 0.8 where a part does, 1 on a drop.
+    pub fn mark(&self, t: f64) -> f64 {
+        if self.drops.iter().any(|d| (d - t).abs() < 0.05) { return 1.0 }
+        self.grid.iter().filter(|g| (g.0 - t).abs() < 0.05).map(|g| [0.0, 0.25, 0.5, 0.8][g.1 as usize]).fold(0.0, f64::max)
+    }
+
     /// "128 beats per minute, drops at 0:43, 2:10", for the log.
     pub fn describe(&self) -> String {
         let at: Vec<String> = self.drops.iter().map(|d| format!("{}:{:02}", *d as u32 / 60, *d as u32 % 60)).collect();
@@ -348,14 +367,18 @@ impl<'a> Score<'a> {
     }
 
     /// Every good way to show `c` from each place of the grid. `fades`: time shared at each end. `opens`: the
-    /// best round's first clip, whose first kill belongs on the first drop.
-    fn ways(&self, c: &Clip, opens: bool, fades: (f64, f64)) -> Vec<Vec<Way>> {
+    /// best round's first clip, whose first kill belongs on the first drop. `closes`: another round comes after it, and a
+    /// change of round belongs where a bar starts, or better, a part of the song: there it can be more than a cut.
+    /// `tight`: the clutch's text may come in while the clip still fades in.
+    fn ways(&self, c: &Clip, opens: bool, closes: bool, fades: (f64, f64), tight: bool) -> Vec<Vec<Way>> {
         let kills = anchors(c);
         let (first, last) = (kills[0], kills[kills.len() - 1]);
         let wait = if c.slow == Some(first) { SLOW_BEFORE } else { 0.0 } + if c.card.is_some() { crate::post::CARD } else { 0.0 }; // longer in the video
         let pace = c.pace();
         let (most, tail) = ((first - c.from) * pace - fades.0 / 2.0, (c.to - last) * pace - fades.1 / 2.0);
-        let least = (c.least.0.min(most), c.least.1.min(tail).max(0.05));
+        // a clip with no more than its least before the kill still has a beat to choose from: without one the whole video would lose the song
+        let need = if c.card.is_some() && !tight { crate::post::CARD_ROOM - fades.0 / 2.0 } else { 0.5 };
+        let least = (c.least.0.min((most - 60.0 / self.m.bpm).max(need)).min(most), c.least.1.min(tail).max(0.05));
         let extra = extra(c, last);
         let hurry = if c.enemy { 1.0 } else { 0.3 };
         let worth = if c.enemy || c.rate > 1 { 0.3 } else { 0.5 + 0.5 * c.weight };
@@ -367,7 +390,8 @@ impl<'a> Score<'a> {
             let at = next.last().map_or(t, |n| n.0) + extra;
             let want = if c.rate > 1 { tail } else if c.enemy { least.1 + 0.15 } else { 1.4 - 0.5 * level }.clamp(least.1, tail.max(least.1));
             let first = self.grid.partition_point(|g| g.0 < at + least.1);
-            let cut = |e: usize| [0.0, 0.15, 0.4, 0.5][self.grid[e].1 as usize] - hurry * (self.grid[e].0 - at - want).abs();
+            let marks = if closes { CLOSES } else { [0.0, 0.15, 0.4, 0.5] };
+            let cut = |e: usize| marks[self.grid[e].1 as usize] - hurry * (self.grid[e].0 - at - want).abs();
             let mut ends: Vec<(usize, f64)> = (first..self.grid.len()).take_while(|e| self.grid[*e].0 <= at + tail)
                 .filter(|e| c.enemy || self.grid[*e].1 > Beat::Half).map(|e| (e, cut(e))).collect();
             if ends.is_empty() && first < self.grid.len() { ends.push((first, -1.0)) } // its last picture is stretched up to there
@@ -402,7 +426,7 @@ impl<'a> Score<'a> {
         let n = self.grid.len();
         let mut good = vec![NONE; n];
         for g in 0..n {
-            if !from_start || self.grid[g].0 < 1.0 { good[g] = 0.0 }
+            if !from_start || self.grid[g].0 < self.grid[0].0 + 1.0 { good[g] = 0.0 } // the first beat may come after some silence
         }
         let mut back: Vec<Vec<(u32, Way)>> = vec![]; // per clip: where its ends come from
         for ways in clips {
@@ -436,6 +460,7 @@ impl<'a> Score<'a> {
     }
 }
 
+const CLOSES: [f64; 4] = [0.0, 0.1, 0.8, 1.2]; // what each mark is worth at a change of round
 const SLOW_BEFORE: f64 = 0.2; // what slow motion adds before the kill and after it
 const SLOW_AFTER: f64 = 0.6;
 
@@ -451,7 +476,7 @@ fn extra(c: &Clip, last: f64) -> f64 {
 
 /// What may be stretched before kill `p`: away from the shots, and from slow motion.
 fn free(c: &Clip, kills: &[f64], p: usize) -> (f64, f64) {
-    (kills[p - 1] + 0.3, kills[p] - if c.slow == Some(kills[p]) { SLOW_BEFORE } else { 0.15 })
+    (kills[p - 1] + 0.3, kills[p] - if c.slow == Some(kills[p]) { SLOW_BEFORE + EASE.0 } else { 0.15 })
 }
 
 /// The best round's first clip: the one that comes with the first drop.
@@ -470,15 +495,19 @@ pub fn least(c: &Clip) -> f64 {
 /// round on the first drop and the strong plays in its strong parts. A clip says the most that can be shown of it
 /// (`from`, `to`) and the least (`least`). `fades[i]`: seconds that clip i fades in over the one before. `from_start`:
 /// the song plays from its start, intro included (a Short may take it from anywhere). Returns where the song is taken
-/// from: [(0, second of the song)]; it never jumps.
+/// from: [(0, second of the song)]; it never jumps. Nothing = the clips do not fit in it, and stay as they are.
 pub fn arrange(clips: &mut [Clip], m: &Music, fades: &[f64], from_start: bool) -> Vec<(f64, f64)> {
     let s = Score::new(m);
     let star = star(clips);
-    let ways: Vec<_> = clips.iter().enumerate().map(|(i, c)| s.ways(c, Some(i) == star, (fades[i], fades.get(i + 1).copied().unwrap_or(0.0)))).collect();
-    let chosen = s.best(&ways.iter().collect::<Vec<_>>(), from_start, true).1;
+    let best = |tight: bool| {
+        let ways: Vec<_> = clips.iter().enumerate().map(|(i, c)| s.ways(c, Some(i) == star, clips.get(i + 1).is_none_or(|n| n.round != c.round), (fades[i], fades.get(i + 1).copied().unwrap_or(0.0)), tight)).collect();
+        s.best(&ways.iter().collect::<Vec<_>>(), from_start, true).1
+    };
+    let mut chosen = best(false);
+    if chosen.is_empty() && clips.iter().any(|c| c.card.is_some()) { chosen = best(true) } // better than to lose the song
     let (mut cues, mut at, mut song): (Vec<(f64, f64)>, f64, usize) = (vec![], 0.0, usize::MAX);
     if chosen.is_empty() {
-        return vec![(0.0, 0.0)]; // a song with no beat at all just plays
+        return vec![]; // no beat at all, or too short for them
     }
     for (i, (c, (start, way))) in clips.iter_mut().zip(&chosen).enumerate() {
         if song != *start { cues.push((at, s.grid[*start].0)) }
@@ -495,8 +524,8 @@ pub fn arrange(clips: &mut [Clip], m: &Music, fades: &[f64], from_start: bool) -
         let shown = s.grid[way.end].0 - next.last().map_or(s.hits[way.hit].0, |n| n.0) - extra + fades.get(i + 1).map_or(0.0, |f| f / 2.0);
         c.to = (last + shown / c.pace()).min(limit);
         if last + shown / c.pace() > limit {
-            let a = if let Some((_, b)) = freeze_part(c) { c.from + b } else if extra > 0.0 { c.from + slow_part(c, last).1 } else { last + 0.05 };
-            if limit - a > 0.02 { c.bends.push((a, limit, (shown - (a - last) * c.pace()) / (limit - a))) }
+            let a = if let Some((_, b)) = freeze_part(c) { c.from + b } else if let (true, Some(s)) = (extra > 0.0, c.slowed().last()) { c.from + s[3] } else { last + 0.05 };
+            if limit - a <= 0.02 { c.hold = shown - (limit - last) * c.pace() } else { c.bends.push((a, limit, (shown - (a - last) * c.pace()) / (limit - a))) }
         }
         at += s.grid[way.end].0 - s.grid[*start].0;
         song = way.end;
@@ -513,7 +542,7 @@ pub fn order(rounds: &[Vec<Clip>], m: &Music, fade: f64, cut: f64) -> Vec<usize>
             let s = &s;
             scope.spawn(move || clips.iter().enumerate().map(|(i, c)| {
                 let transitions = (if i > 0 { cut } else { fade }, if i + 1 < clips.len() { cut } else { fade });
-                s.ways(c, r == 0 && i == 0, transitions)
+                s.ways(c, r == 0 && i == 0, i + 1 == clips.len(), transitions, true)
             }).collect())
         }).collect();
         all.into_iter().map(|w| w.join().unwrap()).collect()
@@ -556,15 +585,22 @@ fn least_all(clips: &[Clip]) -> f64 {
 impl Music {
     /// Where everything of a video falls in the song, for `real_songs`; SEE=<folder> also writes it as data.
     pub fn report(&self, clips: &mut [Clip], fades: &[f64]) {
-        let cues = arrange(clips, self, fades, true);
+        let mut cues = arrange(clips, self, fades, true);
+        if cues.is_empty() { cues.push((0.0, 0.0)); eprintln!("   NOT IN SYNC") }
         let (mut at, mut on, mut all, mut loud) = (0.0, 0, 0, 0.0);
-        let mut rows = vec![];
+        let (mut rows, mut off, mut cuts) = (vec![], vec![], [vec![], vec![]]); // from each kill to its hit; from each cut to the bar, and inside a round to the beat
+        let far = |t: f64, least: Beat| self.grid.iter().filter(|g| g.1 >= least).map(|g| (g.0 - t).abs()).fold(9.0, f64::min);
         for (i, c) in clips.iter().enumerate() {
             let song = |t: f64| { let c = cues.iter().rev().find(|c| c.0 <= t + 0.2).unwrap(); c.1 + t - c.0 };
             at -= fades[i];
+            if i > 0 {
+                let (cut, change) = (song(at + fades[i] / 2.0), clips[i - 1].round != c.round);
+                cuts[change as usize].push(far(cut, if change { Beat::Bar } else { Beat::Half }));
+            }
             let mut line = format!("   {:6.1} R{:02}{} {:4.1}s imp {:.2}:", at, c.round, if c.enemy { " vitima" } else { "" }, c.length(), c.weight);
             for k in &c.kills {
                 let t = song(at + c.shown(*k));
+                off.push(self.near(t));
                 let near = self.hits.iter().filter(|h| (h.0 - t % self.length).abs() < 0.03).map(|h| h.1).fold(0.0, f64::max);
                 (on, all, loud) = (on + (near > 0.0) as i32, all + 1, loud + self.level(t % self.length, t % self.length + 1.5));
                 line += &format!(" {:.0}:{:05.2} f{near:.1} n{:.1}", (t / 60.0).floor(), t % 60.0, self.level(t % self.length, t % self.length + 1.5));
@@ -573,6 +609,13 @@ impl Music {
             eprintln!("{line}");
             at += c.length();
         }
+        let sum = |name: &str, v: &[f64]| {
+            let (n, most) = (v.len().max(1) as f64, v.iter().copied().fold(0.0, f64::max));
+            eprintln!("   {name}: {} | mean {:.1} ms, worst {:.1} ms, on it {}", v.len(), v.iter().sum::<f64>() / n * 1000.0, most * 1000.0, v.iter().filter(|d| **d < 0.03).count());
+        };
+        sum("KILLS to hit", &off);
+        sum("CHANGES OF ROUND to bar", &cuts[1]);
+        sum("cuts inside a round to beat", &cuts[0]);
         eprintln!("   no golpe: {on}/{all}, energia media {:.2}, saltos {:?}", loud / all as f64, cues);
         if let Ok(dir) = std::env::var("SEE") {
             let levels: Vec<f64> = (0..(self.length * 4.0) as usize).map(|i| self.level(i as f64 / 4.0, i as f64 / 4.0 + 0.25)).collect();
@@ -587,12 +630,28 @@ impl Music {
 pub mod tests {
     use super::*;
 
+    #[test]
+    fn transform_matches_a_single_frequency() {
+        let mut x = std::array::from_fn(|k| {
+            let i = k.reverse_bits() >> (usize::BITS - SIZE.ilog2());
+            let (sin, cos) = (TAU * 37. * i as f64 / SIZE as f64).sin_cos();
+            (cos, sin)
+        });
+        fft(&mut x);
+        for (k, (real, imag)) in x.into_iter().enumerate() {
+            let expected = if k == 37 { SIZE as f64 } else { 0. };
+            assert!((real - expected).abs() < 1e-8 && imag.abs() < 1e-8);
+        }
+    }
+
     impl Music {
         /// Seconds from `t` to the closest hit.
         pub fn near(&self, t: f64) -> f64 { self.hits.iter().map(|h| (h.0 - t).abs()).fold(9.0, f64::min) }
     }
 
     pub fn drums() -> Music { song(128.0, 120.0, 16).0 }
+    pub fn short() -> Music { song(128.0, 40.0, 10).0 }
+    pub fn silent() -> Music { Music::of(Path::new("x"), &vec![0.0; RATE as usize * 200]) }
 
     /// A song made here: drums at `bpm` with the first beat at 0.5 s, in bars of four, quiet from `drop` - 8 bars to it.
     fn song(bpm: f64, seconds: f64, drop_bar: usize) -> (Music, f64) {
@@ -651,6 +710,57 @@ pub mod tests {
             assert!((song(clips[0].shown(5.0)) - drop).abs() < 0.06, "{bpm}: the first kill comes with the drop, {drop}, not at {} {:?} {cues:?}", song(clips[0].shown(5.0)), m.drops);
             assert!(clips[2].length() < 1.9 && clips[3].length() < 1.9, "{bpm}: {} {}", clips[2].length(), clips[3].length());
         }
+    }
+
+    /// A song that starts with some seconds of silence is followed from its first beat.
+    #[test]
+    fn a_late_first_beat_is_followed() {
+        let (m, _) = song(128.0, 90.0, 16);
+        let late = Music { grid: m.grid.iter().filter(|g| g.0 > 2.0).copied().collect(), ..m };
+        assert!(late.grid[0].0 > 2.0);
+        let mut clips = vec![clip(&[4.0], None), clip(&[3.0, 5.5], None)];
+        let cues = arrange(&mut clips, &late, &[0.0, 0.3], true);
+        assert!(cues.len() == 1 && cues[0].1 < 3.0, "{cues:?}");
+        assert!(late.near(cues[0].1 + clips[0].shown(4.0)) < 0.03);
+    }
+
+    /// The first clip often has just the seconds its title needs, and no more to move it to a beat with.
+    #[test]
+    fn a_clip_with_nothing_to_spare_keeps_the_song() {
+        let (m, _) = song(110.0, 90.0, 16);
+        let mut clips = vec![Clip { least: (2.51, 0.45), ..clip(&[2.51], None) }, clip(&[3.0], None)];
+        let cues = arrange(&mut clips, &m, &[0.0, 0.3], true);
+        assert!(!cues.is_empty() && m.near(cues[0].1 + clips[0].shown(2.51)) < 0.03);
+    }
+
+    /// The clutch's text waits for the clip to have come in, unless the song would be lost.
+    #[test]
+    fn the_clutch_text_keeps_its_room() {
+        for bpm in [95.0, 110.0, 128.0] {
+            let (m, _) = song(bpm, 90.0, 16);
+            for (spare, late) in [(0.4, 0.3), (0.0, 0.0)] {
+                let k = crate::post::CARD_ROOM + spare;
+                let clutch = Clip { card: Some((0.3, 3)), least: (k, 0.45), ..clip(&[k], None) };
+                let mut clips = vec![clip(&[4.0], None), clutch, clip(&[3.0], None)];
+                let cues = arrange(&mut clips, &m, &[0.0, 0.3, 0.3], true);
+                assert!(!cues.is_empty() && clips[1].text_at().unwrap() > late - 1e-3, "{bpm} {spare}: {:?}", clips[1].text_at());
+            }
+        }
+    }
+
+    /// A clip that another round follows ends where a bar starts; one inside its round, on the closest good beat. And the song knows how marked each is.
+    #[test]
+    fn rounds_change_where_a_bar_starts() {
+        let (m, drop) = song(128.0, 120.0, 16);
+        let score = Score::new(&m);
+        let c = Clip { to: 5.5, ..clip(&[2.0], None) };
+        let on_bars = |closes: bool| {
+            let ends: Vec<Beat> = score.ways(&c, false, closes, (0.3, 0.3), false).iter().enumerate().filter(|(g, _)| (40.0..80.0).contains(&m.grid[*g].0))
+                .map(|(_, ways)| m.grid[ways.iter().max_by(|a, b| a.score.total_cmp(&b.score)).unwrap().end].1).collect();
+            ends.iter().filter(|b| **b >= Beat::Bar).count() as f64 / ends.len() as f64
+        };
+        assert!(on_bars(true) > 0.95 && on_bars(false) < 0.8, "{} {}", on_bars(true), on_bars(false));
+        assert!(m.mark(drop) == 1.0 && m.mark(drop + 60.0 / 128.0) == 0.25 && m.mark(drop + 0.1) == 0.0);
     }
 
     /// The whole video: the song from its start, once, with the best round's first kill on the drop.

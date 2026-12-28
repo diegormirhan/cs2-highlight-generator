@@ -27,9 +27,19 @@ fn find() -> Res<Option<(String, Value)>> {
     if !packaged {
         return Err(tr!("Only the installed app can update itself.", "Só o app instalado se atualiza.").into());
     }
-    let release = tools::latest(repo)?;
+    let release = tools::latest(repo).map_err(release_error)?;
     let tag = release["tag_name"].as_str().unwrap_or_default();
     Ok(newer(tag, MINE).then(|| (tag.trim_start_matches('v').into(), release.clone())))
+}
+
+fn release_error(error: String) -> String {
+    // tools::curl wraps curl's HTTP diagnostic in the localized download error.
+    if error.contains("returned error: 404") {
+        tr!("GitHub found no public release. The repository may be private or have no published releases.",
+            "O GitHub não encontrou uma versão pública. O repositório pode ser privado ou ainda não ter versões publicadas.").into()
+    } else {
+        error
+    }
 }
 
 pub fn check() -> Res<Option<String>> {
@@ -102,6 +112,15 @@ fn install(setup: &Path, to: &Path, log: &Path) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_release_is_not_a_network_failure() {
+        let missing = release_error("Download (curl: (22) The requested URL returned error: 404)".into());
+        assert!(missing.starts_with("GitHub") || missing.starts_with("O GitHub"));
+        for other in ["curl: (28) timed out after 404 ms", "curl: (22) The requested URL returned error: 503"] {
+            assert_eq!(release_error(other.into()), other);
+        }
+    }
 
     #[test]
     fn install_waits_only_for_app_work() {

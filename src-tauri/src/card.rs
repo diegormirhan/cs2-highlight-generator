@@ -1,5 +1,6 @@
-//! Animated clutch numbers and freeze-frame titles.
-//! Drawn here frame by frame and kept as a video with transparency, which `post` lays over the slow moment.
+//! The words over the last kill, "2K" and "ACE": the serif of the opening, white, with nothing around it, over the crosshair.
+//! Each letter comes up out of a line. Drawn here frame by frame and kept as a video with transparency, which `post` lays
+//! over the game. The "1x3" of a clutch is in `clutch.rs`.
 
 use crate::config::{err, Res};
 use std::io::Write;
@@ -7,55 +8,10 @@ use std::path::Path;
 use std::process::Stdio;
 
 pub const SECONDS: f64 = 1.7; // as long as `post::CARD` slowed down twice
-const PULSES: [f64; 3] = [0.0, 0.42, 0.84];
+const WHITE: [u8; 3] = [250, 250, 247];
 
-/// One channel, w x h, values 0..1.
-struct Plane { w: usize, h: usize, v: Vec<f32> }
-
-impl Plane {
-    /// Bilinear, scaled by `s` around the middle and moved by (dx, dy).
-    fn sample(&self, s: f32, dx: f32, dy: f32, k: f32, out: &mut [f32], add: bool) {
-        let (cx, cy) = (self.w as f32 / 2.0, self.h as f32 / 2.0);
-        for y in 0..self.h {
-            let sy = (y as f32 - cy - dy) / s + cy;
-            if sy < 0.0 || sy >= (self.h - 1) as f32 { continue }
-            let (y0, fy) = (sy as usize, sy.fract());
-            for x in 0..self.w {
-                let sx = (x as f32 - cx - dx) / s + cx;
-                if sx < 0.0 || sx >= (self.w - 1) as f32 { continue }
-                let (x0, fx) = (sx as usize, sx.fract());
-                let i = y0 * self.w + x0;
-                let top = self.v[i] + (self.v[i + 1] - self.v[i]) * fx;
-                let low = self.v[i + self.w] + (self.v[i + self.w + 1] - self.v[i + self.w]) * fx;
-                let v = (top + (low - top) * fy) * k;
-                let o = &mut out[y * self.w + x];
-                *o = if add { o.max(v) } else { v };
-            }
-        }
-    }
-}
-
-/// Each value the max (or min) of the square of side 2r+1 around it.
-fn square(v: &[f32], w: usize, h: usize, r: usize, max: bool) -> Vec<f32> {
-    let pick = |a: f32, b: f32| if max { a.max(b) } else { a.min(b) };
-    let mut a = vec![0.0; v.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let mut m = v[y * w + x];
-            for k in x.saturating_sub(r)..(x + r + 1).min(w) { m = pick(m, v[y * w + k]) }
-            a[y * w + x] = m;
-        }
-    }
-    let mut b = vec![0.0; v.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let mut m = a[y * w + x];
-            for k in y.saturating_sub(r)..(y + r + 1).min(h) { m = pick(m, a[k * w + x]) }
-            b[y * w + x] = m;
-        }
-    }
-    b
-}
+/// A letter where it stands in the picture: only the box it fills.
+struct Letter { x: i32, y: i32, w: usize, h: usize, v: Vec<f32> }
 
 /// Three box blurs of radius `r`: almost a Gaussian.
 fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
@@ -82,12 +38,6 @@ fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     a
 }
 
-/// Half the size, for the glows.
-fn half(v: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let (hw, hh) = (w / 2, h / 2);
-    (0..hw * hh).map(|i| { let (x, y) = (2 * (i % hw), 2 * (i / hw)); (v[y * w + x] + v[y * w + x + 1] + v[(y + 1) * w + x] + v[(y + 1) * w + x + 1]) / 4.0 }).collect()
-}
-
 /// A pseudo random number from -1 to 1, the same for the same `n`.
 pub fn noise(n: u32) -> f32 {
     let mut x = n.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
@@ -97,255 +47,95 @@ pub fn noise(n: u32) -> f32 {
     (x % 20001) as f32 / 10000.0 - 1.0
 }
 
-/// One frame, RGBA, of the text whose letters are `mask` (w x h, 0..1), with `outline` the edge of them.
-fn frame(i: usize, fps: f64, mask: &Plane, outline: &Plane) -> Vec<u8> {
-    let (w, h) = (mask.w, mask.h);
-    let t = i as f64 / fps;
-    let since = PULSES.iter().filter(|p| t >= **p).map(|p| t - p).fold(f64::MAX, f64::min);
-    // slams in with a spring, then pumps on each beat
-    let mut s = if t < 0.4 { 1.0 + 0.7 * (-t * 16.0).exp() * (t * 28.0).cos() } else { 1.0 + 0.05 * (-since * 10.0).exp() };
-    let leave = ((t - (SECONDS - 0.25)) / 0.25).clamp(0.0, 1.0);
-    s *= 1.0 + 0.25 * leave;
-    let shake = (14.0 * (-since * 9.0).exp() * w as f64 / 1920.0) as f32;
-    let (dx, dy) = (noise(i as u32 * 2) * shake, noise(i as u32 * 2 + 1) * shake);
-    let alpha = ((t / 0.06).min(1.0) * (1.0 - leave) * if leave > 0.0 && i % 3 == 0 { 0.25 } else { 1.0 }) as f32;
+/// Fast, then slowly into place.
+fn settle(x: f32) -> f32 { 1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(4) }
+fn soft(x: f32) -> f32 { let u = x.clamp(0.0, 1.0); u * u * (3.0 - 2.0 * u) }
 
-    let mut word = vec![0.0; w * h];
-    mask.sample(s as f32, dx, dy, 1.0, &mut word, false);
-    let mut echo = vec![0.0; w * h];
-    for p in PULSES {
-        for k in 0..3 {
-            let a = t - p - k as f64 * 0.06;
-            if !(0.0..=0.6).contains(&a) { continue }
-            outline.sample((s * (1.0 + 0.9 * a)) as f32, dx, dy, (1.0 - a / 0.6).powf(1.6) as f32, &mut echo, true);
-        }
-    }
-    let (hw, hh) = (w / 2, h / 2);
-    let glow = blur(&half(&word, w, h), hw, hh, (15 * w / 1920).max(2));
-    let shine = blur(&half(&echo, w, h), hw, hh, (5 * w / 1920).max(1));
-    let flash = if t < 0.07 { (0.47 * (1.0 - t / 0.07)) as f32 } else { 0.0 };
-    // colors split right after each beat
-    let ca = (12.0 * (-since * 14.0).exp() * w as f64 / 1920.0) as usize;
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let light = |x: usize| {
-                let i = y * w + x;
-                let (g, e, sh) = (glow[(y / 2).min(hh - 1) * hw + (x / 2).min(hw - 1)] * 1.2, echo[i], shine[(y / 2).min(hh - 1) * hw + (x / 2).min(hw - 1)] * 1.5);
-                // premultiplied color, from glows of blue to the white letters
-                let c = [40.0 * g + 60.0 * sh + 200.0 * e, 120.0 * g + 160.0 * sh + 235.0 * e, 255.0 * g + 255.0 * sh + 255.0 * e];
-                let a = (c[2] / 255.0).min(1.0);
-                let wv = word[i];
-                ([c[0] * (1.0 - wv) + 255.0 * wv, c[1] * (1.0 - wv) + 255.0 * wv, c[2] * (1.0 - wv) + 255.0 * wv], a * (1.0 - wv) + wv)
-            };
-            let ((r, ar), (g, a), (b, ab)) = (light(x.saturating_sub(ca)), light(x), light((x + ca).min(w - 1)));
-            let a = (a.max(ar).max(ab) * alpha).max(flash);
-            let px = [r[0] * alpha + 255.0 * flash, g[1] * alpha + 255.0 * flash, b[2] * alpha + 255.0 * flash];
-            let o = (y * w + x) * 4;
-            for c in 0..3 { out[o + c] = if a > 0.0 { (px[c] / a).clamp(0.0, 255.0) as u8 } else { 0 } }
-            out[o + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
-}
+struct Title { letters: Vec<Letter>, size: f32, floor: i32, w: usize, h: usize }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Style { Duel, Radar, Impact }
-
-struct Clutch {
-    style: Style,
-    opponents: usize,
-    // Each glyph has its own square cell. Keep the outline and soft shadow
-    // in the same coordinates so they move with the type, even on a pan.
-    cell: usize,
-    ink: Vec<f32>,
-    edge: Vec<f32>,
-    shade: Vec<f32>,
-}
-
-fn ease(x: f32) -> f32 {
-    let u = x.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
-
-impl Clutch {
-    fn new(ffmpeg: &Path, font: &str, opponents: usize, w: usize, h: usize, style: Style) -> Res<Self> {
-        let cell = ((h as f32 * 0.22).min(w as f32 * 0.27) as usize / 2 * 2).max(16);
-        let width = cell * 3;
-        let filters = ['1', 'x', char::from_digit(opponents as u32, 10).unwrap()].iter().enumerate().map(|(i, ch)| {
-            let size = cell * if i == 1 { 49 } else { 81 } / 100;
-            format!("drawtext=fontfile='{font}':text='{ch}':fontcolor=white:fontsize={size}:x={}+(w/3-tw)/2:y=(h-th)/2", i * cell)
-        }).collect::<Vec<_>>().join(",");
-        let ink = crate::post::command(ffmpeg)
-            .args(["-v", "error", "-f", "lavfi", "-i", &format!("color=black:s={width}x{cell}:d=1"),
-                "-vf", &format!("{filters},format=gray"), "-frames:v", "1", "-f", "rawvideo", "-"])
-            .output().map_err(err)?.stdout;
-        if ink.len() != width * cell {
-            return Err(tr!("FFmpeg did not draw the clutch text.", "O FFmpeg não desenhou o texto do clutch.").into());
-        }
-        let alpha: Vec<f32> = ink.iter().map(|b| *b as f32 / 255.0).collect();
-        let edge = square(&alpha, width, cell, (cell / 88).max(1), true);
-        let shade = blur(&edge, width, cell, (cell / 24).max(1));
-        Ok(Self { style, opponents, cell, ink: alpha, edge, shade })
-    }
-
-    fn frame(&self, i: usize, fps: u32, w: usize, h: usize) -> Vec<u8> {
-        let t = i as f32 / fps as f32;
-        let left = ((SECONDS * fps as f64).round() as usize - i - 1) as f32 / fps as f32;
-        let alpha = ease(t / 0.14) * ease(left / 0.22);
-        let mut out = vec![0; 4 * w * h];
-        if alpha == 0.0 { return out }
-        let unit = self.cell as f32;
-        let (cx, cy) = (w as f32 * 0.5, h as f32 * if h > w { 0.32 } else { 0.30 });
-        let accent = match self.style {
-            Style::Duel => [255.0, 75.0, 54.0],
-            Style::Radar => [75.0, 237.0, 246.0],
-            Style::Impact => [255.0, 192.0, 49.0],
-        };
-        let near = |d: f32, r: f32| (0.5 + (r - d.abs()) * unit).clamp(0.0, 1.0);
-        let enter = 1.0 - ease(t / 0.31);
-        let exit = 1.0 - ease(left / 0.27);
-        let scale = 1.0 + 0.035 * t + 0.10 * enter - 0.055 * exit;
-        let impact = self.style == Style::Impact;
-        let mut positions = [(0.0, 0.0); 3];
-        for (k, at) in positions.iter_mut().enumerate() {
-            let side = k as f32 - 1.0;
-            let stagger = 1.0 - ease((t - 0.036 * k as f32) / 0.23);
-            // Anton's 1 is narrower than 2–5. Optically center the separator.
-            let center = side * 0.445 - if k == 1 && self.opponents != 1 { 0.035 } else { 0.0 };
-            *at = match self.style {
-                Style::Duel => (center + side * enter * 0.25, (stagger * 0.18 - exit * 0.11) * side.abs()),
-                Style::Radar => (center, side * 0.32 * enter),
-                Style::Impact => (center - stagger * 0.7 + exit * 0.45, 0.0),
-            };
-        }
-        let extent = |center: f32, radius: f32, limit| {
-            (center - radius * unit).max(0.0) as usize..((center + radius * unit) as usize).min(limit)
-        };
-        for py in extent(cy, 0.89, h) {
-            let y = (py as f32 - cy) / (unit * scale);
-            for px in extent(cx, 1.8, w) {
-                let x = (px as f32 - cx) / (unit * scale) + if impact { 0.20 * y } else { 0.0 };
-                let mut color = [0.0f32; 3];
-                let mut a = 0.0;
-                let mut paint = |rgb: [f32; 3], opacity: f32| {
-                    let opacity = opacity.clamp(0.0, 1.0);
-                    for k in 0..3 { color[k] += (rgb[k] - color[k]) * opacity; }
-                    a += opacity * (1.0 - a);
-                };
-                let dark = [8.0, 12.0, 22.0];
-                let white = [255.0, 253.0, 246.0];
-                let bar = ease((t - 0.08) / 0.31) * (1.0 - exit);
-                match self.style {
-                    Style::Duel => {
-                        // The bars mirror the matchup. A single white mark faces N red ones.
-                        let v = y - 0.445;
-                        if v.abs() < 0.05 {
-                            let n = self.opponents as f32;
-                            let pitch = 0.43 / n;
-                            let dx = (x - 0.22).rem_euclid(pitch) - pitch * 0.5;
-                            let left = near(x + 0.445, 0.20 * bar);
-                            let right = near(x - 0.435, 0.215) * near(dx, 0.40 * pitch * bar);
-                            paint(dark, (left + right) * near(v - 0.008, 0.021) * 0.85);
-                            paint(white, left * near(v, 0.012));
-                            paint(accent, right * near(v, 0.012));
-                        }
-                    }
-                    Style::Radar => {
-                        // Open arcs leave a clear reading area for both numerals.
-                        let d = x * x + y * y;
-                        if (0.49..0.70).contains(&d) {
-                            let r = d.sqrt();
-                            let arc = near(y, 0.408 * bar);
-                            let rim = near(r - 0.78, 0.008);
-                            paint(dark, arc * near(r - 0.78, 0.017) * 0.8);
-                            paint(accent, arc * rim);
-                            paint(white, near(y, 0.009) * near(r - 0.78, 0.043));
-                        }
-                    }
-                    Style::Impact => {
-                        for side in [-1.0, 1.0] {
-                            let line = x * side - 0.65;
-                            if line > 0.0 {
-                                let v = y * side - 0.21;
-                                let length = (1.0 - line / (0.03 + bar * 0.61)).max(0.0);
-                                paint(accent, near(v, 0.023 * length) * length);
-                                paint(white, near(v + 0.075, 0.007) * length * length);
-                            }
-                        }
-                    }
-                }
-                for (k, &(dx, dy)) in positions.iter().enumerate() {
-                    let u = x - dx + 0.5;
-                    let v = y - dy + 0.5;
-                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue }
-                    let (u, v) = (u * unit, v * unit);
-                    let (sx, sy) = (u as usize, v as usize);
-                    if sx + 1 >= self.cell || sy + 1 >= self.cell { continue }
-                    let idx = (sy * 3 + k) * self.cell + sx;
-                    let sample = |plane: &[f32], idx: usize| {
-                        let row = |at: usize| plane[at] + u.fract() * (plane[at + 1] - plane[at]);
-                        let top = row(idx);
-                        top + v.fract() * (row(idx + self.cell * 3) - top)
-                    };
-                    if sy > self.cell / 28 {
-                        paint(dark, sample(&self.shade, idx - 3 * self.cell * (self.cell / 28)) * 0.94);
-                    }
-                    paint(dark, sample(&self.edge, idx) * 0.96);
-                    let fill = match self.style {
-                        Style::Impact if k != 1 => [255.0, 234.0 - 84.0 * v / unit, 124.0 - 112.0 * v / unit],
-                        Style::Impact => white,
-                        _ if k == 1 => accent,
-                        _ => white,
-                    };
-                    let ink = sample(&self.ink, idx);
-                    paint(fill, ink);
-                    let sweep = near(x + 0.35 * y - (t - 0.6) * 3.3, 0.065);
-                    paint([255.0; 3], ink * sweep * 0.32);
-                }
-                if a > 0.0 {
-                    let o = (py * w + px) * 4;
-                    for c in 0..3 { out[o + c] = (color[c] / a) as u8; }
-                    out[o + 3] = (255.0 * a * alpha) as u8;
-                }
+impl Title {
+    fn new(ffmpeg: &Path, font: &Path, label: &str, w: usize, h: usize) -> Res<Self> {
+        let font = font.to_string_lossy().replace('\\', "/").replace(':', "\\:");
+        let (tall, n) = (h > w, label.chars().count().max(3) as f32);
+        // the widest letters are as wide as 0.72 of their size
+        let size = (h as f32 * 0.33).min(w as f32 * 0.9 / n) as usize;
+        let floor = (h as f32 * if tall { 0.36 } else { 0.44 }) as i32;
+        // The word one letter longer each time: what is new is that letter, with the font's own spacing. The box as wide as the
+        // picture is for what leans out of the last letter, which FFmpeg would cut.
+        let (mut had, mut letters) = (vec![0u8; w * h], vec![]);
+        for end in label.char_indices().map(|(i, c)| i + c.len_utf8()) {
+            let all = crate::post::command(ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", &format!("color=black:s={w}x{h}:d=1"), "-vf"])
+                .arg(format!("drawtext=fontfile='{font}':text='{}':fontcolor=white:fontsize={size}:x=w/12:boxw={w}:y={floor}:y_align=baseline,format=gray", &label[..end]))
+                .args(["-frames:v", "1", "-f", "rawvideo", "-"])
+                .output().map_err(err)?.stdout;
+            if all.len() != w * h { return Err(tr!("FFmpeg did not draw the clutch text.", "O FFmpeg não desenhou o texto do clutch.").into()) }
+            let new: Vec<u8> = all.iter().zip(&had).map(|(a, b)| a.saturating_sub(*b)).collect();
+            let used = |i: &usize| new[*i] > 8;
+            let (xs, ys): (Vec<_>, Vec<_>) = (0..w * h).filter(used).map(|i| (i % w, i / w)).unzip();
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (xs.iter().min(), xs.iter().max(), ys.first(), ys.last()) {
+                let (lw, lh) = (x1 - x0 + 1, y1 - y0 + 1);
+                letters.push(Letter { x: *x0 as i32, y: *y0 as i32, w: lw, h: lh, v: (0..lw * lh).map(|i| new[(y0 + i / lw) * w + x0 + i % lw] as f32 / 255.0).collect() });
             }
+            had = all;
+        }
+        let (from, to) = (letters.iter().map(|l| l.x).min().unwrap_or(0), letters.iter().map(|l| l.x + l.w as i32).max().unwrap_or(0));
+        for l in &mut letters { l.x += (w as i32 - from - to) / 2 }
+        Ok(Self { letters, size: size as f32, floor, w, h })
+    }
+
+    /// How much of the title covers each pixel in frame `i`.
+    fn cover(&self, i: usize, fps: u32) -> Vec<f32> {
+        let (w, h, t) = (self.w, self.h, i as f32 / fps as f32);
+        let left = SECONDS as f32 - (i + 1) as f32 / fps as f32;
+        let leave = 1.0 - soft(left / 0.35);
+        let mut out = vec![0.0f32; w * h];
+        for (k, l) in self.letters.iter().enumerate() {
+            let side = k as f32 - (self.letters.len() as f32 - 1.0) / 2.0;
+            let since = t - 0.07 * k as f32;
+            if since < 0.0 { continue }
+            // how far below its place it is, and how far it goes while the shutter is open
+            let below = |t: f32| (1.0 - settle(t / 0.6)) * self.size * 0.95;
+            let (now, before) = (below(since), below((since - 0.9 / fps as f32).max(0.0)));
+            let (left, top) = (l.x + (side * self.size * (0.02 + 0.09 * settle(t / 1.6))) as i32, l.y + now as i32);
+            if leave > 0.0 {
+                // out of focus: worked out at half the size, which nobody can see
+                let fog = self.size / 720.0 * 60.0 * leave;
+                let pad = (fog * 2.0) as i32 + 2;
+                let (bw, bh) = ((l.w + 2 * pad as usize) / 2 + 1, (l.h + 2 * pad as usize) / 2 + 1);
+                let get = |x: i32, y: i32| if x < 0 || y < 0 || x >= l.w as i32 || y >= l.h as i32 { 0.0 } else { l.v[y as usize * l.w + x as usize] };
+                let v: Vec<f32> = (0..bw * bh).map(|i| get((i % bw * 2) as i32 - pad, (i / bw * 2) as i32 - pad)).collect();
+                let v = blur(&v, bw, bh, (fog / 2.0) as usize);
+                for y in (l.y - pad).max(0)..(l.y + l.h as i32 + pad).min(h as i32) {
+                    for x in (left - pad).max(0)..(left + l.w as i32 + pad).min(w as i32) {
+                        let (ix, iy) = ((x - left + pad) as usize, (y - l.y + pad) as usize);
+                        let (hx, hy, fx, fy) = (ix / 2, iy / 2, (ix % 2) as f32 / 2.0, (iy % 2) as f32 / 2.0);
+                        let get = |x: usize, y: usize| v[y.min(bh - 1) * bw + x.min(bw - 1)];
+                        let (top, low) = (get(hx, hy) + (get(hx + 1, hy) - get(hx, hy)) * fx, get(hx, hy + 1) + (get(hx + 1, hy + 1) - get(hx, hy + 1)) * fx);
+                        let o = &mut out[y as usize * w + x as usize];
+                        *o += (top + (low - top) * fy) * (1.0 - leave) * (1.0 - *o);
+                    }
+                }
+                continue;
+            }
+            let line = self.floor + (self.size * 0.03) as i32;
+            let steps = ((before - now) / 2.0).ceil().clamp(1.0, 32.0) as i32;
+            for y in 0..l.h as i32 { for s in 0..steps {
+                let py = top + y + ((before - now) * s as f32 / steps as f32) as i32;
+                if py < 0 || py >= line.min(h as i32) { continue }
+                for x in 0..l.w as i32 {
+                    let px = left + x;
+                    if px >= 0 && px < w as i32 { let o = &mut out[py as usize * w + px as usize]; *o = (*o + l.v[(y * l.w as i32 + x) as usize] / steps as f32).min(1.0) }
+                }
+            } }
         }
         out
     }
 }
 
-/// Draws the text `label` ("1x3") as a w x h video with transparency into `out`. `font`: a TrueType file.
-pub fn make(ffmpeg: &Path, font: &Path, label: &str, w: usize, h: usize, fps: u32, out: &Path) -> Res<()> {
-    make_style(ffmpeg, font, label, w, h, fps, out, "duel")
-}
-
-pub fn make_style(ffmpeg: &Path, font: &Path, label: &str, w: usize, h: usize, fps: u32, out: &Path, style: &str) -> Res<()> {
-    let font = font.to_string_lossy().replace('\\', "/").replace(':', "\\:");
-    if let Some(n) = label.strip_prefix("1x").and_then(|s| s.parse::<usize>().ok()).filter(|n| (1..=9).contains(n)) {
-        let style = match style { "radar" => Style::Radar, "impact" => Style::Impact, _ => Style::Duel };
-        let clutch = Clutch::new(ffmpeg, &font, n, w, h, style)?;
-        return encode(ffmpeg, w, h, fps, out, |i| clutch.frame(i, fps, w, h));
-    }
-    let size = (h as f64 * 0.37).min(w as f64 * 0.3) as usize;
-    let letters = crate::post::command(ffmpeg)
-        .args(["-v", "error", "-f", "lavfi", "-i", &format!("color=black:s={w}x{h}:d=1"), "-vf"])
-        .arg(format!("drawtext=fontfile='{font}':text='{label}':fontcolor=white:fontsize={size}:x=(w-tw)/2:y=(h-th)/2,format=gray"))
-        .args(["-frames:v", "1", "-f", "rawvideo", "-"])
-        .output().map_err(err)?.stdout;
-    if letters.len() != w * h {
-        return Err(tr!("FFmpeg did not draw the clutch text.", "O FFmpeg não desenhou o texto do clutch.").into());
-    }
-    let v: Vec<f32> = letters.iter().map(|b| *b as f32 / 255.0).collect();
-    let r = (5 * w / 1920).max(2);
-    let wide = square(&v, w, h, r, true);
-    let thin = square(&v, w, h, 1, false);
-    let mask = Plane { w, h, v };
-    let outline = Plane { w, h, v: wide.iter().zip(&thin).map(|(a, b)| (a - b).max(0.0)).collect() };
-
-    encode(ffmpeg, w, h, fps, out, |i| frame(i, fps as f64, &mask, &outline))
-}
-
-fn encode(ffmpeg: &Path, w: usize, h: usize, fps: u32, out: &Path, render: impl Fn(usize) -> Vec<u8> + Sync) -> Res<()> {
+/// Draws `label` ("ACE") as a w x h video with transparency into `out`. `font`: a TrueType file.
+pub fn make(ffmpeg: &Path, font: &Path, label: &str, (w, h): (usize, usize), fps: u32, out: &Path) -> Res<()> {
+    let title = Title::new(ffmpeg, font, label, w, h)?;
     let mut child = crate::post::command(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-", "-c:v", "qtrle"])
         .arg(out)
@@ -355,8 +145,8 @@ fn encode(ffmpeg: &Path, w: usize, h: usize, fps: u32, out: &Path, render: impl 
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     for batch in (0..n).collect::<Vec<_>>().chunks(workers) {
         let frames: Vec<Vec<u8>> = std::thread::scope(|scope| {
-            let render = &render;
-            let jobs: Vec<_> = batch.iter().map(|i| scope.spawn(move || render(*i))).collect();
+            let title = &title;
+            let jobs: Vec<_> = batch.iter().map(|i| scope.spawn(move || title.cover(*i, fps).iter().flat_map(|a| [WHITE[0], WHITE[1], WHITE[2], (a * 245.0) as u8]).collect())).collect();
             jobs.into_iter().map(|j| j.join().unwrap()).collect()
         });
         for f in frames { pipe.write_all(&f).map_err(err)? }
@@ -373,25 +163,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clutch_cards_fade_and_leave_the_crosshair_clear() {
+    fn titles_come_and_go_softly_inside_the_picture() {
         let Ok(ffmpeg) = crate::config::Settings::default().ffmpeg_path() else { return };
-        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/anton.ttf");
-        let font = font.to_string_lossy().replace('\\', "/").replace(':', "\\:");
+        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/dm-serif-italic.ttf");
         for (w, h) in [(640, 360), (360, 640)] {
-            let mut card = Clutch::new(&ffmpeg, &font, 4, w, h, Style::Duel).unwrap();
-            let mut previous = Vec::new();
-            for style in [Style::Duel, Style::Radar, Style::Impact] {
-                card.style = style;
-                for i in [0, 101] {
-                    assert!(card.frame(i, 60, w, h).iter().all(|&c| c == 0));
-                }
-                let image = card.frame(42, 60, w, h);
-                assert!(image.chunks_exact(4).filter(|p| p[3] == 255).count() > 500);
-                assert!(image[4 * (h / 2 - 10) * w..].iter().all(|&c| c == 0));
-                assert!(image != previous);
-                previous = image;
+            for label in ["2K", "ACE"] {
+                let title = Title::new(&ffmpeg, &font, label, w, h).unwrap();
+                assert_eq!(title.letters.len(), label.len(), "{label}");
+                // no piece of a letter goes with the next one
+                for l in title.letters.windows(2) { assert!(l[1].x + 1 >= l[0].x + l[0].w as i32 * 3 / 4, "{label}: {} {} {}", l[0].x, l[0].w, l[1].x) }
+                let sum = |i: usize| title.cover(i, 60).iter().sum::<f32>();
+                let full = sum(60);
+                assert!(full > (w * h) as f32 * 0.01 && sum(0) < full * 0.1 && sum(101) < full * 0.02, "{label} {w}x{h}: {} {full} {}", sum(0), sum(101));
+                let all = title.cover(60, 60);
+                assert!(all.iter().all(|a| (0.0..=1.0).contains(a)));
+                let edge = (0..h).flat_map(|y| [y * w, y * w + w - 1]).chain((0..w).flat_map(|x| [x, (h - 1) * w + x]));
+                assert!(edge.map(|i| all[i]).sum::<f32>() == 0.0, "{label} {w}x{h} is cut");
+                if w > h { assert!(all[w * (h / 2 - 10)..].iter().all(|a| *a == 0.0), "over the crosshair") }
             }
         }
+    }
+
+    #[test]
+    fn a_letter_keeps_what_leans_over_the_next_one() {
+        let Ok(ffmpeg) = crate::config::Settings::default().ffmpeg_path() else { return };
+        let four = Title::new(&ffmpeg, &Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/dm-serif-italic.ttf"), "1x4", 640, 360).unwrap().letters.pop().unwrap();
+        // over the slope of the 4, on its left, there was the end of the x
+        assert!((0..four.h * 2 / 5).all(|y| (0..four.w / 10).all(|x| four.v[y * four.w + x] == 0.0)));
     }
 
     #[test]

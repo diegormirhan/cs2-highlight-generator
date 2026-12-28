@@ -2,7 +2,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Play, Power, Trash2 } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
-import { api, type Clip, type ClipData, type Entry, type Settings, time } from "./api";
+import { api, keyName, type Clip, type ClipData, type Entry, type Settings, time } from "./api";
 import { MapTile } from "./Matches";
 import { Cover, type PlayFn } from "./Player";
 import { ClipSettings } from "./SettingsPage";
@@ -14,7 +14,6 @@ const entry = (c: Clip): Entry => ({
   video: c.path, title: `${LABEL[c.label] ?? c.label} · ${c.map}`, description: "", tags: [], thumbnail: "", saved: "", published: false, hidden: false, auto: false,
 });
 const nice = (map: string) => map.replace(/^\w{2}_/, "").replace(/^./, (c) => c.toUpperCase());
-export const keyName = (key: string) => key.replace(/Key|Digit/, "").replaceAll("+", " + ");
 
 export function Clips({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play: PlayFn }) {
   const [data, setData] = useState<ClipData | null>(null);

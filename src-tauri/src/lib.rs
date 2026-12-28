@@ -8,6 +8,8 @@ mod cams;
 mod card;
 mod cine;
 mod clips;
+mod coach;
+mod clutch;
 mod config;
 mod cs2;
 mod demo;
@@ -15,6 +17,7 @@ mod discord;
 mod downloads;
 mod effects;
 mod extra;
+mod file_cache;
 mod folders;
 mod fps;
 mod glass;
@@ -23,6 +26,7 @@ mod library;
 mod live;
 mod matches;
 mod music;
+mod nades;
 mod optimize;
 mod pipeline;
 mod plan;
@@ -30,11 +34,13 @@ mod post;
 mod presence;
 mod rating;
 mod replay;
+mod report;
 mod skins;
 mod songs;
 mod stats;
 mod steam;
 mod tools;
+mod transitions;
 mod update;
 mod walls;
 mod weather;
@@ -51,11 +57,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, UserAttentionType};
+use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 
 #[derive(Default)]
 struct App {
     analysis: Mutex<Option<(Vec<PathBuf>, demo::Info)>>, // the matches chosen, joined
+    asked: AtomicU32, // the newest analysis: an older one that ends after it is dropped
     last: Mutex<Option<pipeline::Outcome>>,
     reel: Mutex<Option<(PathBuf, pipeline::Reel)>>, // the video whose rounds are being chosen for Shorts
     downloads: Mutex<HashSet<PathBuf>>,
@@ -70,14 +77,16 @@ struct Demo {
     name: String,
     date: i64,   // ms
     ready: bool, // false: in the history only, not downloaded
+    can_download: bool,
     info: Option<history::Past>,
     used: Vec<String>, // maps of the matches downloaded in the same minute that are in a video; "*": this one is
 }
 
-fn demo_item(path: PathBuf) -> Demo {
-    let info = matches::info(&path, steam::my_account());
-    let modified = path.metadata().and_then(|m| m.modified()).map(|t| DateTime::<Local>::from(t).timestamp_millis()).unwrap_or(0);
-    Demo { name: path.file_name().unwrap_or_default().to_string_lossy().into(), date: info.as_ref().map_or(modified, |i| i.date), ready: path.exists(), info, used: vec![], path }
+fn demo_item(path: PathBuf, account: u32) -> Demo {
+    let info = matches::info(&path, account);
+    let metadata = path.metadata().ok().filter(|m| m.is_file() && m.len() > 0);
+    let modified = metadata.as_ref().and_then(|m| m.modified().ok()).map(|t| DateTime::<Local>::from(t).timestamp_millis()).unwrap_or(0);
+    Demo { name: path.file_name().unwrap_or_default().to_string_lossy().into(), date: info.as_ref().map_or(modified, |i| i.date), ready: metadata.is_some(), can_download: false, info, used: vec![], path }
 }
 
 #[tauri::command]
@@ -105,26 +114,61 @@ fn language() -> &'static str {
     tr!("en", "pt")
 }
 
-/// Downloaded demos and the matches Valve still has the demo of, newest first.
+/// Downloaded demos, local match records and Steam history, newest first.
 #[tauri::command(async)]
 fn demos() -> Res<Vec<Demo>> {
     let s = Settings::load();
     let dir = steam::replays_dir(&steam::find_cs2(&s.cs2_dir)?);
     let (whole, made) = pipeline::made(Path::new(&s.output_dir));
-    let mut out: Vec<Demo> = steam::list_demos(&dir).into_iter().map(demo_item).collect();
+    // Hold a single account snapshot through both scans, even if Steam changes users.
+    let me = steam::my_steamid64();
+    let account = me.as_deref().map_or(0, steam::account);
+    let mut out: Vec<Demo> = steam::list_demos(&dir).into_iter().map(|p| demo_item(p, account)).filter(|d| d.ready).collect();
+    let mut downloaded = HashSet::new();
     for d in &mut out {
-        d.used = pipeline::minute(&d.path).map(|t| made.iter().filter(|m| m.0 == t).map(|m| m.1.clone()).collect()).unwrap_or_default();
-        if whole.contains(&d.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()) { d.used.push("*".into()) }
+        if !made.is_empty() {
+            d.used = pipeline::minute(&d.path).map(|t| made.iter().filter(|m| m.0 == t).map(|m| m.1.clone()).collect()).unwrap_or_default();
+        }
+        let name = d.name.to_lowercase();
+        if whole.contains(&name) { d.used.push("*".into()) }
+        downloaded.insert(name);
     }
     let oldest = (Local::now() - chrono::Duration::days(matches::KEPT_DAYS)).timestamp_millis();
     for name in matches::names() {
-        let d = demo_item(dir.join(name));
-        if !d.ready && d.info.is_some() && d.date > oldest {
+        if downloaded.contains(&name.to_lowercase()) { continue }
+        let mut d = demo_item(dir.join(name), account);
+        if d.info.is_some() {
+            // A download may have finished between list_demos and the .info scan.
+            d.can_download = !d.ready && d.date > oldest;
             out.push(d);
         }
     }
+    if let Some(me) = me { add_history(&mut out, history::known(&me)); }
     out.sort_by_key(|d| std::cmp::Reverse(d.date));
     Ok(out)
+}
+
+// A website-only match has no usable replay URL. Its path is a UI key only.
+fn add_history(out: &mut Vec<Demo>, history: Vec<history::Past>) {
+    let mut seen: HashSet<_> = out.iter().filter_map(|d| d.info.as_ref().map(|i| i.date / 1000)).collect();
+    for past in history {
+        if past.date > 0 && seen.insert(past.date / 1000) {
+            out.push(Demo { name: past.map.clone(), date: past.date, ready: false, can_download: false,
+                path: PathBuf::from(format!("history-{}", past.date)), info: Some(past), used: vec![] });
+        }
+    }
+}
+
+#[test]
+fn history_does_not_duplicate_demos_or_offer_a_missing_url() {
+    let past = |date| history::Past { date, premier: true, map: "Mirage".into(), score: (13, 7),
+        kills: 20, deaths: 8, assists: 4, mvps: 1, hs: 50, seconds: 1200 };
+    let mut out = vec![Demo { path: "a.dem".into(), name: "a.dem".into(), date: 5500, ready: true,
+        can_download: false, info: Some(past(5500)), used: vec![] }];
+    add_history(&mut out, vec![past(0), past(5000), past(7000), past(7000)]);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].ready && !out[1].ready && !out[1].can_download);
+    assert_eq!(out[1].date, 7000);
 }
 
 #[tauri::command(async)]
@@ -135,6 +179,18 @@ fn stats() -> Res<stats::Known> {
 #[tauri::command(async)]
 fn add_stats(path: PathBuf) -> Res<()> {
     stats::add(&path)
+}
+
+/// The page of a match: of a downloaded demo, or of the one with this date (ms) in the history.
+#[tauri::command(async)]
+fn match_report(app: State<App>, demo: Option<PathBuf>, date: Option<i64>) -> Res<report::Report> {
+    report::get(demo.as_deref(), date, &app.skins)
+}
+
+/// The Analysis tab: what I do well and what to improve, over all the matches counted.
+#[tauri::command(async)]
+fn coach() -> Res<coach::Coach> {
+    coach::all()
 }
 
 /// Reads every match of the account in Steam's site. Asks for the sign-in if needed.
@@ -158,7 +214,7 @@ fn download_demo(handle: AppHandle, app: State<App>, path: PathBuf) -> Res<Demo>
     }
     let last = std::cell::Cell::new(0);
     let result = matches::download(&to, &|done, total| {
-        let percent = 100 * done / total.max(1);
+        let percent = if total == 0 { 0 } else { (done.saturating_mul(100) / total).min(100) };
         if last.replace(percent) != percent {
             let _ = handle.emit("download", (&path, percent));
         }
@@ -167,13 +223,13 @@ fn download_demo(handle: AppHandle, app: State<App>, path: PathBuf) -> Res<Demo>
     if let Err(e) = &result {
         log(e);
     }
-    result.map(|_| demo_item(to))
+    result.map(|_| demo_item(to, steam::my_account()))
 }
 
 /// A .dem or .dem.bz2 the user picked.
 #[tauri::command(async)]
 fn open_demo(path: PathBuf) -> Res<Demo> {
-    Ok(demo_item(if path.extension().is_some_and(|e| e == "bz2") { steam::unpack(&path)? } else { path }))
+    Ok(demo_item(if path.extension().is_some_and(|e| e == "bz2") { steam::unpack(&path)? } else { path }, steam::my_account()))
 }
 
 #[tauri::command]
@@ -205,8 +261,10 @@ fn players(paths: Vec<PathBuf>) -> Res<Value> {
 
 #[tauri::command(async)]
 fn analyze(app: State<App>, paths: Vec<PathBuf>, steamid: String) -> Res<()> {
+    let turn = app.asked.fetch_add(1, Relaxed) + 1;
     let all = paths.iter().map(|p| demo::parse(p, &steamid)).collect::<Res<Vec<_>>>()?;
-    *app.analysis.lock().unwrap() = Some((paths, demo::join(all)));
+    let mut now = app.analysis.lock().unwrap();
+    if app.asked.load(Relaxed) == turn { *now = Some((paths, demo::join(all))) }
     Ok(())
 }
 
@@ -218,7 +276,7 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     let whole = settings.mode == "match";
     let skip = if whole { HashSet::new() } else { skip };
     let song = settings.ffmpeg_path().and_then(|f| music::Music::cached(&f, &settings.music)).unwrap_or(None); // the generation tells what is wrong with it
-    let (all, used) = (plan::build(info, &settings, &HashSet::new()), pipeline::plan(info, &settings, &skip, song.as_deref(), &|j| cine::free(demos, info, j), &|j| cine::outdoors(demos, info, j), &effects::History::load(&settings)));
+    let (all, used) = (plan::build(info, &settings, &HashSet::new()), pipeline::plan(info, &settings, &skip, song.as_deref(), &|j| cine::free(demos, info, j), &|j| cine::outdoors(demos, info, j), &effects::History::load()));
     let best = used.me.iter().max_by(|a, b| a.impact.total_cmp(&b.impact)).map(|j| j.round);
     let seconds = pipeline::timings(&used, &settings);
     let rounds: std::collections::BTreeSet<i32> = all.me.iter().chain(&all.whole).map(|j| j.round).collect();
@@ -242,8 +300,39 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     Ok(json!({
         "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
         "notice": used.notice(&settings),
+        "gaps": kill_gaps(&used.me),
         "seconds": seconds.values().sum::<f64>(), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
     }))
+}
+
+fn kill_gaps(jobs: &[plan::Job]) -> Vec<Value> {
+    // Show the actual cuts after the song, clutch rules and manual selection.
+    let mut gaps = vec![];
+    let mut previous: Option<(i32, i32, i32)> = None;
+    for job in jobs {
+        for kill in &job.kills {
+            if let Some((round, tick, end)) = previous.filter(|p| p.0 == job.round) {
+                let seconds = |ticks: i32| ticks as f64 / demo::TICKRATE as f64;
+                gaps.push(json!({ "round": round % demo::ROUNDS, "match": round / demo::ROUNDS,
+                    "span": seconds(kill.tick - tick), "cut": seconds((job.cut.0 - end).max(0)),
+                    "before": seconds(end - tick) }));
+            }
+            previous = Some((job.round, kill.tick, job.cut.1));
+        }
+    }
+    gaps
+}
+
+#[test]
+fn preview_uses_the_actual_gap_between_selected_clips() {
+    let info = plan::tests::synthetic();
+    let gaps = |gap| kill_gaps(&plan::build(&info, &Settings { join_gap: gap, ..Default::default() }, &HashSet::new()).me);
+    let cuts = gaps(3.);
+    assert_eq!(cuts.len(), 2);
+    assert_eq!(cuts[0]["cut"], 0.);
+    assert_eq!(cuts[1]["span"], 12.);
+    assert_eq!(cuts[1]["cut"], 6.);
+    assert_eq!(gaps(6.)[1]["cut"], 0.);
 }
 
 fn log(text: &str) {
@@ -480,12 +569,12 @@ fn save_video(entry: library::Entry) -> Res<library::Entry> {
     library::save(entry)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_published(video: String, on: bool) -> Res<()> {
     library::set_published(&video, on)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_hidden(video: String, on: bool) -> Res<()> {
     library::set_hidden(&video, on)
 }
@@ -573,7 +662,8 @@ fn glass(handle: AppHandle, on: bool, dark: bool) -> Res<bool> {
 }
 
 static ZOOM: AtomicU32 = AtomicU32::new(100); // of the page, in percent
-static ROOM: AtomicU32 = AtomicU32::new(100); // the zoom that the smallest size of the window was last made for
+// A move to another monitor can change the available space even at the same zoom.
+static ROOM: Mutex<Option<(u32, f64, i32, i32, u32, u32)>> = Mutex::new(None);
 
 /// Makes everything in the page larger or smaller.
 #[tauri::command]
@@ -583,19 +673,52 @@ fn zoom(page: tauri::Webview, percent: u32) -> Res<()> {
     make_room(&page.window()).map_err(err)
 }
 
-/// Under 940 x 620 (tauri.conf.json) the page is cut, and with zoom it needs more of the screen: the window grows. A maximized one
-/// waits until it is not, as changing its smallest size would restore it.
+fn fit_axis(origin: i32, available: u32, pos: i32, size: u32, minimum: u32) -> (i32, u32) {
+    let size = size.max(minimum).min(available);
+    (pos.clamp(origin, origin + (available - size) as i32), size)
+}
+
+#[test]
+fn portrait_monitor_fits_even_left_of_primary() {
+    assert_eq!(fit_axis(-1080, 1080, -1175, 1175, 940), (-1080, 1080));
+    assert_eq!(fit_axis(0, 1080, 64, 940, 1175), (0, 1080));
+    assert_eq!(fit_axis(40, 1040, 101, 940, 752), (101, 940));
+}
+
 fn make_room(window: &tauri::Window) -> tauri::Result<()> {
+    if window.is_maximized()? || window.is_minimized()? || window.is_fullscreen()? {
+        *ROOM.lock().unwrap() = None;
+        return Ok(());
+    }
+    let Some(monitor) = window.current_monitor()? else { return Ok(()) };
+    let area = monitor.work_area();
+    let (w, h) = (area.size.width, area.size.height);
+    let (x, y) = (area.position.x, area.position.y);
+    let scale = monitor.scale_factor();
     let zoom = ZOOM.load(Relaxed);
-    if ROOM.load(Relaxed) == zoom || window.is_maximized()? || window.is_minimized()? || window.is_fullscreen()? { return Ok(()) }
-    ROOM.store(zoom, Relaxed);
-    let (by, scale) = (f64::from(zoom) / 100.0, window.scale_factor()?);
-    let screen = window.current_monitor()?.map_or(LogicalSize::new(f64::MAX, f64::MAX), |m| m.work_area().size.to_logical(scale));
-    let (least, now) = (LogicalSize::new(screen.width.min(940.0 * by), screen.height.min(620.0 * by)), window.inner_size()?.to_logical::<f64>(scale));
-    window.set_min_size(Some(least))?;
-    if now.width < least.width || now.height < least.height {
-        window.set_size(LogicalSize::new(now.width.max(least.width), now.height.max(least.height)))?;
-        window.center()?; // it could go out of the screen
+    let key = (zoom, scale, x, y, w, h);
+    {
+        let mut room = ROOM.lock().unwrap();
+        if *room == Some(key) { return Ok(()) }
+        *room = Some(key); // set_size sends another resize event
+    }
+    let by = scale * f64::from(zoom) / 100.;
+    let min_w = ((if h > w { 752. } else { 940. }) * by).round() as u32;
+    let min_h = (620. * by).round() as u32;
+    let pos = window.outer_position()?;
+    let size = window.inner_size()?;
+    // SetWindowPos moves the outer frame. Tauri sizes the client area inside it.
+    let outer = window.outer_size()?;
+    let w = w.saturating_sub(outer.width.saturating_sub(size.width));
+    let h = h.saturating_sub(outer.height.saturating_sub(size.height));
+    let (left, width) = fit_axis(x, w, pos.x, size.width, min_w);
+    let (top, height) = fit_axis(y, h, pos.y, size.height, min_h);
+    window.set_min_size(Some(tauri::PhysicalSize::new(w.min(min_w), h.min(min_h))))?;
+    if (width, height) != (size.width, size.height) {
+        window.set_size(tauri::PhysicalSize::new(width, height))?;
+    }
+    if (left, top) != (pos.x, pos.y) {
+        window.set_position(tauri::PhysicalPosition::new(left, top))?;
     }
     Ok(())
 }
@@ -672,8 +795,8 @@ fn youtube_sign_out(state: State<youtube::Youtube>) -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn publish(handle: AppHandle, entry: library::Entry, privacy: String, kids: bool) -> Res<()> {
-    youtube::publish(handle, entry, privacy, kids)
+fn publish(handle: AppHandle, entry: library::Entry, privacy: String, kids: bool, publish_at: Option<String>) -> Res<()> {
+    youtube::publish(handle, entry, privacy, kids, publish_at)
 }
 
 #[tauri::command(async)]
@@ -697,7 +820,8 @@ fn youtube_reach(days: u32, enable: bool) -> Res<Value> {
 }
 
 #[tauri::command]
-fn youtube_visit(video: String, studio: bool) -> Res<()> {
+fn youtube_visit(video: String, studio: bool, edit: Option<bool>) -> Res<()> {
+    if edit == Some(true) { return youtube::edit_schedule(&video) }
     youtube::visit(&video, studio)
 }
 
@@ -864,7 +988,7 @@ pub fn main() {
         .manage(downloads::Downloads::default())
         .manage(youtube::Youtube::default())
         .on_window_event(|window, event| if window.label() == "main" {
-            if matches!(event, tauri::WindowEvent::Resized(_)) { let _ = make_room(window); }
+            if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) { let _ = make_room(window); }
             if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() }
         })
         .setup(|app| {
@@ -884,8 +1008,9 @@ pub fn main() {
             });
         })
         .invoke_handler(tauri::generate_handler![
+            nades::nade_maps, nades::nade_list, nades::nade_radars, nades::nade_source, nades::nade_details, nades::nade_cancel,
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_studio, youtube_dashboard, youtube_reach, youtube_visit, sync_youtube_uploads, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])

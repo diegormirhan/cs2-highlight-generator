@@ -1,4 +1,6 @@
 # Your data
+.claude/
+CS2HighlightGenerator/nades/
 .env
 out/
 tools/demotools2/DemoTools2.cfg

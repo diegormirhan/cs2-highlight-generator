@@ -1,29 +1,32 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { Crosshair, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, isShort, type Demo, type Entry, type Outcome, type Settings, type Summary, type Upload } from "./api";
-import { Analytics } from "./Analytics";
-import { Clips } from "./Clips";
-import { Downloads } from "./Downloads";
 import { glass } from "./glass";
 import icon from "./icon.svg";
-import { Match } from "./Match";
 import { Matches, unpick } from "./Matches";
-import { Optimize } from "./Optimize";
 import { Player, type PlayFn, type Playing } from "./Player";
-import { Replay } from "./Replay";
 import { Ring, Run, type RunState } from "./Run";
 import { SettingsPage } from "./SettingsPage";
-import { Skins } from "./Skins";
-import { Stats } from "./Stats";
 import "./styles.css";
 import { makeThumbs } from "./thumbs";
 import { ACCENTS, Button, Confirm, type Note, Notify, spring, ZOOMS } from "./ui";
 import { showShorts, VideoPage, Videos } from "./Videos";
 import { locale, tr } from "./i18n";
+
+const Analytics = lazy(() => import("./Analytics").then(m => ({ default: m.Analytics })));
+const Downloads = lazy(() => import("./Downloads").then(m => ({ default: m.Downloads })));
+const Optimize = lazy(() => import("./Optimize").then(m => ({ default: m.Optimize })));
+const Replay = lazy(() => import("./Replay").then(m => ({ default: m.Replay })));
+const Skins = lazy(() => import("./Skins").then(m => ({ default: m.Skins })));
+const Coach = lazy(() => import("./Coach").then(m => ({ default: m.Coach })));
+const Nades = lazy(() => import("./Nades").then(m => ({ default: m.Nades })));
+const Stats = lazy(() => import("./Stats").then(m => ({ default: m.Stats })));
+const Clips = lazy(() => import("./Clips").then(m => ({ default: m.Clips })));
+const Match = lazy(() => import("./Match").then(m => ({ default: m.Match })));
 
 /** A newer version of the app. Without a state, it waits for the person's answer. */
 type Offer = { version: string; state?: "downloading" | "waiting" | "installing" | "failed"; percent?: number };
@@ -34,8 +37,8 @@ const OFFER = {
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
-const DEPTH: Record<View, number> = { matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "coach" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { coach: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
@@ -53,7 +56,7 @@ const paint = ({ theme, accent, glass: liquid, less_motion, zoom }: Settings) =>
 function App({ first }: { first: Settings }) {
   const [view, setView] = useState<View>("matches");
   const [settings, setSettings] = useState(first);
-  const [match, setMatch] = useState<{ demos: Demo[]; summary?: Summary } | null>(null);
+  const [match, setMatch] = useState<{ demos: Demo[]; summary?: Summary; best?: boolean } | null>(null);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [video, setVideo] = useState<Entry | null>(null);
   const [run, setRun] = useState<RunState | null>(null);
@@ -116,12 +119,12 @@ function App({ first }: { first: Settings }) {
       if (watching) { showShorts(); go("videos"); }
       return notify(many ? tr(`${out.videos.length} Shorts ready.`, `${out.videos.length} Shorts prontos.`) : tr("Short ready.", "Short pronto."));
     }
-    setRun((r) => r && { ...r, text: tr("Making the thumbnails…", "Criando as thumbnails…") });
+    setRun((r) => r && { ...r, text: tr("Making the thumbnails…", "Criando as capas…") });
     try {
       const source = await api.thumbSource(main, 0);
       await makeThumbs(main, source, now.current.settings.thumb_palette);
     } catch (e) {
-      notify({ text: tr(`The video is ready, but without thumbnails: ${e}`, `O vídeo ficou pronto, mas sem thumbnails: ${e}`), kind: "error" });
+      notify({ text: tr(`The video is ready, but without thumbnails: ${e}`, `O vídeo ficou pronto, mas sem capas: ${e}`), kind: "error" });
     }
     const list = await refresh().catch(() => []);
     const made = list.find((x) => x.video === main) ?? null;
@@ -197,7 +200,7 @@ function App({ first }: { first: Settings }) {
   return (
     <Notify.Provider value={notify}>
       <div className="window">
-        <nav className="sidebar" data-tauri-drag-region aria-label={tr("Sections", "Seções")}>
+        <nav className="sidebar" style={{ overflowY: "auto" }} data-tauri-drag-region aria-label={tr("Sections", "Seções")}>
           <div className="brand" data-tauri-drag-region><img src={icon} alt="" width={26} height={26} draggable={false} /><strong>CS2 Highlights</strong></div>
           {tab("matches", ["matches", "match"], tr("Matches", "Partidas"), Clapperboard)}
           {tab("videos", ["videos", "video"], tr("Videos", "Vídeos"), Film, entries?.length)}
@@ -205,6 +208,8 @@ function App({ first }: { first: Settings }) {
           {tab("replay", ["replay"], "Replay Buffer", History)}
           {tab("analytics", ["analytics"], "YouTube", ChartLine)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
+          {tab("coach", ["coach"], tr("Analysis", "Análise"), Crosshair)}
+          {tab("nades", ["nades"], "Nades", Bomb)}
           {tab("skins", ["skins"], "Skins", Palette)}
           {tab("optimize", ["optimize"], tr("Optimization", "Otimização"), Gauge)}
           {tab("download", ["download"], tr("Download music", "Baixar música"), Get)}
@@ -229,7 +234,7 @@ function App({ first }: { first: Settings }) {
                   setPublishing(true);
                 }}>
                 <Ring value={upload.percent / 100} size={30} width={4} />
-                <span><strong>{upload.state === "sending" ? tr("Publishing", "Publicando") : upload.state === "error" ? tr("Not published", "Não publicou") : tr("Published", "Publicado")}</strong><small>{upload.state === "sending" ? `YouTube · ${Math.round(upload.percent)}%` : upload.problem || "YouTube"}</small></span>
+                <span><strong>{upload.state === "sending" ? tr("Publishing", "Publicando") : upload.state === "error" ? tr("Not published", "Falha ao publicar") : upload.publish_at && Date.parse(upload.publish_at) > Date.now() ? tr("Scheduled", "Agendado") : tr("Published", "Publicado")}</strong><small>{upload.state === "sending" ? `YouTube · ${Math.round(upload.percent)}%` : upload.problem || "YouTube"}</small></span>
               </motion.button>
             )}
           </AnimatePresence>
@@ -242,26 +247,30 @@ function App({ first }: { first: Settings }) {
             <button type="button" aria-label={tr("Close", "Fechar")} className="close" onClick={() => win.close()}><X size={16} /></button>
           </div>
           <motion.div key={view} className="view" initial={{ opacity: 0, x: direction * 24 }} animate={{ opacity: 1, x: 0 }} transition={spring}>
-            {view === "matches" && <Matches choose={(demos, summary) => { setMatch({ demos, summary }); go("match"); }} settings={settings} change={change} />}
-            {view === "match" && match && (
-              <Match demos={match.demos} summary={match.summary} settings={settings} change={change} busy={!!run?.active} start={start} back={() => go("matches")} />
-            )}
-            {view === "run" && run && (
-              <Run run={run} cancel={cancel} back={() => { if (!run.active) setRun(null); go(run.shorts ? "video" : "match"); }} />
-            )}
-            {view === "videos" && <Videos settings={settings} change={change} entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
-            {view === "video" && video && (
-              <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, rounds) => void begin(true, () => api.makeShorts(v, rounds))} refresh={() => void refresh().catch(fail)} back={() => go("videos")}
-                upload={upload} publishing={publishing} setPublishing={(on) => { setPublishing(on); if (!on && !uploading && upload?.video === video.video) setUpload(null); }} />
-            )}
-            {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
-            {view === "clips" && <Clips settings={settings} change={change} play={play} />}
-            {view === "replay" && <Replay settings={settings} change={change} play={play} />}
-            {view === "analytics" && <Analytics settings={() => go("settings")} />}
-            {view === "stats" && <Stats matches={() => go("matches")} />}
-            {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
-            {view === "optimize" && <Optimize settings={settings} change={change} />}
-            {view === "skins" && <Skins settings={settings} change={change} />}
+            <Suspense fallback={<div className="empty" role="status">{tr("Loading…", "Carregando…")}</div>}>
+              {view === "matches" && <Matches choose={(demos, summary, best) => { setMatch({ demos, summary, best }); go("match"); }} settings={settings} change={change} />}
+              {view === "match" && match && (
+                <Match best={match.best} demos={match.demos} summary={match.summary} settings={settings} change={change} busy={!!run?.active} start={start} back={() => go("matches")} />
+              )}
+              {view === "run" && run && (
+                <Run run={run} cancel={cancel} back={() => { if (!run.active) setRun(null); go(run.shorts ? "video" : "match"); }} />
+              )}
+              {view === "videos" && <Videos settings={settings} change={change} entries={entries} refresh={refresh} play={play} choose={(e) => { setVideo(e); go("video"); }} />}
+              {view === "video" && video && (
+                <VideoPage key={video.video} play={play} entry={entries?.find((e) => e.video === video.video) ?? video} settings={settings} changeSettings={change} busy={!!run?.active} makeShorts={(v, rounds) => void begin(true, () => api.makeShorts(v, rounds))} refresh={() => void refresh().catch(fail)} back={() => go("videos")}
+                  upload={upload} publishing={publishing} setPublishing={(on) => { setPublishing(on); if (!on && !uploading && upload?.video === video.video) setUpload(null); }} />
+              )}
+              {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
+              {view === "clips" && <Clips settings={settings} change={change} play={play} />}
+              {view === "replay" && <Replay settings={settings} change={change} play={play} />}
+              {view === "analytics" && <Analytics settings={() => go("settings")} />}
+              {view === "coach" && <Coach matches={() => go("matches")} />}
+              {view === "nades" && <Nades />}
+              {view === "stats" && <Stats matches={() => go("matches")} />}
+              {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}
+              {view === "optimize" && <Optimize settings={settings} change={change} />}
+              {view === "skins" && <Skins settings={settings} change={change} />}
+            </Suspense>
           </motion.div>
         </main>
 

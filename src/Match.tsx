@@ -1,9 +1,9 @@
-import { Check, ChevronLeft, ChevronsUpDown, Clapperboard, Pin, Star } from "lucide-react";
+import { ChartNoAxesColumn, Check, ChevronLeft, ChevronsUpDown, Clapperboard, Pin, Star } from "lucide-react";
 import { Reorder } from "motion/react";
 import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Big, type Card, type Demo, mmss, type Players, type Preview, type Settings, type Summary, when } from "./api";
 import { about, BIG, EffectMenu } from "./Effects";
-import { MapTile } from "./Matches";
+import { MapTile, Report } from "./Matches";
 import { Songs } from "./Songs";
 import { EffectsAndEditing, VideoSettings } from "./SettingsPage";
 import { ShortsPicker } from "./Shorts";
@@ -11,7 +11,7 @@ import { Button, Fold, Group, Options, PathRow, Row, Segmented, Select, Stepper,
 import { tr } from "./i18n";
 
 type Props = {
-  demos: Demo[]; summary?: Summary; settings: Settings; change: (s: Partial<Settings>) => void; busy: boolean;
+  demos: Demo[]; best?: boolean; summary?: Summary; settings: Settings; change: (s: Partial<Settings>) => void; busy: boolean;
   start: (skip: number[], options: Settings) => void; back: () => void;
 };
 
@@ -76,17 +76,27 @@ function Strip({ cards, demos, set, chosen, choose }: { cards: Card[]; demos: De
 }
 
 /** One match, or the best plays of several in one video. */
-export function Match({ demos, summary, settings: saved, change, busy, start, back }: Props) {
+export function Match({ demos, best, summary, settings: saved, change: save, busy, start, back }: Props) {
   const demo = demos[0], several = demos.length > 1, paths = demos.map((d) => d.path);
+  // Opening the best rounds from the report only changes this video.
+  const [impact, setImpact] = useState(best);
+  const change = (patch: Partial<Settings>) => {
+    if (impact && (patch.mode !== undefined || patch.only_highlights !== undefined)) {
+      setImpact(false);
+      save(patch.mode === undefined ? { mode: "kills", ...patch } : patch); // what is on the screen, without keeping "best rounds only" for the next matches
+    } else save(patch);
+  };
   const [dragged, setDragged] = useState<number[] | null>(null); // the order of this video only
   const [chosen, setShorts] = useState<number[][] | null>(null); // the rounds of each Short of this video only
   const [effects, setEffects] = useState<Chosen>({}); // the big effects chosen for this video only
   const [choosing, setChoosing] = useState(false);
-  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(dragged && { order: "custom", rounds: dragged }), ...(chosen && { short_rounds: chosen }), chosen: effects }), [several, saved, dragged, chosen, effects]);
+  const settings = useMemo<Settings>(() => ({ ...saved, ...(several && { mode: "kills" }), ...(impact && { mode: "kills", only_highlights: true }), ...(dragged && { order: "custom", rounds: dragged }), ...(chosen && { short_rounds: chosen }), chosen: effects }), [several, impact, saved, dragged, chosen, effects]);
+  const [report, setReport] = useState(false);
   const [players, setPlayers] = useState<Players | null>(null);
   const [player, setPlayer] = useState("");
   const [songs, setSongs] = useState(false);
-  const [ready, setReady] = useState(0); // counts finished analyses
+  const [ready, setReady] = useState("");
+  const pending = useRef(Promise.resolve());
   const [skip, setSkip] = useState<Set<number>>(new Set()); // ticks of the kills left out
   const [view, setView] = useState<Preview | null>(null);
   const [problem, setProblem] = useState("");
@@ -112,16 +122,27 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
     setDragged(null);
     setShorts(null);
     setEffects({});
-    api.analyze(paths, player).then(() => live && setReady((n) => n + 1), (e) => live && setProblem(String(e)));
+    setReady("");
+    api.analyze(paths, player).then(() => live && setReady(player), (e) => live && setProblem(String(e)));
     return () => { live = false; };
   }, [player]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || ready !== player) return;
     let live = true;
-    api.preview(settings, [...skip]).then((v) => live && setView(v), (e) => live && setProblem(String(e)));
+    // The backend serializes camera planning. Skip superseded requests before
+    // they enter that queue when the user clicks a stepper several times.
+    pending.current = pending.current.then(async () => {
+      if (!live) return;
+      try {
+        const next = await api.preview(settings, [...skip]);
+        if (live) { setView(next); setProblem(""); }
+      } catch (e) {
+        if (live) setProblem(String(e));
+      }
+    });
     return () => { live = false; };
-  }, [ready, settings, skip]);
+  }, [player, ready, settings, skip]);
 
   const whole = settings.mode === "match";
   const toggle = (ticks: number[], on: boolean) => {
@@ -138,6 +159,14 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
   const count = view?.count ?? 0;
   const shorts = chosen?.map((g) => g.filter((id) => !view || view.shorts.some((r) => r.id === id))).filter((g) => g.length); // one of them may have left the video
 
+  if (report) return <Report demo={demo} close={() => setReport(false)} highlights={() => {
+    setReport(false);
+    setSkip(new Set());
+    setDragged(null);
+    setEffects({});
+    setShorts(null);
+    setImpact(true);
+  }} />;
   return (
     <div className="page match-page">
       <header className="page-head">
@@ -148,6 +177,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
             <h1>{several ? tr(`Compilation of ${demos.length} matches`, `Compilado de ${demos.length} partidas`) : view?.map ?? summary?.map ?? demo.info?.map ?? tr("Match", "Partida")}</h1>
             <p>{several ? [...new Set(demos.map((d) => d.info?.map).filter(Boolean))].join(", ") : when(demo.date)}{several ? "" : demo.info ? ` · ${demo.info.score.join(" : ")}` : summary?.score && ` · ${summary.score.replace(" x ", " : ")}`}{view?.stats && ` · ${view.stats.toLowerCase().replaceAll("  ·  ", " · ").replace("hs", "HS").replace(/× (\w+)/g, (_, t) => `× ${t.toUpperCase()}`)}`}</p>
           </div>
+          {!several && <Button icon={<ChartNoAxesColumn size={15} aria-hidden />} onClick={() => setReport(true)}>{tr("Report", "Painel")}</Button>}
           {players && <Select label={tr("Player", "Jogador")} value={player} set={choosePlayer} options={players.players} />}
           <Options title={tr("Video settings", "Ajustes dos vídeos")}><VideoSettings settings={settings} change={change} /></Options>
         </div>
@@ -212,7 +242,7 @@ export function Match({ demos, summary, settings: saved, change, busy, start, ba
               </Row>
             </>}
           </Group>
-          <EffectsAndEditing settings={settings} change={change} />
+          <EffectsAndEditing settings={settings} change={change} gaps={view?.gaps} clutches={view?.strip.flatMap((c) => c.clutch ? [{ round: c.round, against: c.clutch }] : [])} />
           {!whole && (
             <Group title={tr("Big effects", "Efeitos grandes")} note={settings.auto_effects ? undefined : view?.notice ?? tr("One for each round at most, with a round free between two of them.", "No máximo um por round, com um round livre entre dois deles.")}>
               <SwitchRow label={tr("Automatic", "Automático")} hint={tr("In at least 8 of each 10 rounds, each time a different one, and in all with 3 kills or more", "Em pelo menos 8 de cada 10 rounds, cada vez um diferente, e em todos com 3 kills ou mais")} on={settings.auto_effects} set={(auto_effects) => change({ auto_effects })} />

@@ -47,20 +47,30 @@ pub fn replays_dir(cs2: &Path) -> PathBuf {
     cs2.join("game").join("csgo").join("replays")
 }
 
-/// foo.dem.bz2 -> foo.dem next to it (once). Written under another name first: a cut-off file is never listed.
+/// A download and a scan can both unpack the same replay. Each writes its own
+/// temporary file in the destination folder; only the first complete one wins.
+pub(crate) fn save_demo(out: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<u64>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))?;
+    if write(tmp.as_file_mut())? == 0 {
+        return Err(Error::new(ErrorKind::InvalidData, "Empty demo"));
+    }
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(out) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists && out.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) => Ok(()),
+        Err(e) => Err(e.error),
+    }
+}
+
+/// foo.dem.bz2 -> foo.dem next to it (once).
 pub fn unpack(z: &Path) -> Res<PathBuf> {
     let out = z.with_extension("");
     if !out.exists() {
-        let part = z.with_extension("part");
         let mut src = bzip2::read::MultiBzDecoder::new(std::fs::File::open(z).map_err(err)?);
-        let mut dst = std::fs::File::create(&part).map_err(err)?;
-        if let Err(e) = std::io::copy(&mut src, &mut dst) {
-            drop(dst);
-            let _ = std::fs::remove_file(&part);
+        if let Err(e) = save_demo(&out, |dst| std::io::copy(&mut src, dst)) {
             return Err(t!("Could not open {}: {e}", "Não consegui abrir {}: {e}", z.display()));
         }
-        drop(dst);
-        std::fs::rename(&part, &out).map_err(err)?;
     }
     Ok(out)
 }
@@ -72,7 +82,11 @@ pub fn list_demos(folder: &Path) -> Vec<PathBuf> {
         let _ = unpack(&z);
     }
     let mut out: Vec<_> = files().filter(|p| p.extension().is_some_and(|e| e == "dem"))
-        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect();
+        .filter_map(|p| {
+            let m = p.metadata().ok()?;
+            if !m.is_file() || m.len() == 0 { return None }
+            Some((m.modified().ok()?, p))
+        }).collect();
     out.sort_by(|a, b| b.cmp(a));
     out.into_iter().map(|(_, p)| p).collect()
 }
@@ -96,8 +110,9 @@ pub fn active_pid() -> u32 {
 
 /// Logged-in account: registry ActiveUser, else loginusers.vdf MostRecent / newest Timestamp.
 pub fn my_steamid64() -> Option<String> {
-    if active_user() != 0 {
-        return Some((STEAMID64_BASE + active_user() as u64).to_string());
+    let user = active_user();
+    if user != 0 {
+        return Some((STEAMID64_BASE + user as u64).to_string());
     }
     let vdf = std::fs::read(find_steam().ok()?.join("config").join("loginusers.vdf")).ok()?;
     last_account(&String::from_utf8_lossy(&vdf))
@@ -118,6 +133,10 @@ fn last_account(vdf: &str) -> Option<String> {
 /// Account id of `my_steamid64` (0 if unknown).
 pub fn my_account() -> u32 {
     my_steamid64().map_or(0, |id| account(&id))
+}
+
+pub fn steamid64(account: u32) -> String {
+    (STEAMID64_BASE + account as u64).to_string()
 }
 
 pub fn account(steamid64: &str) -> u32 {
@@ -155,6 +174,48 @@ pub fn demo_for_sharecode<'a>(demos: &'a [PathBuf], code: &str) -> Res<Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_replays_are_not_listed() {
+        use std::io::{Error, ErrorKind, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("a.dem");
+        for kind in [ErrorKind::StorageFull, ErrorKind::ConnectionReset] {
+            let error = save_demo(&to, |f| {
+                f.write_all(b"partial")?;
+                Err(Error::from(kind))
+            }).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+        assert!(save_demo(&to, |_| Ok(0)).is_err());
+        std::fs::write(dir.path().join("invalid.dem.bz2"), b"truncated").unwrap();
+        std::fs::write(dir.path().join("empty.dem"), b"").unwrap();
+        std::fs::create_dir(dir.path().join("folder.dem")).unwrap();
+        assert!(list_demos(dir.path()).is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn concurrent_replay_writers_keep_the_first_complete_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("a.dem");
+        save_demo(&to, |later| {
+            later.write_all(b"part")?;
+            assert!(!to.exists());
+            save_demo(&to, |first| { first.write_all(b"winner")?; Ok(6) })?;
+            later.write_all(b"two")?;
+            Ok(7)
+        }).unwrap();
+        let cancelled = save_demo(&to, |f| {
+            f.write_all(b"cancelled")?;
+            Err(std::io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(cancelled.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read(to).unwrap(), b"winner");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_last_account() {

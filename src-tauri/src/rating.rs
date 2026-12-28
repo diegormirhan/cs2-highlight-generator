@@ -2,10 +2,8 @@
 //! kills, deaths, damage and KAST worth more against better guns. HLTV doesn't publish its formula. This follows what it
 //! explains, with the weights measured on its results by github.com/SamGu-NRX/cs2-stats (off by 0.04 on average there).
 //! The chance of winning a round is measured on real Premier and Competitive rounds: see `tests::rating_data`.
-use crate::config::Res;
-use crate::demo::{self, Event, Query, TICKRATE};
+use crate::demo::{self, Event, TICKRATE};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
 const T: usize = 0;
 const CT: usize = 1;
@@ -89,7 +87,7 @@ pub struct State {
 }
 
 /// Chance of T winning the round.
-fn chance(s: State) -> f64 {
+pub fn chance(s: State) -> f64 {
     let [t, ct] = s.alive.map(|n| n as f64);
     if s.alive[T] == 0 && !s.planted { return 0.0 }
     if s.alive[CT] == 0 { return 1.0 }
@@ -131,30 +129,17 @@ fn side(team: i64) -> Option<usize> {
 }
 
 /// The scoreboard by steamid64, and every state of every round with whether T won it.
-pub fn board(path: &Path) -> Res<(BTreeMap<String, Line>, Vec<(State, bool)>)> {
-    let out = demo::scan(path, Query {
-        events: &["player_hurt", "player_death", "player_blind", "round_end", "round_freeze_end", "bomb_planted", "bomb_defused", "bomb_exploded"],
-        player: &["team_num", "active_weapon_name", "current_equip_value"],
-        other: &["is_warmup_period"],
-        ..Default::default()
-    })?;
-    let mut events: Vec<Event> = out.game_events.iter().map(Event).filter(|e| !e.is("is_warmup_period")).collect();
-    events.sort_by_key(|e| e.0.tick);
-    let mut freezes: Vec<i32> = events.iter().filter(|e| e.0.name == "round_freeze_end").map(|e| e.0.tick).collect();
-    freezes.dedup();
-    if freezes.is_empty() {
-        return Ok(Default::default());
-    }
+pub fn board(m: &demo::Match) -> (BTreeMap<String, Line>, Vec<(State, bool)>) {
+    let (events, freezes) = (m.events(), &m.freezes);
     let ends: BTreeMap<i64, &Event> = events.iter().filter(|e| e.0.name == "round_end").map(|e| (e.int("round"), e)).collect();
     let over = ends.values().map(|e| e.0.tick).max().unwrap_or(0) + TICKRATE;
-    let ticks = freezes.iter().copied().chain([over]).collect();
-    let start = demo::scan(path, Query { player: &["team_num", "is_alive", "current_equip_value", "mvps"], ticks, ..Default::default() })?;
-    let start = demo::rows(&start, &["tick", "steamid", "team_num", "is_alive", "current_equip_value", "mvps"]);
+    let start: Vec<_> = m.rows.iter().filter(|r| r[0].is_some_and(|t| t == over as i64 || freezes.contains(&(t as i32)))).collect();
 
     let mut lines: BTreeMap<String, Line> = BTreeMap::new();
     let mut states = vec![];
     for end in ends.values() {
         let Some(from) = freezes.iter().copied().filter(|t| *t < end.0.tick).max() else { continue };
+        if ends.values().any(|e| (from..end.0.tick).contains(&e.0.tick)) { continue } // a surrender in the freeze time: it was never played
         let gear: HashMap<String, (usize, i64)> = start.iter().filter_map(|r| {
             (r[0]? == from as i64 && r[3]? > 0 && r[1]? != 0).then_some(((r[1]? as u64).to_string(), (side(r[2]?)?, r[4].unwrap_or(0))))
         }).collect();
@@ -172,7 +157,7 @@ pub fn board(path: &Path) -> Res<(BTreeMap<String, Line>, Vec<(State, bool)>)> {
         l.swing = l.sides.iter().map(|s| s.swing).sum::<f64>() * 100.0 / l.rounds as f64;
         l.rating = (sum / l.rounds as f64).max(0.0);
     }
-    Ok((lines, states))
+    (lines, states)
 }
 
 fn round(gear: &HashMap<String, (usize, i64)>, events: &[&Event], won: usize, lines: &mut BTreeMap<String, Line>, states: &mut Vec<(State, bool)>) {
@@ -334,7 +319,7 @@ mod tests {
         assert!(s(5, 4, false) > s(5, 5, false) && s(3, 3, true) > s(3, 3, false) && s(0, 2, false) == 0.0 && s(2, 0, false) == 1.0);
         let Ok(cs2) = steam::find_cs2("") else { return };
         for d in steam::list_demos(&steam::replays_dir(&cs2)).iter().take(2) {
-            let (lines, _) = board(d).unwrap();
+            let (lines, _) = board(&demo::whole(d).unwrap());
             let rounds: i32 = lines.values().map(|l| l.rounds).sum();
             let mean = lines.values().map(|l| l.rating * l.rounds as f64).sum::<f64>() / rounds as f64;
             let swing: f64 = lines.values().flat_map(|l| &l.sides).map(|s| s.swing).sum();
@@ -348,7 +333,7 @@ mod tests {
     #[ignore]
     fn rating_data() {
         let all: Vec<_> = steam::list_demos(&steam::replays_dir(&steam::find_cs2("").unwrap())).iter()
-            .filter_map(|d| board(d).ok().map(|b| serde_json::json!({ "demo": d.file_stem().unwrap().to_string_lossy(), "lines": b.0, "states": b.1 }))).collect();
+            .filter_map(|d| demo::whole(d).ok().map(|m| board(&m)).map(|b| serde_json::json!({ "demo": d.file_stem().unwrap().to_string_lossy(), "lines": b.0, "states": b.1 }))).collect();
         std::fs::write(std::env::var("OUT").unwrap(), serde_json::to_string(&all).unwrap()).unwrap();
     }
 }

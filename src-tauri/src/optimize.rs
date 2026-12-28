@@ -661,7 +661,10 @@ mod tests {
 
     #[test]
     fn a_program_slows_down_and_comes_back() {
-        let mut p = std::process::Command::new("ping").args(["-n", "9", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        use std::os::windows::process::CommandExt;
+        // A build running below normal would otherwise pass that priority to its child.
+        let mut p = std::process::Command::new("ping").creation_flags(NORMAL_PRIORITY_CLASS.0)
+            .args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let class = || unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap(); let c = GetPriorityClass(h); let _ = CloseHandle(h); c };
         let (pid, born) = slow(p.id(), None).unwrap();
         assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS.0);

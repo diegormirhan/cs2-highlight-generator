@@ -1,13 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
-import { ArrowDownToLine, Check, ChevronRight, Film, FolderOpen, RotateCw, Search, Star } from "lucide-react";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { ChartNoAxesColumn, Check, ChevronRight, Film, FolderOpen, RotateCw, Search, Star } from "lucide-react";
+import { type ComponentProps, Fragment, lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api, type Demo, mmss, type Settings, type Summary, time, when } from "./api";
 import { Ring } from "./Run";
 import { VideoSettings } from "./SettingsPage";
 import { Button, Day, Options, Segmented, useNotify, useTry } from "./ui";
 import { tr } from "./i18n";
 
+const MatchReport = lazy(() => import("./MatchReport").then(m => ({ default: m.MatchReport })));
+export const Report = (p: ComponentProps<typeof MatchReport>) => <Suspense fallback={<div className="empty" role="status">{tr("Loading…","Carregando…")}</div>}><MatchReport {...p} /></Suspense>;
 const summaries = new Map<string, Summary | "bad">(); // each takes ~1 s: kept while the app is open
 const downloads = new Map<string, number>(); // percent of each one going on, kept when the user looks at another page
 type Tab = "ready" | "favorites" | "history";
@@ -20,7 +22,7 @@ let asked = false; // Steam is asked once when the app opens, then by the button
 const EMPTY: Record<Tab, [string, string]> = {
   ready: [tr("No downloaded matches", "Nenhuma partida baixada"), tr("Download one of your last matches to make a video.", "Baixe uma das suas últimas partidas para gerar um vídeo.")],
   favorites: [tr("No favorites", "Nenhum favorito"), tr("Click the star of a downloaded match to keep it here.", "Clique na estrela de uma partida baixada para guardar aqui.")],
-  history: [tr("Nothing to download", "Nada para baixar"), tr("Your last matches are already in Downloaded.", "As suas últimas partidas já estão em Baixadas.")],
+  history: [tr("No other matches", "Nenhuma outra partida"), tr("All the matches the app knows are in Downloaded.", "Todas as partidas que o app conhece estão em Baixadas.")],
 };
 
 /** CS2's own picture of each map. */
@@ -31,7 +33,9 @@ export function MapTile({ map }: { map: string }) {
   return photo ? <img className="map-tile" src={photo} alt="" draggable={false} /> : <span className="map-tile" aria-hidden>{map[0]}</span>;
 }
 
-export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: Summary) => void; settings: Settings; change: (s: Partial<Settings>) => void }) {
+export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: Summary, best?: boolean) => void; settings: Settings; change: (s: Partial<Settings>) => void }) {
+  const [limit, setLimit] = useState(80);
+  const [report, setReport] = useState<Demo | null>(null);
   const [demos, setDemos] = useState<Demo[] | null>(null);
   const [problem, setProblem] = useState("");
   const [steam, setSteam] = useState({ busy: false, problem: "" });
@@ -85,18 +89,18 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
     downloads.set(d.path, 0);
     redraw((n) => n + 1);
     const done = await api.downloadDemo(d.path).finally(() => { downloads.delete(d.path); redraw((n) => n + 1); });
-    if (here.current && !downloads.size) return choose([done]);
+    if (here.current) setReport(current => current?.path === d.path ? done : current);
     notify(tr(`The match${d.info?.map ? ` on ${d.info.map}` : ""} was downloaded.`, `A partida${d.info?.map ? ` na ${d.info.map}` : ""} foi baixada.`));
     if (here.current) await load();
   });
   const pick = (d: Demo) => {
-    if (!d.ready) return void download(d);
+    if (!d.ready) return setReport(d);
     const s = summaries.get(d.path);
     choose([d], s === "bad" ? undefined : s);
   };
   const find = () => attempt(async () => {
     if (!code.trim()) return;
-    const path = await api.findByCode((demos ?? []).map((d) => d.path), code);
+    const path = await api.findByCode((demos ?? []).filter((d) => !d.path.startsWith("history-")).map((d) => d.path), code);
     const d = demos?.find((x) => x.path === path);
     if (d) pick(d);
     else notify({ text: tr("That match is not on the list. Refresh the list, or download it in CS2 under Watch > Your Matches.", "Essa partida não está na lista. Atualize a lista ou baixe-a no CS2 em Assistir > Suas partidas."), kind: "error" });
@@ -115,6 +119,9 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
   const chosen = (demos ?? []).filter((d) => d.ready && choosing?.includes(d.path)).sort((a, b) => a.date - b.date);
   const mark = (path: string) => setPicked((p) => p && (p.includes(path) ? p.filter((x) => x !== path) : [...p, path]));
 
+  if (report) return <Report key={report.path} demo={report} close={() => setReport(null)}
+    download={() => download(report)} percent={downloads.get(report.path)}
+    highlights={() => choose([report], undefined, true)} />;
   return (
     <div className={`page ${choosing ? "choosing" : ""}`}>
       <header className="page-head">
@@ -155,7 +162,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
       )}
       {!!shown.length && (
         <div className="list">
-          {shown.map((d, n) => {
+          {(tab === "history" ? shown.slice(0, limit) : shown).map((d, n) => {
             const s = summaries.get(d.path), bad = s === "bad";
             const info = typeof s === "object" ? s : undefined, i = d.info;
             const map = info?.map || i?.map, percent = downloads.get(d.path);
@@ -176,12 +183,13 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
                 {i ? <span className="score" title={tr("Your team : opponents", "Seu time : adversário")}>{i.score.join(" : ")}</span>
                   : info && <span className="score" title={tr("CT : T", "CT : TR")}>{info.score.replace(" x ", " : ")}</span>}
                 <span className="length">{i || info ? mmss(i?.seconds ?? info!.duration) : ""}</span>
-                <span className="match-end">
+                <span className="match-end" style={choosing ? undefined : { minWidth: d.ready ? 100 : 150 }}>
                   {choosing ? null : d.ready ? <ChevronRight size={16} className="chevron" aria-hidden />
-                    : percent === undefined ? <span className="get"><ArrowDownToLine size={15} aria-hidden />{tr("Download", "Baixar")}</span>
+                    : percent === undefined ? <span className="get"><ChartNoAxesColumn size={15} aria-hidden />{d.can_download ? tr("Report & download", "Painel e download") : tr("Report only", "Só painel")}</span>
                     : <span className="getting"><Ring value={percent / 100} size={20} width={3} />{percent}%</span>}
                 </span>
               </button>
+              {d.ready && !choosing && <button type="button" className="star" style={{ right: 78 }} disabled={bad} title={tr("Match report", "Painel da partida")} aria-label={tr("Match report", "Painel da partida") + " · " + (map ?? d.name)} onClick={() => setReport(d)}><ChartNoAxesColumn size={17}/></button>}
               {d.ready && !choosing && (
                 <button type="button" className="star" aria-pressed={favorite(d)} aria-label={tr(`Favorite: ${map ?? d.name}, ${when(d.date)}`, `Favorita: ${map ?? d.name}, ${when(d.date)}`)} title={favorite(d) ? tr("Remove from favorites", "Tirar dos favoritos") : tr("Add to favorites", "Favoritar")} onClick={() => star(d)}>
                   <Star size={17} aria-hidden />
@@ -193,6 +201,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
           })}
         </div>
       )}
+      {tab === "history" && shown.length > limit && <Button className="more" onClick={() => setLimit(limit + 80)}>{tr("Show older matches", "Mostrar partidas anteriores")}</Button>}
       {choosing && (
         <footer className="generate">
           <div>

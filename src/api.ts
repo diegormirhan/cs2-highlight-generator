@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { locale, tr } from "./i18n";
 
+export const keyName = (key: string) => key.replace(/Key|Digit/, "").replaceAll("+", " + ");
+
 export type Settings = {
   sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; play_length: "cuts" | "uncut" | "full_round"; include_victims: boolean;
   match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
@@ -10,7 +12,7 @@ export type Settings = {
   chosen?: Record<number, Big | null>;
   /** The rounds of each Short of this video, instead of the best ones; never saved. */
   short_rounds?: number[][]; auto_effects: boolean; death_screens: number; camera_paths: number; freezes: number; dives: number; travels: number; dollies: number; xrays: number; orbits: number; bullets: number; angles: number;
-  enemy_replays: number; splits: number; bars: boolean; variety_memory: number; shake: boolean; feed: boolean; tall: number; clutch_style: string;
+  enemy_replays: number; splits: number; bars: boolean; shake: boolean; feed: boolean; clutch_style: string;
   intro: boolean; slowmo: boolean; shorts: number; music: string; width: number; height: number; stretched: boolean; blur: boolean; focus: boolean; sky: string; filter: string; weather: string; saturation: number; fps: number; bitrate: string;
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
@@ -63,7 +65,7 @@ export type Dashboard = {
 };
 export type Reach = { state: "off" | "pending" } | { state: "ready"; totals: Record<string, [number, number]>; days: number };
 /** A video on its way to YouTube, or the last one. "thumbnail": the video is there already. `problem` with "done": why it has no thumbnail. */
-export type Upload = { video: string; state: "" | "sending" | "thumbnail" | "done" | "error"; percent: number; id: string; problem: string };
+export type Upload = { video: string; state: "" | "sending" | "thumbnail" | "done" | "error"; percent: number; id: string; problem: string; publish_at?: string | null };
 export type Clip = { path: string; map: string; label: string; date: number };
 export type ClipData = {
   list: Clip[]; folder: string;
@@ -73,7 +75,7 @@ export type ClipData = {
   };
 };
 export type Demo = {
-  path: string; name: string; date: number; ready: boolean;
+  path: string; name: string; date: number; ready: boolean; can_download?: boolean;
   info: Past | null;
   /** Maps of the matches downloaded in the same minute that are in a video; "*": this one is. */
   used: string[];
@@ -85,7 +87,8 @@ export type Moment = { match: number; round: number; badge: string; kills: Kill[
 export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
 /** A round of the video, in its place. `big`: its effect; `can`: the ones it takes. */
 export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
-export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
+export type KillGap = { round: number; match: number; span: number; cut: number; before: number };
+export type Preview = { player: string; map: string; stats: string; moments: Moment[]; gaps: KillGap[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
 /** A round Shorts can be made of, and the seconds it takes there. */
 export type Choice = { id: number; match: number; map: string; round: number; badge: string; kills: string[]; seconds: number };
 /** A program the app needs. `bundled`: comes with the app, which cannot download it. */
@@ -96,7 +99,7 @@ export type Download = { id: number; title: string; format: string; state: "wait
 export type Outcome = { folder: string; videos: string[]; script: string | null; failed: string[] };
 export type Entry = {
   video: string; title: string; description: string; tags: string[]; thumbnail: string; saved: string;
-  published: boolean; youtube_id?: string; hidden: boolean; auto: boolean;
+  published: boolean; youtube_id?: string; publish_at?: string | null; hidden: boolean; auto: boolean;
 };
 export type Skin = { paint: number; name: string; en: string; rarity: string; wear: number; image: string };
 export type Item = { def: number; kind: "gun" | "knife" | "gloves"; group: string; name: string; image: string; skins: Skin[] };
@@ -172,12 +175,13 @@ export const api = {
   youtubeKeys: (id: string, secret: string) => invoke<void>("youtube_keys", { id, secret }),
   youtubeSignIn: () => invoke<void>("youtube_sign_in"),
   youtubeSignOut: () => invoke<void>("youtube_sign_out"),
-  publish: (entry: Entry, privacy: string, kids: boolean) => invoke<void>("publish", { entry, privacy, kids }),
+  publish: (entry: Entry, privacy: string, kids: boolean, publishAt: string | null) => invoke<void>("publish", { entry, privacy, kids, publishAt }),
   stopPublishing: () => invoke<void>("stop_publishing"),
   studio: (channel: string, video: string, days: number, page: string) => invoke<{ login?: boolean; hours?: string; impressions?: string; ctr?: string; days?: number; comments?: Dashboard["comments"] } | null>("youtube_studio", { channel, video, days, page }),
   dashboard: (days: number, video: string) => invoke<Dashboard>("youtube_dashboard", { days, video }),
   reach: (days: number, enable = false) => invoke<Reach>("youtube_reach", { days, enable }),
   visit: (video: string, studio = false) => invoke<void>("youtube_visit", { video, studio }),
+  editSchedule: (video: string) => invoke<void>("youtube_visit", { video, studio: true, edit: true }),
   syncYoutubeUploads: () => invoke<[number, number]>("sync_youtube_uploads"),
   openPublished: () => invoke<void>("open_published"),
   openMusic: (page: string, area: Area) => invoke<void>("open_music", { page, area }),

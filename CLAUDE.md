@@ -69,7 +69,8 @@ src-tauri/src/         engine
   win.rs     processes on a hidden desktop
   skins.rs   skins: reads the files of CS2 (pak01) and writes DemoTools2.cfg
   post.rs    FFmpeg: intro, slow motion, music, text, transitions, volume, final video and Short
-  card.rs    transparent animated titles for clutches (Duel, Radar, Impact) and freeze frames
+  card.rs    the words over the last kill, "2K" and "ACE": the serif of the opening, frame by frame, in a transparent video
+  clutch.rs  the title "1x3" and its styles, which change the picture of the game itself
   cine.rs    camera path: from in front of the victim to my eyes, as a HLAE campath
   cams.rs    cameras of the other big effects (dive, travelling, dolly zoom, x-ray, orbit, bullet, other angle), only through space the demo or the map proves free
   walls.rs   the walls of a map, read from the installed CS2 (`world_physics` in its .vpk), and the way of the dive through what is empty
@@ -84,7 +85,7 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
+Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `coach.rs` (the tips of a match and the Analysis tab), `report.rs` (page of a match), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
 `discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
@@ -95,7 +96,7 @@ Everything is in `%APPDATA%\CS2HighlightGenerator`, created the first time the a
 |---|---|
 | `settings.json` | Settings. A bad key goes back to its default without losing the others (`Settings::parse`). |
 | `videos_salvos.json` | List of videos with title, description and tags. |
-| `partidas_<steamid>.json`, `historico\`, `stats\` | History and numbers of the matches. |
+| `partidas_<steamid>.json`, `historico\`, `stats\`, `reports\`, `coach\` | History and numbers of the matches; `reports\` has the page of each one, as packed JSON, and `coach\` what the tips come from. |
 | `efeitos_usados.json` | The effects of the last videos and Shorts, for the next one to differ. |
 | `youtube_keys`, `youtube_account` | The keys of the person's project in Google Cloud and the sign-in that publishes on YouTube, encrypted by Windows for this user of this PC. |
 | `clips\`, `app.log` | Clips still to be saved and the log. |
@@ -132,16 +133,27 @@ with your name and the numbers on top until the first kill; there is no text on 
 music, it opens the video). The last kill of a 4K, ACE or clutch is in slow motion.
 A clutch counts as won only if I killed everybody who was left (`Round::finished`): with an enemy alive when the bomb explodes, it is a round like the others.
 A won clutch stays together except for long gaps in Cuts mode. A manual choice can add the victims' views.
-Up to 6 s before the first kill of the clutch, the game darkens in slow motion for 1.7 s. The 1xN title stays above the crosshair
-in landscape and portrait. The match page selects `clutch_style` (`duel` by default, `radar`, or `impact`).
+Up to 6 s before the first kill of the clutch, the game darkens in slow motion for 1.7 s. The title (`clutch.rs`) stays behind the weapon and has no sound of its own. Its styles move the picture of the game too, so
+`post::Stretch` reads those frames of the clip alone, `clutch::play` changes them and the video takes them back in the same places. `clutch_style` selects one of eleven styles. Plasma has cyan, violet and amber variants. `auto` and unknown ids rotate through `STYLES` starting at `History::titles`.
+Only `street` needs the camera and floor. `Studio::save` reads local demo ticks for that title and maps them to the time in the edit. `clutch/street.rs` uses a fixed view if the demo or map is missing, the player faces a very close wall, or a flying camera opens the clip.
+The cut stays on the beat. `transitions::choose` considers how much time the surrounding kills leave, the motion and light of both scenes and the previous transition. Scope is available in the preview test only.
+The match page shows a preview of each before the video is made (`ClutchTitle.tsx`). A new style is a function from (picture, matte, seconds) to picture in `clutch.rs`, a line in its `STYLES` and its name and preview there.
+The weapon is cut out with HLAE's `viewModelMatte`, recorded only in the slow moments (`gun_matte`, a `.wet` beside the clip); a clip without it has the text over the weapon.
 Full Round keeps 1.5 s after a winning shot at round end, subject to the demo's final frames.
+If the round goes on after I die, Full Round can switch once to a living teammate. Recording a whole match does this
+only with `match_spectate_when_dead` on. `demo.rs` prefers one who survived
+the round. Otherwise `outlives` takes the last to die, only if they lived more than 3 s longer than me.
+`plan.rs` sets the switch at `goes_on` (22 ticks after death with the HUD, 2 s without it). With the HUD, `_mate`
+keeps a clip with the switch separate from one recorded before this change.
 A lone kill takes up to 4 s. A victim gets 2 s before the kill (up to 2.5 s with music) and 22 ticks after it to avoid a spectator switch.
-The transition can hold the last frame. The closing fade leaves at least 400 ms after the final hit. The number of kills
+The transition can hold the last frame. The closing fade starts 0.7 s after the final hit at the earliest. The number of kills
 (title, intro, thumbnail) is the one of the whole match; only the Short of one round has the name of the play. **Order** (`order`): `auto` puts the best round on the main drop, the second at the end, and lets the music choose the
 place of the others; `match` follows the match; `best_last` opens with the second and ends with the best.
 
-**Big effects** (`effects.rs`): by default the app chooses them (`auto_effects`, `effects::fill`): at least 4 of each 5 rounds get one, always the ones with 3 kills or more
-or a clutch, and as many different kinds as the rounds take, never the same twice in a row; only single kills and simple rounds stay without. `real_cover` measures it with the local demos.
+**Big effects** (`effects.rs`): by default the app chooses them (`auto_effects`, `effects::fill`). It aims for at least 4 of each 5 rounds,
+giving priority to 3 kills or more and clutches. It uses as many different kinds as the rounds take. Two adjacent rounds cannot
+get the same one, but a round without an effect can separate two of a kind. Some lone kills have no suitable camera.
+`real_cover` checks the target against how many rounds can take an effect in each local demo.
 Turned off, each kind has its count: the victims' views (`death_screens`, 2), the camera path (`camera_paths`, 2) and the freeze frame (`freezes`, 0), each in as many
 rounds as asked. One for each round at most, a round free between two of them, never the same kind twice in a row, spread over the video. What does not fit
 is left out and the page of the match says so. In the camera path (`cine.rs`) a camera stays in front of the victim, close, for about 1 s, until shortly before the first kill,
@@ -159,13 +171,16 @@ Nine more start at 0, under **More cameras** (`effects::Big`, in the order that 
 `cine::free` tells whether a round suits a camera (not while I am flashed: the white screen covers it too); a kind that none suits is left out and named in the notice. `pick` adds one effect at a time while they fit: trying every
 combination of 12 kinds would take forever. The name of a clip ends in its camera (`_cena`, `_dive`, `_orbit`…, `Big::tag`), so one is never taken for another. The replays are in `replay\`.
 The script for OBS leaves the free cameras out.
-Which kind comes first, where and the strength of each zoom change from the last videos (`variety_memory`), without chance: the page shows what the video will have.
+Only for a camera chosen by hand, if the usual path does not fit, `cams::requested` tries a shorter one.
+Except for the bullet, `compact` checks both sides along the whole shot and takes the one with more room at its tightest point.
+It gives up if even that side has less than 40 units from the eyes (`BODY_ROOM`). This check does not change which effects the app picks.
+Which kind comes first, where and the strength of each zoom change from the last three videos, without chance: the page shows what the video will have.
 There the rounds can be dragged to another order, for that video only (`order` = `custom`).
 
 **Small effects**, off at first: camera shake (AWP, Deagle, grenades) and the black bars of cinema while a camera flies into my eyes (`bars`, not in the Shorts). My kills stay in the kill feed until the round is over (`feed`, on at first: `mirv_deathmsg lifetimeMod`), through its cuts too: a clip that starts after some of them has them sent again (`extra.rs`) and `_feed` in its name.
 
 **Shorts:** any round of the video, and never music: only the sound of the game and of the effects, so no song in the description. By default the best rounds are dealt to as many Shorts as asked (`shorts`),
-each until it has a minute, up to 90 s. In **Choose…** the person says which rounds go and which ones share a Short (`short_rounds`, for that video only), with no limit of rounds nor of length. The game is 1500 of the 1920 tall (`tall`), the kill feed goes across the top from the first kill, and the last one brings
+each until it has a minute, up to 90 s. In **Choose…** the person says which rounds go and which ones share a Short (`short_rounds`, for that video only), with no limit of rounds nor of length. The game is 1500 pixels of the 1920-pixel frame, the kill feed goes across the top from the first kill, and the last one brings
 "2K", "3K", "4K" or "ACE"; a lone kill has no text. CS2 records a little more of these rounds, as the cut for the song may be too short for the text. The rounds take turns between the camera path and the other cameras into my eyes that are on, recorded again for them if needed; with only one, the freeze frame comes in between.
 
 **Impact rounds:** each round gets a score: how many kills and how fast, clutch, how much they changed the chance of
@@ -239,12 +254,36 @@ the app's sound and the microphone are mixed only when saving. The button or the
 window does not count) to `Replays`, inside the videos folder. The name of the file has the app and the length, and it is how the app knows its own;
 none is deleted by itself. Each shortcut is registered alone: never `unregister_all`.
 
+**Match report** (`MatchReport.tsx`): `match_report` takes the path of the demo when it is ready, otherwise the date of the match.
+The overview shows the score, duels, weapons and hits. A tip can open the round 3 s before the play.
+**Rounds & replay** (`RoundReplay.tsx`) draws the players from above, from the positions in the report, without opening CS2.
+The teams, events, bomb clock and chance of winning follow the same time as the map. Drag the timeline, play at 1×, 2× or 4×,
+or click an event to play from 2 s before it.
+
 **Stats:** a single page, with filters of mode, map and period, over all the Premier and Competitive matches of the account. They come from CS2's personal data page on
 Steam, read in a window of the app after you sign in on it (`history.rs` and `history.js`), and are kept in `partidas_<steamid>.json`.
 **Look for new matches** also asks Valve's match service (`matches.rs`), which has the last 8 before that page does, and the Premier rating; it needs CS2 closed. The two agree on the date to the second. The weapons table uses the numbers Steam keeps of the account since CS:GO (`Steam\appcache\stats`).
 The other views come from the downloaded demos, counted on the PC itself and checked against Valve's
 score. The result of each match is in `%APPDATA%\CS2HighlightGenerator\stats` and stays valid after the demo is deleted.
 Rating 3.0 (`rating.rs`) follows what HLTV explains, with the weights measured by the [cs2-stats](https://github.com/SamGu-NRX/cs2-stats) project (GPL-3.0). Without a demo, it is estimated from the score.
+
+**Page of a match** (`report.rs`, command `match_report`): the scoreboard of the ten, each round (economy, win chance, kills, where everybody walked), duels, weapons and grenades.
+`demo::whole` reads the demo once for this page, the Stats tab and the rating, so counting a match for one of them (`stats::add`) keeps the others too. `reports\` has the result, with the version of the count in the name of the file:
+the page still works after the demo is deleted, and a new version counts again only the demos that are here. The K, D, A and HS of the ten are the ones Valve shows, checked in 22 demos (`real_reports`); the ADR is up to 2 below,
+as the events of the demo lose the fraction of each hit. A round given up in the freeze time was not played, and is not listed. A demo cut before its end (no names in it, or fewer rounds than Valve's score) is refused, and the report kept before stays.
+A clutch is won only by killing everybody left, as in the video: one that the bomb won is a round like the others, here and in the Stats tab. Without a demo, the scoreboard comes from Valve's match service (no names) and Steam's page (names, no multikills);
+what they do not say is `null`, never zero. The radar and its scale come from the installed CS2, and only the main floor is shown.
+
+**Tips and Analysis** (`coach.rs`, command `coach`): what I did wrong and what to improve, by measured rules, with no AI service. Each measure is counted for the ten, as the others are who I am compared with;
+`stats::add` keeps the counting in `coach\<steamid>\`, and the tips are made from it in the language of now. Who sees whom is ours: from the eyes to six points of the body, against the walls (`walls::Sight`), the smokes and the flashes.
+Only the measures that go along with the rating of the ten in each match can become tips (`KINDS`, measured by `real_measures`): the others are only shown. A tip costs what its deaths took from the chance of winning the round, less
+what a teammate took back, and a death feeds only one tip. At most 3 to fix, the dearest first, and 2 to keep; never from few events. Something is to fix only when it is 2 standard errors (`SURE`) worse than the middle one of the others, or than my usual (the middle one of my last 15 matches) and not as good as them either:
+with 1, two of each three were luck. Most matches have none, and it is right; the best quarter of the others is only a goal in the text. The shots of a burst count as one in that error (`Tally::apart`). `real_luck` draws my matches again with the same skill in all of them and tells how many tips luck alone gives: run it after any change of the rules.
+The plays of a tip leave out what was no mistake: a teammate not avenged while I hit or killed someone or died, a lead with no time to wait, a long burst up close, a duel without a gun in hand or with the crosshair already there.
+A count without the walls of the map says so (`Facts::unread`) and is done again once they can be read; a damaged one too.
+The chance is the formula of `rating.rs`. Logistic regressions and small trees with health, time and bomb were tried on 439 rounds, each match tested by what the others taught: log loss of 0.501 at best against 0.507, better in 15 of 22 matches. Too little to change it; try again with more demos.
+
+Aim and Duels compare the player with the others in each of the last 15 matches. Each score needs five usable matches. `coach::scores` resamples matches as a whole for the 90% interval. The percentiles are local estimates. Their weights were calibrated on 22 matches.
 
 **Compilation of several matches:** in Matches > Downloaded, **Select several** joins the best plays in a single video. Inside, the
 matches become one (`demo::join`: rounds and ticks of each one shifted). The clips stay in the folder of their match and serve any video.
@@ -292,6 +331,7 @@ Left out on purpose: priority of CS2, registry, services, shader cache and Prefe
 dark. The `target` of Vite has to be `chrome123` or newer; below that the colors are rewritten and the player gets dark text, only in the built app.
 **Appearance** (Settings, `paint` in `main.tsx`): `accent` is the color of the app, one of `ACCENTS` (`ui.tsx`), with what each one changes in `styles.css` by `data-accent`; every text keeps a contrast of 4.5 or more, so measure a new one.
 `less_motion` stops the animations of CSS and of Motion (`MotionGlobalConfig`).
+A window taller than wide (`orientation: portrait`, a monitor on its side) puts the sections in a narrow column, and in Nades the video and the list go under the map.
 `zoom` is the size of everything, in percent (`ZOOMS`), by the zoom of WebView2 itself; Ctrl +, Ctrl − and Ctrl 0 change the same setting. Under 940 x 620 the page is cut, so the smallest size of the window grows
 along (`make_room` in `lib.rs`). A place of the page that goes to the engine has to be in pixels of the screen: times `devicePixelRatio`, as in `Songs.tsx`.
 The design is one, with the floating sidebar and the round shapes of Liquid Glass, whether it is on or not: `html.liquid` only changes the material, never a shape or a size.
@@ -329,6 +369,43 @@ A Short has the same styles in 9:16 (1080x1920), drawn when its page opens: `TAL
 They are its own (`short_2-thumb_01_…`), while the videos of a run share theirs (`thumb_01_…`), and leave with it. The bottom stays free of text that matters: the sites write over it.
 The styles follow the CS2 highlights channels. The colors can be changed in any video. The round of the background, only while the app is not closed
 after the recording.
+
+### Scheduling a YouTube upload
+
+`Publish.tsx` takes the Windows local date and time and sends UTC to `youtube.rs`.
+Schedule uploads the file immediately as private with `status.publishAt`. YouTube
+publishes it later, even with the app closed. Reject a past time in the form
+and check again before creating the upload. An elapsed date could publish immediately.
+For a scheduled upload, `upload` checks the UTC deadline (`due`) before sending or resuming.
+It keeps 10 s in hand and sets curl's `max-time` to the time left. If the file cannot finish in time,
+stop sending and ask for a later time.
+After YouTube accepts it, `library.rs` keeps the video ID and UTC `publish_at` in
+`%APPDATA%\CS2HighlightGenerator\videos_salvos.json`. Videos shows the time in
+the local zone. Changes made separately in Studio are not synced.
+Use simulated requests and dates crossing midnight for tests. Never publish a test video.
+
+### Nades
+
+`Nades.tsx` loads the public CSNADES.gg sitemap and a map at a time through
+`nades.rs`. The cache lives in `%APPDATA%\CS2HighlightGenerator\nades` (or under
+`CS2HL_DATA` in an isolated run). Keep the sitemap, group JSON and
+positions for personal use only. Never include site content in Git,
+installers, test fixtures or release assets. Use invented data for tests.
+
+The tab opens on a card for each map. A map shows its radar with a dot where each lineup lands (`throwTo`, thousandths of the
+site's own radar picture, which has another crop than the one of CS2): orange for T, blue for CT, both for either, with the kind drawn
+in it. Lineups less than `NEAR` apart share a dot; clicking it shows where each is thrown from. `nade_radars` keeps only the address of the
+picture of each floor. Community lineups have no place: they are only in the list.
+
+Selecting a lineup streams HQ WebM with MP4 fallback from assets.csnades.gg in
+the app's video element. Never embed a site, mirror media or store MP4s.
+Cache only catalog and practice metadata. Copy numeric setpos and setang
+commands without executing them. For a community lineup, request the public
+community JSON on selection. Play its YouTube IDs in the official embedded
+player, respecting start and end times. Never embed the CSNADES page.
+Keep a manual source link available when a clip cannot play.
+Serialize requests, pause between them,
+and stop on denial or a challenge. Favorites and the last map live in localStorage.
 
 ## Inside
 

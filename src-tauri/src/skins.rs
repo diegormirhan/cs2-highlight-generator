@@ -12,6 +12,29 @@ use std::sync::{Arc, Mutex};
 pub type Picks = BTreeMap<String, String>;
 
 const IMAGES: &str = "panorama/images/econ/";
+const RADARS: &str = "panorama/images/overheadmaps/";
+
+/// A map seen from above: the pixel of a place is ((X - x) / scale, (y - Y) / scale), in 1024 x 1024.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Radar {
+    image: String,
+    x: f64,
+    y: f64,
+    scale: f64,
+    lower: Option<(String, f64)>, // the picture of the floor below, with the same transform, and the height where it ends
+}
+
+fn radar(pak: &Pak, map: &str) -> Option<Radar> {
+    let file = pak.files.keys().filter_map(|f| f.strip_prefix("resource/overviews/")?.strip_suffix(".txt"))
+        .find(|f| crate::plan::map_name(f) == map && pak.files.contains_key(&format!("{RADARS}{f}_radar_psd.vtex_c")))?;
+    let b = pak.read(&format!("resource/overviews/{file}.txt")).ok()?;
+    let text = String::from_utf8_lossy(&b);
+    let root = Node::parse(&text);
+    let number = |key: &str| root.kids.first()?.1.get(key)?.text.trim().parse::<f64>().ok();
+    Some(Radar { image: format!("http://skin.localhost/radar/{file}"), x: number("pos_x")?, y: number("pos_y")?, scale: number("scale")?,
+        lower: root.kids.first()?.1.get("verticalsections").and_then(|v| v.get("lower")?.get("AltitudeMax")?.text.trim().parse().ok())
+            .filter(|_| pak.files.contains_key(&format!("{RADARS}{file}_lower_radar_psd.vtex_c"))).map(|top| (format!("http://skin.localhost/radar/{file}_lower"), top)) })
+}
 
 #[derive(Serialize)]
 pub struct Skin {
@@ -338,9 +361,15 @@ impl Skins {
         serde_json::to_value(&self.open()?.1).map_err(err)
     }
 
+    /// The map seen from above. `map`: its name as the app shows it. None: CS2 has no picture of it.
+    pub fn radar(&self, map: &str) -> Res<Option<Radar>> {
+        Ok(radar(&self.open()?.0, map))
+    }
+
     pub fn image(&self, path: &str) -> Res<Vec<u8>> {
         let game = self.open()?;
-        png(&game.0.read(&format!("{IMAGES}{path}.vtex_c"))?).ok_or_else(|| t!("Could not understand the image {path}.", "Não entendi a imagem {path}."))
+        let file = path.strip_prefix("radar/").map_or_else(|| format!("{IMAGES}{path}.vtex_c"), |m| format!("{RADARS}{m}_radar_psd.vtex_c"));
+        png(&game.0.read(&file)?).ok_or_else(|| t!("Could not understand the image {path}.", "Não entendi a imagem {path}."))
     }
 }
 
@@ -407,6 +436,13 @@ mod tests {
         let skin = ak.skins.iter().find(|s| s.paint == 675).unwrap();
         assert_eq!((ak.name.as_str(), ak.group.as_str(), skin.en.as_str()), ("AK-47", "rifle", "The Empress"));
         assert!(png(&pak.read(&format!("{IMAGES}{}.vtex_c", skin.image)).unwrap()).is_some());
+        for map in ["Mirage", "Dust2", "Inferno", "Nuke", "Ancient", "Anubis", "Overpass", "Train", "Vertigo", "Cache", "Office"] {
+            let r = radar(&pak, map).unwrap();
+            let file = r.image.rsplit('/').next().unwrap();
+            let (w, h, _) = decode(&pak.read(&format!("{RADARS}{file}_radar_psd.vtex_c")).unwrap()).unwrap();
+            assert!((w, h) == (1024, 1024) && (1.0..15.0).contains(&r.scale) && r.x < 0.0 && r.y > 0.0, "{map} {r:?}");
+        }
+        assert!(radar(&pak, "Some Workshop Map").is_none());
         for (kind, n) in [("gun", 33), ("knife", 19), ("gloves", 7)] {
             let all: Vec<_> = c.items.iter().filter(|i| i.kind == kind).collect();
             eprintln!("{kind}: {:?}", all.iter().map(|i| (&i.name, i.def, i.skins.len())).collect::<Vec<_>>());

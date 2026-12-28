@@ -202,7 +202,7 @@ pub fn pick(wanted: &[(Big, usize)], can: &[Vec<Big>], past: &[Used]) -> Used {
     while (0..kinds.len()).rev().fold(false, |more, i| add(i) || more) {}
     if counts.iter().all(|n| *n == 0) { return vec![] }
     let shifts: &[i32] = if past.is_empty() { &[0] } else { &[0, 1, -1] };
-    ways(of(&counts), &orders, can, shifts).min_by_key(|w| (likeness(&w.1, past), w.0)).map(|w| w.1).unwrap_or_default() // the first of the best ones
+    ways(of(&counts), &orders, can, shifts).min_by_key(|w| (past.contains(&w.1), likeness(&w.1, past), w.0)).map(|w| w.1).unwrap_or_default()
 }
 
 /// How many of `n` rounds get an effect when the app chooses: four of each five.
@@ -238,6 +238,19 @@ pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used], fixed: &Used) -> 
         out.extend(best.map(|b| (b, at)));
     }
     out.sort_by_key(|x| x.1);
+    // The cheapest combination can still be identical to a recent video.
+    if past.contains(&out) {
+        for i in 0..out.len() {
+            let (old, at) = out[i];
+            if chosen(&at) { continue }
+            for &b in &can[at] {
+                if out.iter().any(|x| x.0 == b && x.1.abs_diff(at) == 1) { continue }
+                out[i].0 = b;
+                if !past.contains(&out) { return out }
+            }
+            out[i].0 = old;
+        }
+    }
     out
 }
 
@@ -246,6 +259,7 @@ pub fn fill(can: &[Vec<Big>], weight: &[usize], past: &[Used], fixed: &Used) -> 
 #[serde(default)]
 pub struct History {
     pub made: u32, // videos and Shorts so far: the small effects change with it
+    pub titles: u32, // "1x3" so far: their styles take turns
     pub videos: Vec<Used>,
     pub shorts: Vec<Used>,
 }
@@ -253,16 +267,21 @@ pub struct History {
 const FILE: &str = "efeitos_usados.json";
 
 impl History {
-    /// As much as the settings look back at; nothing with the variation off.
-    pub fn load(s: &Settings) -> Self {
+    pub fn load() -> Self {
+        Self::recent(3)
+    }
+
+    fn recent(limit: usize) -> Self {
         let mut h: Self = std::fs::read_to_string(app_dir().join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        for list in [&mut h.videos, &mut h.shorts] { list.drain(..list.len().saturating_sub(s.variety_memory)); }
+        for list in [&mut h.videos, &mut h.shorts] { list.drain(..list.len().saturating_sub(limit)); }
         h
     }
 
-    pub fn add(short: bool, used: &Used) -> Res<()> {
-        let mut h = Self::load(&Settings { variety_memory: 10, ..Default::default() });
+    /// `titles`: how many "1x3" the video has.
+    pub fn add(short: bool, used: &Used, titles: u32) -> Res<()> {
+        let mut h = Self::recent(10);
         h.made = h.made.wrapping_add(1);
+        h.titles = h.titles.wrapping_add(titles);
         let list = if short { &mut h.shorts } else { &mut h.videos };
         list.push(used.clone());
         list.drain(..list.len().saturating_sub(10));
@@ -346,6 +365,14 @@ mod tests {
         assert!(ALL.iter().filter(|b| count(&got, **b) > 0).count() >= 6, "{got:?}");
         assert_ne!(fill(&can, &weight, &[got.clone()], &vec![]), got); // the next video differs
         assert!(fill(&[], &[], &[], &vec![]).is_empty() && fill(&[vec![Path]], &[1], &[], &vec![]).len() == 1);
+    }
+
+    #[test]
+    fn avoid_all_three_recent_recipes_unless_manually_chosen() {
+        let past = [vec![(Path, 0)], vec![(Death, 0)], vec![(Orbit, 0)]];
+        let can = [vec![Path, Death, Orbit, Freeze]];
+        assert_eq!(fill(&can, &[4], &past, &vec![]), [(Freeze, 0)]);
+        assert_eq!(fill(&can, &[4], &past, &past[0]), past[0]);
     }
 
     #[test]
