@@ -7,7 +7,9 @@ $out = "dist\CS2 Highlights"
 $version = (Select-String '^version = "(.+)"' src-tauri\Cargo.toml | Select-Object -First 1).Matches[0].Groups[1].Value
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "src-tauri\target" }
 
-if (-not $Ffmpeg) { $Ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source }
+if (-not $Ffmpeg) { $Ffmpeg = & "$PSScriptRoot\bundled-ffmpeg.ps1" -Target $target }
+$Ffmpeg = (Resolve-Path -LiteralPath $Ffmpeg).Path
+$env:PATH = "$(Split-Path -Parent $Ffmpeg);$env:PATH"
 if (-not (Test-Path tools\hlae\HLAE.exe)) {
     throw "HLAE not found: extract hlae_<version>.zip (github.com/advancedfx/advancedfx/releases) to tools\hlae"
 }
