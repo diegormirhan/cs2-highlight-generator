@@ -644,66 +644,11 @@ fn glass(handle: AppHandle, on: bool, dark: bool) -> Res<bool> {
     Ok(glass::set(handle, window, on, dark))
 }
 
-static ZOOM: AtomicU32 = AtomicU32::new(100); // of the page, in percent
-// A move to another monitor can change the available space even at the same zoom.
-static ROOM: Mutex<Option<(u32, f64, i32, i32, u32, u32)>> = Mutex::new(None);
-
-/// Makes everything in the page larger or smaller.
+/// The WebView owns the page zoom. Windows owns the window bounds, including
+/// snapped layouts and per-monitor DPI changes.
 #[tauri::command]
 fn zoom(page: tauri::Webview, percent: u32) -> Res<()> {
-    page.set_zoom(f64::from(percent) / 100.0).map_err(err)?;
-    ZOOM.store(percent, Relaxed);
-    make_room(&page.window()).map_err(err)
-}
-
-fn fit_axis(origin: i32, available: u32, pos: i32, size: u32, minimum: u32) -> (i32, u32) {
-    let size = size.max(minimum).min(available);
-    (pos.clamp(origin, origin + (available - size) as i32), size)
-}
-
-#[test]
-fn portrait_monitor_fits_even_left_of_primary() {
-    assert_eq!(fit_axis(-1080, 1080, -1175, 1175, 940), (-1080, 1080));
-    assert_eq!(fit_axis(0, 1080, 64, 940, 1175), (0, 1080));
-    assert_eq!(fit_axis(40, 1040, 101, 940, 752), (101, 940));
-}
-
-fn make_room(window: &tauri::Window) -> tauri::Result<()> {
-    if window.is_maximized()? || window.is_minimized()? || window.is_fullscreen()? {
-        *ROOM.lock().unwrap() = None;
-        return Ok(());
-    }
-    let Some(monitor) = window.current_monitor()? else { return Ok(()) };
-    let area = monitor.work_area();
-    let (w, h) = (area.size.width, area.size.height);
-    let (x, y) = (area.position.x, area.position.y);
-    let scale = monitor.scale_factor();
-    let zoom = ZOOM.load(Relaxed);
-    let key = (zoom, scale, x, y, w, h);
-    {
-        let mut room = ROOM.lock().unwrap();
-        if *room == Some(key) { return Ok(()) }
-        *room = Some(key); // set_size sends another resize event
-    }
-    let by = scale * f64::from(zoom) / 100.;
-    let min_w = ((if h > w { 752. } else { 940. }) * by).round() as u32;
-    let min_h = (620. * by).round() as u32;
-    let pos = window.outer_position()?;
-    let size = window.inner_size()?;
-    // SetWindowPos moves the outer frame. Tauri sizes the client area inside it.
-    let outer = window.outer_size()?;
-    let w = w.saturating_sub(outer.width.saturating_sub(size.width));
-    let h = h.saturating_sub(outer.height.saturating_sub(size.height));
-    let (left, width) = fit_axis(x, w, pos.x, size.width, min_w);
-    let (top, height) = fit_axis(y, h, pos.y, size.height, min_h);
-    window.set_min_size(Some(tauri::PhysicalSize::new(w.min(min_w), h.min(min_h))))?;
-    if (width, height) != (size.width, size.height) {
-        window.set_size(tauri::PhysicalSize::new(width, height))?;
-    }
-    if (left, top) != (pos.x, pos.y) {
-        window.set_position(tauri::PhysicalPosition::new(left, top))?;
-    }
-    Ok(())
+    page.set_zoom(f64::from(percent) / 100.0).map_err(err)
 }
 
 /// Opens Explorer with the file selected.
@@ -972,7 +917,6 @@ pub fn main() {
         .manage(downloads::Downloads::default())
         .manage(youtube::Youtube::default())
         .on_window_event(|window, event| if window.label() == "main" {
-            if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) { let _ = make_room(window); }
             if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() }
         })
         .setup(|app| {

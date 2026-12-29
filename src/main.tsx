@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Waypoints, PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { Waypoints, PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Palette, Settings as Gear, Scissors, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -254,11 +254,6 @@ function App({ first }: { first: Settings }) {
         </nav>
 
         <main>
-          <div className="titlebar" data-tauri-drag-region>
-            <button type="button" aria-label={tr("Minimize", "Minimizar")} onClick={() => win.minimize()}><Minus size={15} /></button>
-            <button type="button" aria-label={tr("Maximize", "Maximizar")} onClick={() => win.toggleMaximize()}><Square size={12} /></button>
-            <button type="button" aria-label={tr("Close", "Fechar")} className="close" onClick={() => win.close()}><X size={16} /></button>
-          </div>
           <motion.div key={view} className="view" initial={{ opacity: 0, x: direction * 24 }} animate={{ opacity: 1, x: 0 }} transition={spring}>
             <Suspense fallback={<div className="empty" role="status">{tr("Loading…", "Carregando…")}</div>}>
               {view === "matches" && <Matches choose={(demos, summary, best) => { setMatch({ demos, summary, best }); go("match"); }} settings={settings} change={change} />}
