@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { Waypoints, PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -24,6 +24,7 @@ const Replay = lazy(() => import("./Replay").then(m => ({ default: m.Replay })))
 const Skins = lazy(() => import("./Skins").then(m => ({ default: m.Skins })));
 const OverlaySettings = lazy(() => import('./OverlaySettings'));
 const Nades = lazy(() => import("./Nades").then(m => ({ default: m.Nades })));
+const Strategies = lazy(() => import("./Strategies"));
 const Stats = lazy(() => import("./Stats").then(m => ({ default: m.Stats })));
 const Clips = lazy(() => import("./Clips").then(m => ({ default: m.Clips })));
 const Match = lazy(() => import("./Match").then(m => ({ default: m.Match })));
@@ -37,8 +38,8 @@ const OFFER = {
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "overlay" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
-const DEPTH: Record<View, number> = { overlay: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "strategies" | "overlay" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { overlay: 0, strategies: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
@@ -219,6 +220,7 @@ function App({ first }: { first: Settings }) {
           {tab("analytics", ["analytics"], "YouTube", ChartLine)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
           {tab("nades", ["nades"], "Nades", Bomb)}
+          {tab("strategies", ["strategies"], tr("Strategies", "Estratégias"), Waypoints)}
           {tab("overlay", ["overlay"], "Overlay", PanelsTopLeft)}
           {tab("skins", ["skins"], "Skins", Palette)}
           {tab("optimize", ["optimize"], tr("Optimization", "Otimização"), Gauge)}
@@ -275,6 +277,7 @@ function App({ first }: { first: Settings }) {
               {view === "replay" && <Replay settings={settings} change={change} play={play} />}
               {view === "analytics" && <Analytics settings={() => go("settings")} />}
               {view === "overlay" && <OverlaySettings />}
+              {view === "strategies" && <Strategies />}
               {view === "nades" && <Nades />}
               {view === "stats" && <Stats matches={() => go("matches")} />}
               {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}

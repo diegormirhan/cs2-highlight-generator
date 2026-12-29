@@ -8,6 +8,7 @@ import "./styles.css";
 import { Dock, options, toggle, tools, type Options, type Tool } from "./Dock";
 import { Nades } from "./Nades";
 
+const Strategies = lazy(() => import("./Strategies"));
 const Stats = lazy(() => import("./Stats").then(m => ({default: m.Stats})));
 const Replay = lazy(() => import("./Replay").then(m => ({default: m.Replay})));
 const ClipSettings = lazy(() => import("./SettingsPage").then(m => ({default: m.ClipSettings})));
@@ -44,13 +45,14 @@ function Overlay({ initial }: { initial: Options }) {
   const nades = ["maps","nades","favorites","exec"].includes(page);
   return <Notify.Provider value={n => say(typeof n === "string" ? n : n.text)}>
     <main className="ov" style={{backgroundColor:`rgb(4 7 12 / ${initial.dim}%)`}} onClick={e => { if (e.target === e.currentTarget) void close(); }}>
-      {page !== "bar" && <section className={"ov-panel" + (page === "notes" ? "" : nades || page === "stats" ? " ov-wide" : " ov-wide ov-recorder")}>
+      {page !== "bar" && <section className={"ov-panel" + (page === "notes" ? "" : nades || page === "strategies" || page === "stats" ? " ov-wide" : " ov-wide ov-recorder")}>
         <header><h2>{tools.find(([id]) => id === page)?.[1]}</h2><small>{keyName(initial.key)}</small>
           <button aria-label={tr("Close panel","Fechar painel")} onClick={() => set("bar")}><X size={17} /></button>
         </header>
         {nades && <Nades key={page} mode={page} />}
         {page === "notes" && <textarea autoFocus spellCheck={false} aria-label={tr("Notes","Notas")} placeholder={tr("Write a note…", "Escreva uma nota…")} defaultValue={localStorage.getItem("ov-notes") ?? ""} maxLength={8000} onChange={e => localStorage.setItem("ov-notes", e.target.value)} />}
         <Suspense fallback={loading}>
+          {page === "strategies" && <Strategies />}
           {page === "stats" && <Stats />}
           {(page === "clips" || page === "replay") && <Recorder replay={page === "replay"} />}
         </Suspense>
