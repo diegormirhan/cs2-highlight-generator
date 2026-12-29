@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Bomb, ChartNoAxesColumn, History, Layers, Map, Scissors, Star, StickyNote, X } from "lucide-react";
+import { Waypoints, Bomb, ChartNoAxesColumn, History, Layers, Map, Scissors, Star, StickyNote, X } from "lucide-react";
 import { tr } from "./i18n";
 import "./overlay.css";
 
@@ -8,6 +8,7 @@ export const tools = [
   ["nades", "Nades", Bomb],
   ["favorites", tr("Favorites", "Favoritas"), Star],
   ["exec", "Exec", Layers],
+  ["strategies", tr("Strategies", "Estratégias"), Waypoints],
   ["notes", tr("Notes", "Notas"), StickyNote],
   ["stats", "Stats", ChartNoAxesColumn],
   ["clips", "Clips", Scissors],

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Bomb, Check, ChevronLeft, Cloud, Copy, ExternalLink, Flame, Layers, Minus, Plus, type LucideIcon, RefreshCw, Search, Star, Zap } from "lucide-react";
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { locale, tr } from "./i18n";
 import { MapTile } from "./Matches";
 import { Button, Segmented, Select, useTry } from "./ui";
@@ -152,13 +152,30 @@ function Radar({ radars, all, open, setOpen, picked, pick, over }: {
   const view = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  const resize = (next: number) => {
+  const target = useRef({ left:0, top:0 });
+  const resize = useCallback((next:number, event?:WheelEvent) => {
     const el = view.current!;
-    const x = (el.scrollLeft + el.clientWidth / 2) / zoom;
-    const y = (el.scrollTop + el.clientHeight / 2) / zoom;
+    const rect = el.getBoundingClientRect();
+    const x = event ? event.clientX - rect.left : el.clientWidth / 2;
+    const y = event ? event.clientY - rect.top : el.clientHeight / 2;
+    // Read before the canvas shrinks and the browser clamps the old offset.
+    target.current = { left:(el.scrollLeft + x) * next / zoom - x, top:(el.scrollTop + y) * next / zoom - y };
     setZoom(next);
-    requestAnimationFrame(() => el.scrollTo(x * next - el.clientWidth / 2, y * next - el.clientHeight / 2));
-  };
+  }, [zoom]);
+  useLayoutEffect(() => {
+    const el = view.current!;
+    el.scrollTo(target.current);
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY || event.ctrlKey || drag.current) return;
+      // Let the page scroll down to the video in portrait at minimum zoom.
+      if (event.deltaY > 0 && zoom === 1) return;
+      event.preventDefault();
+      const next = Math.max(1, Math.min(4, zoom + (event.deltaY < 0 ? .5 : -.5)));
+      if (next !== zoom) resize(next, event);
+    };
+    el.addEventListener("wheel", wheel, {passive:false});
+    return () => el.removeEventListener("wheel", wheel);
+  }, [zoom, resize]);
   return <div className="nade-map" style={{ "--ratio": radar.ratio } as CSSProperties}>
     <div ref={view} className="nade-viewport" data-zoomed={zoom > 1}
       onPointerDown={e => {

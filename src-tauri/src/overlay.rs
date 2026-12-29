@@ -148,3 +148,43 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
     }
     Ok(())
 }
+
+// Serve only bundled static assets on loopback. No IPC, user files or writable endpoints.
+#[tauri::command]
+pub fn strategy_page(app: AppHandle) -> Res<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    static RUNNING: Mutex<bool> = Mutex::new(false);
+    const HOST: &str = "127.0.0.1:49732";
+    let mut started = RUNNING.lock().unwrap();
+    if !*started {
+        let listener = TcpListener::bind(HOST).map_err(err)?;
+        std::thread::Builder::new().name("strategy-page".into()).spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut lines = BufReader::new((&socket).take(16384)).lines();
+                let Some(Ok(request)) = lines.next() else { continue };
+                let host = lines.map_while(Result::ok).take_while(|s| !s.is_empty())
+                    .any(|s| s.eq_ignore_ascii_case(&format!("Host: {HOST}")));
+                let Some(path) = request.strip_prefix("GET ").and_then(|r| r.split_whitespace().next()) else { continue };
+                let path = path.split('?').next().unwrap_or("");
+                let asset = path.strip_prefix("/assets/").is_some_and(|f| {
+                    f.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                        && matches!(f.rsplit('.').next(), Some("js" | "css" | "webp" | "woff2" | "svg"))
+                });
+                if host && (path == "/steam.html" || asset) {
+                    if let Some(file) = app.asset_resolver().get(path.to_owned()) {
+                        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n", file.mime_type(), file.bytes().len());
+                        let _ = socket.write_all(file.bytes());
+                        continue;
+                    }
+                }
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }).map_err(err)?;
+        *started = true;
+    }
+    Ok(format!("http://{HOST}/steam.html"))
+}

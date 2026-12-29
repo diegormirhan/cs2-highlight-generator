@@ -1,6 +1,6 @@
-.ov-example { display:grid; place-items:end center; padding:0 10px 22px; height:222px; margin-block:22px 30px; background:center/cover url("./maps/mirage.webp"); border-radius:20px; }
+.ov-example { display:grid; grid-template-columns:minmax(0,1fr); place-items:end center; padding:0 10px 22px; height:222px; margin-block:22px 30px; background:center/cover url("./maps/mirage.webp"); border-radius:20px; }
 .ov-error { color:var(--red); padding-bottom:16px; }
-.ov { height:100%; display:grid; place-items:center; grid-template-rows:minmax(0,1fr) auto; padding:clamp(8px,2.5vh,30px) clamp(8px,3vw,60px); gap:clamp(6px,1.8vh,24px); }
+.ov { height:100%; display:grid; place-items:center; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; padding:clamp(8px,2.5vh,30px) clamp(8px,3vw,60px); gap:clamp(6px,1.8vh,24px); }
 .ov-dock { color-scheme:dark; display:flex; align-items:center; justify-content:center; gap:clamp(1px,.5vw,7px); padding:6px; background:#171b22; box-shadow:inset 0 0 0 1px #ffffff27,0 8px 22px #0004; border-radius:20px; max-width:100%; grid-row:2; }
 .ov-dock button { position:relative; display:grid; place-items:center; border-radius:14px; color:#cbd3dc; cursor:pointer; width:clamp(32px,7vw,53px); aspect-ratio:1; }
 .ov-dock button:last-child { margin-left:8px; background:#ffffff0d; }
@@ -10,13 +10,13 @@
 .ov-dock button:last-child:hover { background:#943737; }
 .ov-dock button span { display:none; position:absolute; bottom:calc(100% + 12px); white-space:nowrap; color:white; font-weight:600; font-size:13px; background:#161b20; padding:5px 11px; border:1px solid #ffffff24; border-radius:10px; }
 .ov-dock button:is(:hover,:focus-visible) span { display:block; }
-.ov-panel { grid-row:1; width:min(100%,560px); max-height:100%; overflow:auto; padding:16px; background:#171c23; box-shadow:inset 0 0 0 1px #ffffff21,0 12px 38px #0004; border-radius:20px; }
+.ov-panel { grid-row:1; width:80%; height:100%; min-height:0; display:flex; flex-direction:column; overflow:auto; padding:16px; background:#171c23; box-shadow:inset 0 0 0 1px #ffffff21,0 12px 38px #0004; border-radius:20px; }
 .ov-panel > header { display:flex; align-items:center; gap:14px; padding-bottom:12px; }
 .ov-panel > header h2 { margin-right:auto; font-size:17px; }
 .ov-panel > header button { display:grid; place-items:center; width:30px; height:30px; background:var(--fill); border-radius:50%; }
 .ov-panel > header button:hover { background:var(--fill-2); }
 .ov-panel textarea { width:100%; height:min(35vh,320px); resize:none; background:var(--fill); padding:14px; border:none; border-radius:12px; }
-.ov-wide.ov-recorder { height:auto; max-height:min(100%,780px); width:min(100%,1120px); }
+.ov-panel > textarea { flex:1; min-height:0; }
 .ov-recorder .page { height:auto; }
 .ov-recorder > header { flex:none; }
 .ov-recorder > .group, .ov-recorder .page { overflow-y:auto; min-height:0; }
@@ -26,7 +26,7 @@
 .ov-recorder .row { align-content:center; }
 .ov-recorder .row .toggles { flex-wrap:wrap; }
 .ov-recorder .note { padding-bottom:6px; }
-@media (max-width:900px) {
+@media (max-width:1150px) {
   .ov-recorder .rows { grid-template-columns:minmax(0,1fr); }
   .ov-recorder .row:nth-child(2)::before { display:block; }
 }
@@ -37,7 +37,7 @@
 .ov-wide .page-head:has(h1:only-child) { display:none; }
 .ov-wide .page:not(.nades) .page-head h1 { display:none; }
 .ov-wide .page-head .actions { flex-wrap:wrap; }
-.ov-wide { display:flex; flex-direction:column; height:min(100%,850px); width:min(100%,1240px); }
+.ov-wide { display:flex; flex-direction:column; }
 .ov-wide .page { min-height:0; padding:1px; mask:none; }
 .ov-wide .page-head { margin-bottom:8px; gap:6px; }
 .ov-wide .page-head h1 { font-size:21px; }
@@ -58,7 +58,7 @@
   .ov-wide .nade-filters { flex:none; }
   .ov-dock button { width:clamp(28px,8vw,40px); }
 }
-@media (max-width:610px), (orientation:portrait) {
+@media (max-width:760px), (orientation:portrait) {
   .ov-wide .nade-layout:not(.playing) { flex:none; grid-template:auto auto / minmax(0,1fr); }
   .ov-wide .nade-map { height:min(60vw,42vh); }
   .ov-wide .nade-panel { overflow:visible; }
