@@ -39,6 +39,7 @@
 .ov-wide .page-head .actions { flex-wrap:wrap; }
 .ov-wide { display:flex; flex-direction:column; }
 .ov-wide .page { min-height:0; padding:1px; mask:none; }
+.ov-wide .load .dial circle { transition:none; }
 .ov-wide .page-head { margin-bottom:8px; gap:6px; }
 .ov-wide .page-head h1 { font-size:21px; }
 .ov-wide .nade-filters { gap:6px; margin-bottom:8px; }

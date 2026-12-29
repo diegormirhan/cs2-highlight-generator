@@ -34,6 +34,10 @@ export function Ring({ parts, label, children, duration = 0.8 }: { duration?: nu
         {parts.map((p, i) => {
           const start = from;
           from += p.share;
+          if (duration === 0) return p.share > 0 && (
+            <circle key={i} cx="60" cy="60" r="53" stroke={p.color} pathLength={1} transform="rotate(-90 60 60)"
+              strokeDasharray={`${Math.max(0.002, p.share - gap)} 1`} strokeDashoffset={-start} />
+          );
           return p.share > 0 && (
             <motion.circle key={i} cx="60" cy="60" r="53" stroke={p.color} pathLength={1} transform="rotate(-90 60 60)" initial={{ strokeDasharray: "0 1", strokeDashoffset: -start }}
               animate={{ strokeDasharray: `${Math.max(0.002, p.share - gap)} 1`, strokeDashoffset: -start }} transition={{ duration, ease }} />

@@ -119,10 +119,27 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
     });
 }
 
+/// WebView2 does not inherit minimization from its parent HWND. Check on the UI
+/// thread so a queued minimize cannot hide an already restored page.
+pub fn sync_visibility(handle: &AppHandle) {
+    let Some(view) = handle.get_webview("main") else { return };
+    let Ok(hwnd) = view.window().hwnd() else { return };
+    let parent = hwnd.0 as isize;
+    let _ = view.with_webview(move |w| unsafe {
+        let shown = win::showing(parent);
+        let mut visible = Default::default();
+        if w.controller().IsVisible(&mut visible).is_ok() && visible.as_bool() != shown {
+            let _ = w.controller().SetIsVisible(shown);
+        }
+    });
+}
+
 /// Nobody sees the window: its page goes on working, and gives back the memory it can.
 fn rest(handle: &AppHandle, on: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     let Some(w) = handle.get_webview("main") else { return };
+    sync_visibility(handle); // also covers hiding to the tray
+    let _ = handle.emit_to("main", "window-shown", !on);
     let _ = w.with_webview(move |w| {
         let page = unsafe { w.controller().CoreWebView2() }.and_then(|p| p.cast::<ICoreWebView2_19>());
         let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };

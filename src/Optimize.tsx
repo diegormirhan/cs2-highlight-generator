@@ -3,14 +3,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { CircleCheck, ExternalLink, LoaderCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { api, type Fps, type Load, type OptimizeOptions, type Settings, type WindowsStatus } from "./api";
+import { api, watchShown, type Fps, type Load, type OptimizeOptions, type Settings, type WindowsStatus } from "./api";
 import { Num, Ring, Spark } from "./charts";
 import { Button, Confirm, Group, Row, spring, SwitchRow, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
 
 const SECONDS = 60;
-// Settle early in each one-second sample so the dashboard can stop repainting.
-const LIVE_TRANSITION = 0.28;
+// In-game, render the actual reading once. Tweening every sample keeps the
+// transparent, monitor-sized WebView compositing between sensor updates.
+const LIVE_TRANSITION = getCurrentWebview().label === "overlay" ? 0 : 0.28;
 /** Counted as Windows counts it: 1 GB is 1024 MB. */
 function size(bytes: number) {
   const [n, unit] = bytes >= 2 ** 30 ? [bytes / 2 ** 30, "GB"] : bytes >= 2 ** 20 ? [bytes / 2 ** 20, "MB"] : [bytes / 2 ** 10, "KB"];
@@ -38,7 +39,7 @@ function Live({ title, ready, value, values, format, calm, hot, detail, peak, mi
     <section className="tile load" style={{ "--chart": value === null ? "var(--mute)" : heat(value, calm, hot) } as CSSProperties}>
       <h2>{title}{badge}</h2>
       <Ring duration={LIVE_TRANSITION} label={`${title}: ${value !== null ? [format(value), detail].filter(Boolean).join(", ") : ready ? none : tr("reading", "lendo")}`} parts={value === null ? [] : [{ share: Math.min(1, value / 100), color: "var(--chart)" }]}>
-        {value !== null ? <strong><Num duration={LIVE_TRANSITION} value={Math.round(value)} format={format} /></strong> : ready ? <small>{none}</small> : <small>–</small>}
+        {value !== null ? <strong>{LIVE_TRANSITION ? <Num duration={LIVE_TRANSITION} value={Math.round(value)} format={format} /> : format(value)}</strong> : ready ? <small>{none}</small> : <small>–</small>}
         {detail && <small>{detail}</small>}
       </Ring>
       <p>{value === null ? ready && missing : peak && <>{tr("Peak of the last match", "Pico da última partida")}<b>{peak}</b></>}</p>
@@ -71,7 +72,17 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
   const attempt = useTry(), notify = useNotify();
 
   useEffect(() => {
-    const on = getCurrentWebview().listen<Load>("load", ({ payload }) => setPast((l) => [...l, payload].slice(-SECONDS)));
+    // A minimized dashboard still collects the last minute without rendering it.
+    let history: Load[] = [];
+    let shown = false;
+    const stop = watchShown((visible) => {
+      shown = visible;
+      if (shown) setPast(history);
+    });
+    const on = getCurrentWebview().listen<Load>("load", ({ payload }) => {
+      history = [...history, payload].slice(-SECONDS);
+      if (shown) setPast(history);
+    });
     let closed = false;
     attempt(async () => {
       await on;
@@ -79,6 +90,7 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
     });
     return () => {
       closed = true;
+      stop();
       void on.then((off) => off(), () => {});
       attempt(() => api.watchLoad(false));
     };
