@@ -92,7 +92,7 @@ impl Scene {
 }
 
 // Even-odd scan conversion preserves the holes of 4, 6, 8 and 9.
-fn fill(polygon: &[Vec<P>], pixels: &mut [u8], w: usize, shade: u8) {
+pub(super) fn fill(polygon: &[Vec<P>], pixels: &mut [u8], w: usize, shade: u8) {
     let h = pixels.len() / w;
     let (mut top, mut bottom) = (h, 0);
     for p in polygon.iter().flatten() {
@@ -337,21 +337,29 @@ pub(super) fn make(s: &Stage) -> Res<Effect> {
         }
         for (i, p) in shot.px.iter_mut().enumerate() {
             let shadow = image[i][0] / n as f32 * shot.clear[i] * part((p.iter().sum::<f32>() / 3. - 120.) / 45.);
+            // A brief violet reflection follows the existing ground ripple.
+            let reflection = part(floor[i] / (9. * k)) * d;
             for j in 0..3 {
-                p[j] *= 1. - shadow * [0.5, 0.46, 0.38][j]
+                p[j] *= 1. - shadow * [0.5, 0.46, 0.38][j];
+                p[j] += [36., 12., 72.][j] * reflection;
             }
         }
         if floor.iter().any(|v| *v > 0.2) {
             shot.warp(|a, b| (a, b + floor[b as usize * w + a as usize]))
         }
         shot.grade(d, 0.24, 0.45);
+        // Light rises from the contact point on each hit, in the same perspective as the slabs.
+        let impact = knocks.iter().map(|&(at, _)| hit(t, at, 10.)).sum::<f32>().min(1.);
+        let radius = (4. * k).round().max(1.) as usize;
         for (i, p) in shot.px.iter_mut().enumerate() {
             if image[i][1] == 0. { continue }
             let gain = shot.clear[i] / n as f32;
-            let radius = (5. * unit(w, h)).round().max(1.) as usize;
+            let height = (base[1] - (i / w) as f32) / (k * 300.);
+            let light = part(1. - height.abs()) * impact;
             let core = part(super::interior(w, h, i, radius, |j| image[j][2]) / image[i][2]);
             for j in 0..3 {
-                let color = super::GOLD[j] + (super::IVORY[j] - super::GOLD[j]) * core;
+                let rim = super::VIOLET[j] + [65., 110., 0.][j] * light;
+                let color = rim + (super::IVORY[j] - rim) * core;
                 p[j] = p[j] * (1. - image[i][1] * gain) + image[i][2] * gain * color / 250.;
             }
         }

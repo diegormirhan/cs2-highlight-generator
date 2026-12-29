@@ -47,11 +47,23 @@ pub fn replays_dir(cs2: &Path) -> PathBuf {
     cs2.join("game").join("csgo").join("replays")
 }
 
+const PART: (&str, &str) = ("cs2hl-", ".part"); // a demo still being written
+
+/// Takes out the unfinished demos of a time when the app ended in the middle, not the one another copy of the app is writing.
+pub fn drop_parts(folder: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let free = |f: &Path| std::fs::OpenOptions::new().write(true).share_mode(0).open(f).is_ok();
+    for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with(PART.0) && name.ends_with(PART.1) && free(&f.path()) { let _ = std::fs::remove_file(f.path()); }
+    }
+}
+
 /// A download and a scan can both unpack the same replay. Each writes its own
 /// temporary file in the destination folder; only the first complete one wins.
 pub(crate) fn save_demo(out: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<u64>) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
-    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))?;
+    let mut tmp = tempfile::Builder::new().prefix(PART.0).suffix(PART.1).tempfile_in(out.parent().unwrap_or(Path::new(".")))?;
     if write(tmp.as_file_mut())? == 0 {
         return Err(Error::new(ErrorKind::InvalidData, "Empty demo"));
     }
@@ -194,6 +206,24 @@ mod tests {
         std::fs::create_dir(dir.path().join("folder.dem")).unwrap();
         assert!(list_demos(dir.path()).is_empty());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn an_interrupted_demo_leaves_when_the_app_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = || { let mut n: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect(); n.sort(); n };
+        for other in ["a.dem", "b.part"] { std::fs::write(dir.path().join(other), "x").unwrap() }
+        save_demo(&dir.path().join("c.dem"), |_| {
+            let part = names().into_iter().find(|n| n.starts_with(PART.0)).unwrap();
+            std::fs::write(dir.path().join(part.replace(PART.0, "cs2hl-old")), "x")?; // as one left by a crash
+            Ok(0)
+        }).unwrap_err();
+        assert_eq!(names().len(), 3);
+        save_demo(&dir.path().join("d.dem"), |f| { // another copy of the app opens in the middle of this one
+            drop_parts(dir.path());
+            std::io::Write::write_all(f, b"demo").map(|_| 4)
+        }).unwrap();
+        assert_eq!(names(), ["a.dem", "b.part", "d.dem"]);
     }
 
     #[test]

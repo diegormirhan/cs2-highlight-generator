@@ -56,29 +56,39 @@ export function Trend({ values, base, label, pointLabel }: { values: [number, nu
   </div>;
 }
 
+/** The names of the two groups, in a match and in the Analysis tab. */
+export const GROUPS = { fix: tr("Needs improvement", "Precisa melhorar"), keep: tr("Great", "Ótimo") };
+
+/** The plays behind a tip, each opening the replay of its round. */
+export function Plays({ moments, see }: { moments: Moment[]; see: (m: Moment) => void }) {
+  if (!moments.length) return null;
+  return <details><summary>{moments.length === 1 ? tr("See the play", "Ver o lance") : tr(`See ${moments.length} plays`, `Ver ${moments.length} lances`)}</summary>
+    {moments.map((m, i) => <button key={i} className="mr-event" onClick={() => see(m)}>
+      <Play size={14}/><strong>R{m.round} · {mmss(m.t)}</strong><span>{m.match && when(m.match)} {m.note}</span>
+    </button>)}</details>;
+}
+
 function Tips({ tips, see }: { tips: Tip[]; see: (m: Moment) => void }) {
   return <>{tips.map(tip => <article className="panel" key={tip.id}>
     <small>{tip.value}
       {tip.usual != null && " · " + tr("Your usual ", "Seu normal ") + tip.usual}
       {tip.cost != null && tr(" · Cost you about ", " · Custou cerca de ") + fmt(tip.cost) + (tip.cost === 1 ? " round" : " rounds")}</small>
     <h3>{tip.title}</h3><p>{tip.text}</p>
-    {tip.moments.length > 0 && <details><summary>{tip.moments.length === 1 ? tr("See the play", "Ver o lance") : tr(`See the ${tip.moments.length} plays`, `Ver os ${tip.moments.length} lances`)}</summary>
-      {tip.moments.map((m,i) => <button key={i} className="mr-event" onClick={() => see(m)}>
-        <Play size={14}/><strong>R{m.round} · {mmss(m.t)}</strong><span>{m.match && when(m.match)} {m.note}</span>
-      </button>)}</details>}
+    <Plays moments={tip.moments} see={see} />
   </article>)}</>;
 }
 
-export function TipGroups({ tips, see }: { tips: Tip[]; see: (m: Moment) => void }) {
+function TipGroups({ tips, see }: { tips: Tip[]; see: (m: Moment) => void }) {
   return <div className="mr-tips">
     {(["fix", "keep"] as const).map(kind => {
       const list = tips.filter(tip => tip.kind === kind);
       return <section key={kind} className={kind}>
         <h2>{kind === "fix" ? <TrendingUp size={18}/> : <CircleCheck size={18}/>}
-          {kind === "fix" ? tr("Needs improvement","Precisa melhorar") : tr("Great","Ótimo")}
+          {GROUPS[kind]}
           <small>{list.length}</small>
         </h2>
-        {list.length ? <Tips tips={list} see={see}/> : <p>{tr("No tips in this category yet.", "Ainda não há dicas nesta categoria.")}</p>}
+        {list.length ? <Tips tips={list} see={see}/> : <p>{kind === "fix" ? tr("Nothing here was clearly worse than the other players and cost you rounds.", "Nada aqui foi claramente pior que os outros jogadores a ponto de custar rounds.")
+          : tr("No plays here clearly better than the other players’.", "Nenhum lance aqui foi claramente melhor que os dos outros jogadores.")}</p>}
       </section>;
     })}
   </div>;
@@ -113,15 +123,17 @@ function Score({ r }: { r: Report }) {
     utility: [[tr("Damage", "Dano"), tr("With HE grenades and fire", "Com HE e fogo")], [tr("Blinded", "Cegou"), tr("Opponents blinded by flashes", "Adversários que ficaram cegos com as flashes")], tr("Time blinded", "Tempo cegando"),
       [tr("Not used", "Não usadas"), tr("What the grenades lost on dying cost", "Quanto custaram as granadas perdidas ao morrer")]],
   };
+  // Without a demo only the kills, deaths, assists and headshots are known.
+  const known = <T,>(row: T[]) => r.full ? row : [...row.slice(0, 3), row[4]];
   return <>
-    <div className="mr-toggle"><Segmented label={tr("Scoreboard", "Placar")} value={tab} set={set}
-      options={[["score",tr("Scoreboard","Placar")],["duels",tr("Duels","Duelos")],["utility",tr("Grenades","Granadas")], ...(r.weapons.length ? [["guns",tr("Your weapons","Suas armas")] as ["guns", string]] : [])]}/></div>
+    {r.full && <div className="mr-toggle"><Segmented label={tr("Scoreboard", "Placar")} value={tab} set={set}
+      options={[["score",tr("Scoreboard","Placar")],["duels",tr("Duels","Duelos")],["utility",tr("Grenades","Granadas")], ...(r.weapons.length ? [["guns",tr("Your weapons","Suas armas")] as ["guns", string]] : [])]}/></div>}
     <div className="mr-tables">
     {tab !== "guns" && [true, false].map(mine => {
       const team = r.players.filter(p => p.mine === mine);
       return <Table team={mine} key={String(mine)} title={mine ? tr("Your team","Seu time") : tr("Opponents","Adversários")}
-        columns={[tr("Player","Jogador"), ...cols[tab]]} marked={team.findIndex(p => p.me)}
-        rows={team.map(p => [p.name, ...(tab === "score" ? [p.kills,p.deaths,p.assists ?? missing,even(p.adr),even(p.hs,"%"),even(p.kast,"%"),even(p.rating,"",2),even(p.swing," pp",1)]
+        columns={[tr("Player","Jogador"), ...known(cols[tab])]} marked={team.findIndex(p => p.me)}
+        rows={team.map(p => [p.name, ...known<ReactNode>(tab === "score" ? [p.kills,p.deaths,p.assists ?? missing,even(p.adr),even(p.hs,"%"),even(p.kast,"%"),even(p.rating,"",2),even(p.swing," pp",1)]
           : tab === "duels" ? [p.opening?.join(" / "),p.trades,p.traded,p.clutches?.join(" / "), ...p.multi.map(times)]
           : [p.utility,p.flashed,even(p.blind," s",1),p.unused == null ? null : "$" + even(p.unused)])])} />;
     })}
@@ -142,13 +154,13 @@ function Details({ r, focus }: { r: Report; focus?: Moment }) {
   const [tab,setTab]=useState<"overview" | "rounds" | "tips">(focus?"rounds":"overview");
   const [moment,setMoment]=useState(focus);
   return <>
-    <Segmented label={tr("Report","Painel")} value={tab} set={setTab}
+    <Segmented label={tr("Report","Painel")} value={tab} set={t => { if (t !== tab) setMoment(undefined); setTab(t); }}
       options={[["overview",tr("Overview","Visão geral")],["rounds",tr("Rounds & replay","Rounds e replay")],["tips",tr("Tips","Dicas")]]}/>
-    <div className="mr-content" key={tab}>
-      {tab==="overview" && <Score r={r}/>}
-      {tab==="rounds" && <Rounds r={r} focus={moment}/>}
-      {tab==="tips" && <TipGroups tips={r.tips} see={m => { setMoment(m); setTab("rounds"); }}/>}
-    </div>
+    {tab!=="tips" && <div className="mr-content" key={tab}>
+      {tab==="overview" ? <Score r={r}/> : <Rounds r={r} focus={moment}/>}
+    </div>}
+    {/* Kept while hidden: after a play, the list is where it was, with its tip open. */}
+    <div className="mr-content" hidden={tab!=="tips"}><TipGroups tips={r.tips} see={m => { setMoment(m); setTab("rounds"); }}/></div>
   </>;
 }
 
@@ -193,7 +205,7 @@ export function MatchReport({ demo, focus, close, download, highlights, percent 
         {error ? <div className="mr-content"><p role="alert">{error}</p><div><Button onClick={()=>retry(attempt+1)}>{tr("Try again","Tentar de novo")}</Button></div></div>
           : !data ? <p role="status">{tr("Reading the match…","Lendo a partida…")}</p>
           : <>
-            {!path && <small>{data.full ? tr("Saved report. The demo is no longer on this PC.","Painel salvo. A demo não está mais neste PC.")
+            {!path && (demo || !data.full) && <small>{data.full ? tr("Saved report. The demo is no longer on this PC.","Painel salvo. A demo não está mais neste PC.")
               : canDownload ? tr("Download the demo for all players, rounds and replays.","Baixe a demo para ver os jogadores, os rounds e os replays.")
               : tr("The replay is no longer available for download. Only saved data is shown.","A demo não está mais disponível para baixar. Só os dados salvos aparecem aqui.")}</small>}
             {data.full ? <Details r={data} focus={focus}/> : data.players.length > 0 && <div className="mr-content"><Score r={data}/></div>}

@@ -251,7 +251,7 @@ pub struct Match {
 }
 
 impl Match {
-    pub const COLS: [&str; 12] = ["tick", "steamid", "team_num", "is_alive", "current_equip_value", "mvps", "X", "Y", "user_id", "Z", "yaw", "health"];
+    pub const COLS: [&str; 14] = ["tick", "steamid", "team_num", "is_alive", "current_equip_value", "mvps", "X", "Y", "user_id", "Z", "yaw", "health", "armor_value", "item_def_idx"]; // the last one: of what is in their hands
     pub const STEP: usize = TICKRATE as usize / 4;
 
     pub fn events(&self) -> Vec<Event<'_>> {
@@ -277,7 +277,7 @@ pub fn whole(path: &Path) -> Res<Match> {
     let Some(last) = ends.last().filter(|_| !freezes.is_empty()) else { return Ok(m) };
     let mut ticks: Vec<i32> = freezes.iter().filter_map(|f| Some((*f, *ends.iter().find(|e| *e > f)?))).flat_map(|(f, e)| (f..=e).step_by(Match::STEP)).collect();
     ticks.push(last + TICKRATE);
-    let grid = scan(path, Query { player: &["team_num", "is_alive", "current_equip_value", "mvps", "X", "Y", "Z", "yaw", "health", "user_id", "inventory_as_ids"], ticks, ..Default::default() })?;
+    let grid = scan(path, Query { player: &["team_num", "is_alive", "current_equip_value", "mvps", "X", "Y", "Z", "yaw", "health", "armor_value", "item_def_idx", "user_id", "inventory_as_ids"], ticks, ..Default::default() })?;
     (m.freezes, m.rows, m.bags) = (freezes, rows(&grid, &Match::COLS), lists(&grid, "inventory_as_ids"));
     Ok(m)
 }

@@ -5,7 +5,7 @@
 //! - `spec_player <slot+1>` is confirmed by "TrueView active for slot N"; mirv_cmd addAtTick takes demo ticks;
 //! - cs2_video.txt wins over -windowed: with fullscreen 1 the game minimizes itself when it loses the focus. So it runs
 //!   on a copy of the user's configuration (USRLOCALCSGO), borderless; the real one is never written.
-use crate::config::{app_dir, err, skins_dll, Res, Settings};
+use crate::config::{app_dir, err, skins_dll, write_atomic, Res, Settings};
 use crate::effects::Big;
 use crate::plan::{Job, Kind};
 use crate::post::{args, command, encoder_args, cancelled};
@@ -179,9 +179,110 @@ fn borderless(video: &str, w: u32, h: u32) -> String {
 }
 
 // Read before the game starts: Steam may replace the recording copy at launch.
-fn crosshair_commands(text: &str) -> Vec<String> {
-    let setting = Regex::new(r#"(?m)^\s*"(cl_crosshair[a-z0-9_]*|crosshair)"\s+"(-?[0-9]+(?:\.[0-9]+)?|true|false)"\s*$"#).unwrap();
-    setting.captures_iter(text).map(|c| format!("{} {}", &c[1], &c[2])).collect()
+fn setting_commands(text: &str) -> Vec<String> {
+    let setting = Regex::new(r#"(?m)^\s*"([a-z][a-z0-9_]*)"\s+"(-?[0-9]+(?:\.[0-9]+)?|true|false)"\s*$"#).unwrap();
+    // The volume stays at zero between the clips (`Session::volume`).
+    setting.captures_iter(text).filter(|c| &c[1] != "volume").map(|c| format!("{} {}", &c[1], &c[2])).collect()
+}
+
+/// The person's own settings of CS2, on this PC and in the folder Steam sends to its cloud. The hidden CS2 reads a copy,
+/// but writes to that cloud folder, and the game of the person takes them from there: once it put the ones CS2 comes with.
+/// So they are kept before it opens and put back after it closes, or when the app opens again if it died in between.
+struct Kept { user: PathBuf, copy: PathBuf }
+
+/// The settings in the folder of an account (`userdata\<account>\730`), by their path inside it.
+fn own_settings(user: &Path) -> Vec<PathBuf> {
+    [r"local\cfg", "remote", r"remote\cfg"].iter().flat_map(|d| fs::read_dir(user.join(d)).into_iter().flatten().flatten().map(move |f| Path::new(d).join(f.file_name())))
+        .filter(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            name.ends_with(".vcfg") || name.ends_with(".vcfg_lastclouded") || (name.ends_with(".txt") && name.starts_with("cs2_"))
+        }).collect()
+}
+
+impl Kept {
+    fn new(user: PathBuf, copy: PathBuf) -> Res<Self> {
+        let _ = fs::remove_dir_all(&copy);
+        for f in own_settings(&user) {
+            let to = copy.join("files").join(&f);
+            fs::create_dir_all(to.parent().unwrap()).map_err(err)?;
+            fs::copy(user.join(&f), to).map_err(err)?;
+        }
+        fs::create_dir_all(&copy).map_err(err)?;
+        fs::write(copy.join("account"), user.to_string_lossy().as_bytes()).map_err(err)?; // last: the copy is whole
+        Ok(Self { user, copy })
+    }
+
+    /// Writes back what changed, all that it can, and takes out what the hidden CS2 left in the cloud folder where there was nothing.
+    fn put_back(&self) -> Res<()> {
+        let kept = self.copy.join("files");
+        let mine = own_settings(&kept);
+        let mut result = Ok(());
+        for f in &mine {
+            let to = self.user.join(f);
+            let one = fs::read(kept.join(f)).map_err(err).and_then(|old| {
+                if fs::read(&to).ok().as_ref() == Some(&old) { return Ok(()) }
+                let mut done = write_atomic(&to, &old);
+                for _ in 0..10 { // Steam may still have the file open
+                    if done.is_ok() { break }
+                    sleep(0.5);
+                    done = write_atomic(&to, &old);
+                }
+                done
+            });
+            if one.is_err() { result = one }
+        }
+        for f in own_settings(&self.user).iter().filter(|f| f.starts_with("remote") && !mine.contains(f)) {
+            if f.extension().is_some_and(|e| e == "vcfg") {
+                if let Err(e) = fs::remove_file(self.user.join(f)) { result = Err(err(e)) }
+            }
+        }
+        result
+    }
+
+    /// The copy goes away only when all of it is in its place.
+    fn finish(&self) -> Res<()> {
+        self.put_back()?;
+        fs::remove_dir_all(&self.copy).map_err(err)
+    }
+
+    /// The person played after the app died: what is there now is theirs.
+    fn played_since(&self) -> bool {
+        let kept = self.copy.join("files");
+        own_settings(&kept).iter().any(|f| f.starts_with("local") && fs::read(kept.join(f)).ok() != fs::read(self.user.join(f)).ok())
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        for _ in 0..30 {
+            if !win::is_running("cs2.exe") {
+                let _ = self.put_back();
+                sleep(3.0); // Steam may write once more after the game closes
+                if let Err(e) = self.finish() { crate::log(&format!("CS2 settings not put back: {e}")) }
+                return;
+            }
+            sleep(0.5);
+        }
+        crate::log("CS2 is still open: its settings go back when the app opens again.");
+    }
+}
+
+fn kept_dir() -> PathBuf { app_dir().join("cs2_settings") }
+
+/// Puts back the settings of a recording that the app did not live to finish.
+pub fn recover_settings() -> Res<()> {
+    let copy = kept_dir();
+    let Ok(user) = fs::read_to_string(copy.join("account")) else { return Ok(()) };
+    if win::is_running("cs2.exe") { return Ok(()) }
+    let kept = std::mem::ManuallyDrop::new(Kept { user: user.into(), copy }); // only this once, not again on drop
+    if kept.played_since() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let old = app_dir().join(format!("cs2_settings_{now}"));
+        fs::rename(&kept.copy, &old).map_err(err)?;
+        crate::log(&format!("CS2 was played after a recording that did not finish: its settings stay as they are. The ones from before are in {}", old.display()));
+        return Ok(());
+    }
+    kept.finish()
 }
 
 /// Fresh copy of the user's CS2 configuration (crosshair, viewmodel…) with a borderless window. Returns its folder.
@@ -329,14 +430,15 @@ impl Drop for Netcon {
 /// One CS2 instance, playing one demo at a time; records many jobs in sequence.
 pub struct Session<'a> {
     con: Netcon,
-    _game: win::Contained, // after `con`: dropped last, ends CS2 if it is still running
+    _game: win::Contained, // after `con`: ends CS2 if it is still running
+    _kept: Kept, // dropped last, with CS2 closed
     ffmpeg: PathBuf,
     fps: u32,
     blur: bool,
     focus: bool,
     volume: String, // zero between clips: snd_mute_losefocus lets a bang through when a recording ends
     restore: Vec<(String, String)>,
-    crosshair: Vec<String>,
+    mine: Vec<String>, // the settings of the person, for the picture to be theirs and for CS2 to save no others
     pov_hud: bool,
     pov_on: bool,
     dirty: bool, // the last clip went past the end of its round: the result may still be on the screen
@@ -370,7 +472,7 @@ impl<'a> Session<'a> {
         ensure_hlae_ffmpeg(&hlae, &ffmpeg)?;
         let (w, h) = s.record_size();
         let config = recording_config(w, h)?;
-        let crosshair = crosshair_commands(&fs::read_to_string(config.join("cfg/cs2_user_convars_0_slot0.vcfg")).map_err(err)?);
+        let mine = setting_commands(&fs::read_to_string(config.join("cfg/cs2_user_convars_0_slot0.vcfg")).map_err(err)?);
         let dem = address(&cs2, demo);
         let game = args![
             "-steam", "-insecure", "-windowed", "-noborder", "-w", w, "-h", h, "-novid", "-netconport", s.netcon_port,
@@ -384,6 +486,11 @@ impl<'a> Session<'a> {
             "-programPath", cs2.join(r"game\bin\win64\cs2.exe").display(), "-cmdLine", game
         ];
         say(tr!("Opening CS2, hidden…", "Abrindo o CS2 escondido…"));
+        if win::is_running("cs2.exe") { // since `open` looked: Steam may have taken minutes
+            return Err(tr!("CS2 is already open. Close the game and try again.", "O CS2 já está aberto. Feche o jogo e tente de novo.").into());
+        }
+        recover_settings()?; // or the copy of now would take the place of the good one
+        let _kept = Kept::new(steam::find_steam()?.join("userdata").join(steam::active_user().to_string()).join("730"), kept_dir())?;
         let _game = win::Contained::launch(&cmd, &hlae, &[("USRLOCALCSGO", &config)])?;
         let con = Netcon::connect(s.netcon_port, log, s.load_timeout, cancel.clone())?;
 
@@ -406,7 +513,7 @@ impl<'a> Session<'a> {
             say(tr!("Warning: DemoTools2 did not load. The clips will have the skins of the demo.", "Aviso: o DemoTools2 não carregou. Os clipes saem com as skins da demo."));
         }
         let pov_hud = skins && !s.clean_hud;
-        let mut me = Self { con, _game, ffmpeg, fps: s.fps, blur: s.blurred(), focus: s.focus, volume: "1".into(), restore: vec![], crosshair, pov_hud, pov_on: false, dirty: false, say };
+        let mut me = Self { con, _game, _kept, ffmpeg, fps: s.fps, blur: s.blurred(), focus: s.focus, volume: "1".into(), restore: vec![], mine, pov_hud, pov_on: false, dirty: false, say };
         me.dress(s)?;
         if let Some(old) = me.con.get("volume")? {
             me.volume = old.clone();
@@ -470,7 +577,7 @@ impl<'a> Session<'a> {
         if self.restore.is_empty() {
             self.con.send("demoui"); // toggle: hides the playback bar of the first demo; in the next ones it would show it
         }
-        for cmd in &self.crosshair { self.con.send(cmd); }
+        for cmd in &self.mine { self.con.send(cmd); }
         for (k, v) in CVARS.iter().chain(if s.clean_hud { CLEAN_HUD } else { FULL_HUD }) {
             if !self.restore.iter().any(|r| r.0 == *k) {
                 if let Some(old) = self.con.get(k)? { self.restore.push((k.to_string(), old)) }
@@ -878,7 +985,7 @@ impl Drop for Session<'_> {
         for (k, v) in &self.restore {
             self.con.send(&format!("{k} {v}"));
         }
-        for cmd in &self.crosshair { self.con.send(cmd); }
+        for cmd in &self.mine { self.con.send(cmd); }
         self.con.send("host_writeconfig");
         self.con.send("quit");
         for _ in 0..30 {
@@ -919,7 +1026,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_crosshair_settings_from_the_player_are_applied() {
+    fn the_settings_of_the_player_are_applied_and_nothing_else() {
         let text = r#"
             "cl_crosshairstyle" "4"
             "cl_crosshairsize" "1.280643"
@@ -928,9 +1035,40 @@ mod tests {
             "cl_crosshaircolor_r" "57"
             "volume" "0.5"
             "cl_crosshairdot" "1;quit"
+            "viewmodel_offset_z" "-2"
+            "name" "Someone"
         "#;
-        assert_eq!(crosshair_commands(text), ["cl_crosshairstyle 4", "cl_crosshairsize 1.280643",
-            "cl_crosshairgap -2", "cl_crosshair_recoil false", "cl_crosshaircolor_r 57"]);
+        assert_eq!(setting_commands(text), ["cl_crosshairstyle 4", "cl_crosshairsize 1.280643",
+            "cl_crosshairgap -2", "cl_crosshair_recoil false", "cl_crosshaircolor_r 57", "viewmodel_offset_z -2"]);
+    }
+
+    #[test]
+    fn the_settings_of_the_person_come_back_after_a_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, copy) = (dir.path().join("730"), dir.path().join("kept"));
+        let files = [r"local\cfg\cs2_user_convars_0_slot0.vcfg", r"local\cfg\cs2_video.txt", r"remote\cs2_user_convars.vcfg", r"remote\cfg\cs2_preferred_items.txt"];
+        let put = |f: &str, text: &str| { let p = user.join(f); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, text).unwrap() };
+        let read = |f: &str| fs::read_to_string(user.join(f)).unwrap();
+        for f in files { put(f, "mine") }
+        put(r"remote\voice_ban.dt", "ban");
+
+        let kept = std::mem::ManuallyDrop::new(Kept::new(user.clone(), copy.clone()).unwrap());
+        for f in &files[2..] { put(f, "default") }
+        put(r"remote\voice_ban.dt", "another ban");
+        assert!(!kept.played_since());
+        put(r"remote\cs2_user_keys.vcfg", "default"); // there was none
+        kept.finish().unwrap();
+        assert!(!user.join(r"remote\cs2_user_keys.vcfg").exists());
+        assert!(files.iter().all(|f| read(f) == "mine") && !copy.exists());
+        assert_eq!(read(r"remote\voice_ban.dt"), "another ban"); // not a setting
+
+        let kept = std::mem::ManuallyDrop::new(Kept::new(user.clone(), copy.clone()).unwrap());
+        fs::remove_file(user.join(files[2])).unwrap();
+        put(files[0], "changed in the game");
+        assert!(kept.played_since());
+        kept.put_back().unwrap();
+        assert_eq!(read(files[2]), "mine");
+        assert!(copy.exists()); // only `finish` lets go of it
     }
 
     #[test]

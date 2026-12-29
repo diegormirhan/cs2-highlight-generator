@@ -52,6 +52,7 @@ impl Youtube {
         Ok(())
     }
 
+    /// A short one. Outside an upload it is of a `Youtube::default()`, which "Cancel upload" does not stop.
     fn ask(&self, options: &[(&str, &str)]) -> Res<Answer> {
         curl(Path::new("."), &[&[("max-time", "60")], options].concat(), self, &|_| ())
     }
@@ -146,11 +147,6 @@ fn curl(folder: &Path, options: &[(&str, &str)], state: &Youtube, progress: &(dy
     Ok(Answer::read(&String::from_utf8_lossy(&out)))
 }
 
-/// A short one.
-fn ask(options: &[(&str, &str)]) -> Res<Answer> {
-    Youtube::default().ask(options)
-}
-
 fn bearer(key: &str) -> String {
     format!("Authorization: Bearer {key}")
 }
@@ -242,14 +238,14 @@ pub fn set_keys(state: &Youtube, id: &str, secret: &str) -> Res<()> {
 
 /// Whether Google knows the keys, and whether they are of a desktop app: only these may answer to this PC. Nobody signs in.
 fn check(keys: &Keys) -> Res<()> {
-    let r = token(keys, &[("grant_type", "refresh_token"), ("refresh_token", "1//none")])?;
+    let r = token(keys, &[("grant_type", "refresh_token"), ("refresh_token", "1//none")], &Youtube::default())?;
     if r.code == 0 {
         return Err(problem(&r));
     }
     if r.body["error"] != "invalid_grant" { // what it says of a sign-in that does not exist, with good keys
         return Err(tr!("Google does not know these keys. Check whether you copied both of them whole.", "O Google não reconheceu essas chaves. Veja se copiou as duas inteiras.").into());
     }
-    let r = ask(&[("url", page(&keys.id, "http://127.0.0.1:1", "none", "none")?.as_str())])?;
+    let r = Youtube::default().ask(&[("url", page(&keys.id, "http://127.0.0.1:1", "none", "none")?.as_str())])?;
     if r.header("location").is_some_and(|to| to.contains("/error")) {
         return Err(tr!("These keys are not of a desktop app. In Google Cloud, create an OAuth client of the type Desktop app.", "Essas chaves não são de um app para computador. No Google Cloud, crie um cliente OAuth do tipo App para computador.").into());
     }
@@ -303,11 +299,7 @@ fn wait(door: &TcpListener, state: &str, going: impl Fn() -> bool) -> Res<Option
 }
 
 /// Asks Google for a key, in exchange for `with`.
-fn token(keys: &Keys, with: &[(&str, &str)]) -> Res<Answer> {
-    request_token(keys, with, &Youtube::default())
-}
-
-fn request_token(keys: &Keys, with: &[(&str, &str)], state: &Youtube) -> Res<Answer> {
+fn token(keys: &Keys, with: &[(&str, &str)], state: &Youtube) -> Res<Answer> {
     let fields: Vec<String> = [("client_id", keys.id.as_str()), ("client_secret", &keys.secret)].iter().chain(with).map(|(k, v)| format!("{k}={v}")).collect();
     let mut options = vec![("url", "https://oauth2.googleapis.com/token")];
     options.extend(fields.iter().map(|f| ("data-urlencode", f.as_str())));
@@ -324,11 +316,11 @@ pub fn sign_in(state: &Youtube) -> Res<()> {
     let (proof, ours) = (random()?, random()?);
     win::browse(page(&keys.id, &back, &proof, &ours)?.as_str())?;
     let Some(code) = wait(&door, &ours, || state.turn.load(Relaxed) == turn)? else { return Ok(()) };
-    let r = token(&keys, &[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &proof), ("redirect_uri", &back)])?;
+    let r = token(&keys, &[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &proof), ("redirect_uri", &back)], &Youtube::default())?;
     let (Some(key), Some(token)) = (r.body["access_token"].as_str(), r.body["refresh_token"].as_str()) else {
         return Err(t!("Google did not finish the sign-in. Try again. ({})", "O Google não concluiu o acesso. Tente de novo. ({})", r.body["error"].as_str().unwrap_or("?")));
     };
-    let mine = ask(&[("url", &format!("{API}/youtube/v3/channels?part=snippet&mine=true")), ("header", &bearer(key))])?;
+    let mine = Youtube::default().ask(&[("url", &format!("{API}/youtube/v3/channels?part=snippet&mine=true")), ("header", &bearer(key))])?;
     if mine.code != 200 {
         return Err(problem(&mine));
     }
@@ -340,19 +332,15 @@ pub fn sign_in(state: &Youtube) -> Res<()> {
 pub fn sign_out(state: &Youtube) -> Res<()> {
     state.turn.fetch_add(1, Relaxed);
     if let Some(a) = load::<Account>(ACCOUNT) {
-        let _ = ask(&[("url", "https://oauth2.googleapis.com/revoke"), ("data-urlencode", &format!("token={}", a.token))]); // without internet, at least here
+        let _ = Youtube::default().ask(&[("url", "https://oauth2.googleapis.com/revoke"), ("data-urlencode", &format!("token={}", a.token))]); // without internet, at least here
     }
     forget(ACCOUNT)
 }
 
 /// The key of the requests, which lasts an hour.
-fn access() -> Res<String> {
-    upload_access(&Youtube::default())
-}
-
-fn upload_access(state: &Youtube) -> Res<String> {
+fn access(state: &Youtube) -> Res<String> {
     let a: Account = load(ACCOUNT).ok_or(tr!("Sign in to YouTube first.", "Entre no YouTube primeiro."))?;
-    let r = request_token(&keys()?, &[("grant_type", "refresh_token"), ("refresh_token", &a.token)], state)?;
+    let r = token(&keys()?, &[("grant_type", "refresh_token"), ("refresh_token", &a.token)], state)?;
     if r.body["error"] == "invalid_grant" {
         let _ = forget(ACCOUNT);
         return Err(tr!("The sign-in to YouTube expired. Sign in again.", "O acesso ao YouTube venceu. Entre de novo.").into());
@@ -381,6 +369,7 @@ pub fn publish(handle: AppHandle, entry: Entry, privacy: String, kids: bool, pub
     std::thread::spawn(move || {
         let sent = library::save(entry).and_then(|e| send(&handle, &e, &privacy, kids, publish_at));
         let gave_up = handle.state::<Youtube>().stop.load(Relaxed);
+        let gave_up = gave_up && sent.as_ref().err().is_none_or(|e| e != unconfirmed()); // this one the person has to know
         if let Some(e) = sent.as_ref().err().filter(|_| !gave_up) {
             log(&format!("YouTube: {e}"));
         }
@@ -418,17 +407,19 @@ fn send(handle: &AppHandle, entry: &Entry, privacy: &str, kids: bool, publish_at
     let (state, video) = (handle.state::<Youtube>(), Path::new(&entry.video));
     let size = video.metadata().map_err(|_| t!("The file is no longer at {}.", "O arquivo não está mais em {}.", entry.video))?.len();
     if size == 0 { return Err(tr!("The video is empty.", "O vídeo está vazio.").into()) }
-    let key = upload_access(&state)?;
+    let key = access(&state)?;
     let session = begin(API, &key, &about(entry, privacy, kids, publish_at.as_deref())?, size, &state)?;
     let due = publish_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp());
-    let id = upload(&session, key, &|| upload_access(&state), video, size, &state, &|percent| tell(handle, |u| u.percent = percent), due)?;
+    let id = upload(&session, key, &|| access(&state), video, size, &state, &|percent| tell(handle, |u| u.percent = percent), due)?;
     let mut warnings = Vec::new();
     if let Err(e) = library::link_youtube(&entry.video, &id, publish_at) {
         log(&format!("YouTube: the video is there, but the list was not saved: {e}"));
         warnings.push(tr!("Uploaded, but the local link could not be saved. Do not upload again.", "Enviado, mas não foi possível salvar o link local. Não envie de novo.").to_string());
     }
     tell(handle, |u| (u.state, u.percent, u.id) = ("thumbnail", 100.0, id.clone()));
-    if !entry.thumbnail.is_empty() {
+    if state.stop.load(Relaxed) {
+        warnings.push(tr!("It had already arrived when you canceled. If you do not want it, delete it in YouTube Studio.", "Ele já tinha chegado quando você cancelou. Se não quiser o vídeo, exclua no YouTube Studio.").to_string());
+    } else if !entry.thumbnail.is_empty() {
         if let Err(e) = thumbnail(&id, entry, &state) { warnings.push(e); }
     }
     Ok(warnings.join(" "))
@@ -458,10 +449,27 @@ fn rest_of(video: &Path, from: u64, state: &Youtube) -> Res<tempfile::TempPath> 
     Ok(rest.into_temp_path())
 }
 
-/// Sends the file and returns the id of the video. When the connection drops, asks YouTube how much arrived and goes on from there.
+fn unconfirmed() -> &'static str {
+    tr!("Upload not confirmed. Check YouTube Studio before trying again.", "Envio sem confirmação. Confira o YouTube Studio antes de tentar de novo.")
+}
+
+/// Sends the file and returns the id of the video. Once all of it went, giving up does not take it back: YouTube may have made the video
+/// and not answered yet, so one more question tells.
+fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &Path, size: u64, state: &Youtube, progress: &(dyn Fn(f64) + Sync), due: Option<i64>) -> Res<String> {
+    let (all_went, auth) = (AtomicBool::new(false), Mutex::new(key.clone()));
+    let renewed = || renew().inspect(|k| auth.lock().unwrap().clone_from(k));
+    let sent = transfer(session, key, &renewed, video, size, state, &|p| { all_went.fetch_or(p >= 100.0, Relaxed); progress(p) }, due);
+    if sent.is_ok() || !state.stop.load(Relaxed) { return sent }
+    let r = Youtube::default().ask(&[("max-time", "15"), ("url", session), ("header", &bearer(&auth.into_inner().unwrap())), ("header", &format!("Content-Range: bytes */{size}")), ("request", "PUT"), ("header", "Content-Type:"), ("data-raw", "")])?;
+    if let (200 | 201, Some(id)) = (r.code, r.body["id"].as_str().filter(|id| !id.is_empty())) { return Ok(id.into()) }
+    let whole = match r.code { 200 | 201 => true, 308 => r.header("range") == Some(&format!("bytes=0-{}", size.saturating_sub(1))), _ => all_went.into_inner() };
+    if whole { Err(unconfirmed().into()) } else { sent }
+}
+
+/// When the connection drops, asks YouTube how much arrived and goes on from there.
 /// `renew`: another key, as a long one outlives the first. `due`: when it goes public (Unix time): a video that arrives after it would
 /// be published at once, so the rest is not sent.
-fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &Path, size: u64, state: &Youtube, progress: &(dyn Fn(f64) + Sync), due: Option<i64>) -> Res<String> {
+fn transfer(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &Path, size: u64, state: &Youtube, progress: &(dyn Fn(f64) + Sync), due: Option<i64>) -> Res<String> {
     let (mut auth, mut from, mut misses) = (bearer(&key), 0u64, 0);
     let all = format!("Content-Range: bytes */{size}");
     let remaining = || due.map(|at| at - chrono::Utc::now().timestamp() - 10);
@@ -511,7 +519,7 @@ fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &P
             if known { check_time()?; }
             // If the last response was lost, allow one status-only request even at the cutoff.
             if queried && remaining().is_some_and(|s| s <= 0) {
-                return Err(tr!("Upload not confirmed. Check YouTube Studio before trying again.", "Envio sem confirmação. Confira o YouTube Studio antes de tentar de novo.").into());
+                return Err(unconfirmed().into());
             }
             misses += 1;
             if misses > 12 { // some 5 minutes without an answer
@@ -530,7 +538,7 @@ fn upload(session: &str, key: String, renew: &dyn Fn() -> Res<String>, video: &P
 }
 
 fn thumbnail(id: &str, entry: &Entry, state: &Youtube) -> Res<()> {
-    let (key, picture) = (bearer(&upload_access(state)?), Path::new(&entry.thumbnail)); // another key: sending the video may have taken more than an hour
+    let (key, picture) = (bearer(&access(state)?), Path::new(&entry.thumbnail)); // another key: sending the video may have taken more than an hour
     if library::kind_of(Path::new(&entry.video)) == Some(plan::Kind::Short) { // YouTube only takes it once the Short is processed
         let status = format!("{API}/youtube/v3/videos?part=processingDetails&id={id}");
         for _ in 0..180 {
@@ -630,6 +638,32 @@ mod tests {
         state.stop();
         assert_eq!(rest_of(&file, 1, &state).unwrap_err(), "canceled");
         assert!(state.ask(&[("url", &url)]).is_err());
+    }
+
+    #[test]
+    fn giving_up_after_the_last_byte_asks_whether_the_video_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("short.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        for (answer, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"id\":\"abc\"}", Ok("abc".to_string())),
+            ("HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-4\r\nContent-Length: 0\r\n\r\n", Err(unconfirmed().into())),
+            ("HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-2\r\nContent-Length: 0\r\n\r\n", Err("canceled".into())),
+        ] {
+            let state = std::sync::Arc::new(Youtube::default());
+            let person = state.clone();
+            let (url, fake) = server(move |door| {
+                let (s, _, body) = hear(&door, |n| n);
+                assert_eq!(body, b"video");
+                person.stop();
+                drop(s);
+                let (mut s, head, body) = hear(&door, |n| n);
+                assert!(head.contains("Content-Range: bytes */5") && body.is_empty(), "{head}");
+                s.write_all(answer.as_bytes()).unwrap();
+            });
+            assert_eq!(upload(&url, "k".into(), &|| unreachable!(), &file, 5, &state, &|_| (), None), expected);
+            fake.join().unwrap();
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ fn period(days: u32) -> (String, String) {
 }
 
 fn get(key: &str, url: &str) -> Res<Value> {
-    let r = ask(&[("url", url), ("header", &bearer(key)), ("header", "Accept-Encoding: identity")])?;
+    let r = Youtube::default().ask(&[("url", url), ("header", &bearer(key)), ("header", "Accept-Encoding: identity")])?;
     if r.code == 403 && url.starts_with(REPORTING) {
         return Err(tr!("Check the YouTube Reporting API and the permissions of this account.", "Confira a YouTube Reporting API e as permissões dessa conta.").into());
     }
@@ -54,7 +54,7 @@ fn rows(v: &Value) -> &[Value] {
 pub fn sync_uploads() -> Res<(usize, usize)> {
     let pending: Vec<_> = library::published().filter(|e| e.youtube_id.is_empty()).collect();
     if pending.is_empty() { return Ok((0, 0)) }
-    let key = access()?;
+    let key = access(&Youtube::default())?;
     let found = find_uploads(&pending, |path| get(&key, &format!("{API}/youtube/v3/{path}")))?;
     let linked = library::restore_uploads(&found)?;
     Ok((linked, pending.len() - linked))
@@ -112,7 +112,7 @@ pub fn dashboard(days: u32, video: &str) -> Res<Value> {
     let (start, end) = period(days);
     if !video.is_empty() && !valid(video) { return Err(tr!("Invalid video.", "Vídeo inválido.").into()) }
     let filter = if video.is_empty() { String::new() } else { format!("&filters=video=={video}") };
-    let key = access()?;
+    let key = access(&Youtube::default())?;
     let data = |path: &str| get(&key, &format!("{API}/youtube/v3/{path}"));
     let mine = data("channels?mine=true&part=snippet,statistics,contentDetails")?;
     let channel = &mine["items"][0];
@@ -264,12 +264,12 @@ fn add_csv(csv: &str, totals: &mut BTreeMap<String, (u64, f64)>) -> Option<()> {
 }
 
 pub fn reach(days: u32, enable: bool) -> Res<Value> {
-    let key = access()?;
+    let key = access(&Youtube::default())?;
     let jobs = reports(&key, REPORTING, "jobs")?;
     let Some(job) = jobs.iter().find(|j| j["reportTypeId"] == KIND && j["expireTime"].is_null()) else {
         if !enable { return Ok(json!({"state":"off"})) }
         let payload = json!({"reportTypeId":KIND, "name":"CS2 Highlights reach"}).to_string();
-        let r = ask(&[("url", REPORTING), ("header", &bearer(&key)), ("header", "Content-Type: application/json"), ("data", &payload)])?;
+        let r = Youtube::default().ask(&[("url", REPORTING), ("header", &bearer(&key)), ("header", "Content-Type: application/json"), ("data", &payload)])?;
         if !(200..300).contains(&r.code) { return Err(problem(&r)) }
         return Ok(json!({"state":"pending"}))
     };
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_sync_uploads() {
-        let key = access().unwrap();
+        let key = access(&Youtube::default()).unwrap();
         let published: Vec<_> = library::published().collect();
         let found = find_uploads(&published, |path| get(&key, &format!("{API}/youtube/v3/{path}"))).unwrap();
         eprintln!("{} unique matches for {} published videos", found.len(), published.len());

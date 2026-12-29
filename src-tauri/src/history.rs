@@ -44,6 +44,8 @@ struct Whole {
     past: Past,
     #[serde(default)]
     players: Option<Vec<Seat>>,
+    #[serde(default)]
+    tried: bool, // read again for the scoreboard, and it did not come whole: once is enough
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,18 +77,19 @@ fn whole(player: &str) -> Vec<Whole> {
     std::fs::read_to_string(file(player)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Backfill every missing scoreboard, including holes behind a complete recent match.
+fn complete(m: &Whole) -> bool {
+    m.players.as_ref().is_some_and(|p| [true, false].iter().all(|team| p.iter().filter(|s| s.mine == *team).count() >= 5))
+}
+
+/// Backfill every missing scoreboard once, including holes behind a complete recent match.
 fn since(old: &[Whole]) -> i64 {
-    let complete = |m: &Whole| m.players.as_ref().is_some_and(|p| {
-        [true, false].iter().all(|team| p.iter().filter(|s| s.mine == *team).count() >= 5)
-    });
-    old.iter().find(|m| !complete(m)).map_or_else(
+    old.iter().find(|m| !m.tried && !complete(m)).map_or_else(
         || old.last().map_or(0, |m| m.past.date),
         |m| m.past.date.saturating_sub(1),
     )
 }
 
-/// Steam may forget old matches, so the ones already kept stay.
+/// Steam may forget old matches, so the ones already kept stay. `new` goes back to `since(old)`, so no scoreboard is left to look for.
 fn merge(old: Vec<Whole>, new: Vec<Whole>) -> Vec<Whole> {
     let mut kept: BTreeMap<_, _> = old.into_iter().map(|m| (m.past.date, m)).collect();
     for mut m in new {
@@ -106,7 +109,7 @@ fn merge(old: Vec<Whole>, new: Vec<Whole>) -> Vec<Whole> {
         }
         kept.insert(m.past.date, m);
     }
-    kept.into_values().collect()
+    kept.into_values().map(|m| Whole { tried: !complete(&m), ..m }).collect()
 }
 
 /// The page says "Dust II", or "de_dust2" for a map it doesn't know well.
@@ -180,7 +183,7 @@ mod tests {
 
     #[test]
     fn keeps_what_steam_forgets() {
-        let m = |date, map: &str| Whole { past: Past { date, premier: true, map: map.into(), score: (13, 5), kills: 1, assists: 0, deaths: 0, mvps: 0, hs: 0, seconds: 0 }, players: None };
+        let m = |date, map: &str| Whole { past: Past { date, premier: true, map: map.into(), score: (13, 5), kills: 1, assists: 0, deaths: 0, mvps: 0, hs: 0, seconds: 0 }, players: None, tried: false };
         let all = merge(vec![m(1, "Nuke"), m(2, "Mirage")], vec![m(3, "Dust II"), m(2, "Mirage"), m(4, "de_ancient")]);
         assert_eq!(all.iter().map(|m| (m.past.date, m.past.map.as_str())).collect::<Vec<_>>(), [(1, "Nuke"), (2, "Mirage"), (3, "Dust2"), (4, "Ancient")]);
         // The file of a version that kept only my line, and one with the ten.
@@ -195,11 +198,16 @@ mod tests {
         let game = |date, n| Whole {
             past: Past { date, premier: true, map: "Nuke".into(), score: (13, 5), kills: 1, assists: 0, deaths: 0, mvps: 0, hs: 0, seconds: 1200 },
             players: Some((0..n).map(|i| Seat { id: i.to_string(), name: "A".into(), mine: i < 5, kills: 1, assists: 0, deaths: 0, hs: 0 }).collect()),
+            tried: false,
         };
         let full = game(2000, 10);
         assert_eq!(since(std::slice::from_ref(&full)), 2000);
         assert!(since(&[game(1000, 0), full.clone()]) < 1000);
         assert!(since(&[game(1000, 9), full.clone()]) < 1000);
+        // Steam no longer lists it, or lists it with nine: it is not looked for again.
+        for again in [vec![], vec![game(1000, 9)]] {
+            assert_eq!(since(&merge(vec![game(1000, 9), full.clone()], again)), 2000);
+        }
         let mut blank = full.clone();
         blank.past.seconds = 0;
         blank.players.as_mut().unwrap()[0].name.clear();

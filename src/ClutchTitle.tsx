@@ -1,5 +1,5 @@
 import { Shuffle } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { tr } from "./i18n";
 import { Group } from "./ui";
 
@@ -26,12 +26,14 @@ const PREVIEWS = import.meta.glob<string>("./titles/*.webp", { eager: true, quer
 
 /** The first picture of a preview, which starts with the letters in place: a list where everything moves is hard to choose from. */
 function Still({ src }: { src: string }) {
-  return <canvas width={320} height={180} ref={(c) => {
-    if (!c) return;
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
     const img = new Image();
-    img.onload = () => c.getContext("2d")?.drawImage(img, 0, 0, 320, 180);
+    img.onload = () => canvas.current?.getContext("2d")?.drawImage(img, 0, 0, 320, 180);
     img.src = src;
-  }} aria-hidden />;
+    return () => { img.onload = null; };
+  }, [src]);
+  return <canvas width={320} height={180} ref={canvas} aria-hidden />;
 }
 
 /** Chooses the 1xN before the video is made. `clutches`: the ones this video has; undefined outside of a match. */
@@ -51,7 +53,7 @@ export function ClutchTitle({ value, set, clutches }: { value: string; set: (id:
         const src = PREVIEWS[`./titles/${style}.webp`];
         return <button key={id} type="button" role="radio" aria-checked={chosen === id} onClick={() => set(style)}
           onPointerEnter={() => see(id)} onPointerLeave={() => see("")} onFocus={() => see(id)} onBlur={() => see("")}>
-          {over === id || chosen === id ? <img src={src} width={320} height={180} alt="" /> : <Still src={src} />}
+          {over === id ? <img src={src} width={320} height={180} alt="" /> : <Still src={src} />}
           <strong>{name}</strong>
         </button>;
       })}

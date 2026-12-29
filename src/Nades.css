@@ -18,7 +18,14 @@
 .nade-layout.playing { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
 .nade-map { position: relative; min-height: 0; container-type: size; display: grid; place-items: center; border-radius: 18px; background: #15161b; color: #a6a6ad; color-scheme: dark; overflow: hidden; }
 .nade-map > p { padding: 20px; text-align: center; }
-.nade-radar { position: relative; width: min(100cqw - 28px, (100cqh - 28px) * var(--ratio)); aspect-ratio: var(--ratio); }
+.nade-viewport { position:absolute; inset:0; overflow:hidden; }
+.nade-viewport[data-zoomed=true] { cursor:grab; touch-action:none; }
+.nade-viewport[data-zoomed=true]:active { cursor:grabbing; }
+.nade-canvas { display:grid; place-items:center; }
+.nade-zoom { position:absolute; top:10px; right:10px; display:flex; background:#202128ef; color:white; border-radius:20px; box-shadow:0 2px 8px #0004; }
+.nade-zoom button { display:grid; place-items:center; min-width:32px; height:32px; font-size:12px; font-weight:600; border-radius:18px; }
+.nade-zoom button:hover:enabled { background:#ffffff24; }
+.nade-radar { position: relative; width: calc(min(100cqw - 28px, (100cqh - 28px) * var(--ratio)) * var(--zoom)); aspect-ratio: var(--ratio); }
 .nade-radar > :is(img, svg) { position: absolute; inset: 0; width: 100%; height: 100%; }
 .nade-radar line { stroke: var(--t); stroke-width: 2; stroke-dasharray: 6 5; vector-effect: non-scaling-stroke; }
 .nade-radar line.ct { stroke: var(--ct); } .nade-radar line.both { stroke: #fff; }
@@ -52,7 +59,7 @@
 .nade-row .star { right: 4px; }
 .nade-mark { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; }
 
-.nade-picked > .back { min-height: 28px; margin-bottom: 6px; }
+:is(.nade-picked, .nade-list) > .back { justify-self: start; min-height: 28px; margin-bottom: 6px; }
 .nade-screen { position: relative; display: grid; place-items: center; text-align: center; aspect-ratio: 16 / 9; width: 100%; border-radius: 18px; overflow: hidden; background: #101014; color: #fff; }
 .nade-screen video { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
 .nade-screen iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
@@ -66,11 +73,12 @@
 
 /* On a monitor on its side: the map as wide as the window, and under it the video and the list, all at once. */
 @media (orientation: portrait) {
-  .nade-layout, .nade-layout.playing { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
-  .nade-map { container-type: inline-size; }
-  .nade-radar { width: min(100cqw - 28px, 46vh * var(--ratio)); margin-block: 14px; }
+  .nade-layout, .nade-layout.playing { flex:none; grid-template: auto auto / minmax(0, 1fr); }
+  .nade-map { width:100%; aspect-ratio:var(--ratio, 1); max-height:48vh; min-height:210px; }
+  .nade-panel { overflow:visible; }
+  .nade-layout.playing { padding-bottom:40vh; }
   .nade-list, .nade-layout.playing .nade-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 0 10px; align-content: start; }
   .nade-layout.playing .nade-list { margin-top: 18px; }
-  .nade-list > :is(h2, .empty) { grid-column: 1 / -1; }
+  .nade-list > :is(.back, h2, .empty) { grid-column: 1 / -1; }
   .nade-maps { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 }

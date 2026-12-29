@@ -301,9 +301,17 @@ pub fn starts(m: &Match, events: &[Event]) -> Vec<Start> {
 }
 
 /// What the grenades cost that `id` still had just before `tick`.
-pub fn bag(m: &Match, id: &str, from: i32, tick: i32) -> i32 {
-    let rows = between(m, from.max(tick - TICKRATE), tick - 1);
-    rows.rev().find(|i| named(&m.rows[*i]).as_deref() == Some(id)).and_then(|i| m.bags.get(i)).map_or(0, |b| price(b))
+fn bag(m: &Match, id: &str, from: i32, tick: i32) -> i32 {
+    last(m, id, from, tick - 1).and_then(|i| m.bags.get(i)).map_or(0, |b| price(b))
+}
+
+fn last(m: &Match, id: &str, from: i32, tick: i32) -> Option<usize> {
+    between(m, from.max(tick - TICKRATE), tick).rev().find(|i| named(&m.rows[*i]).as_deref() == Some(id))
+}
+
+/// The last row of a player up to a tick.
+pub fn held<'a>(m: &'a Match, id: &str, from: i32, tick: i32) -> Option<&'a [Option<i64>]> {
+    last(m, id, from, tick).map(|i| m.rows[i].as_slice())
 }
 
 /// Where each player went, until their death.
@@ -628,16 +636,12 @@ fn stem(demo: &Path) -> String {
 
 /// Whether this version already counted it.
 pub fn done(demo: &Path) -> bool {
-    let Some(me) = steam::my_steamid64() else { return false };
-    ready(demo, stats::date(demo), &me)
+    ready(demo, stats::date(demo))
 }
 
-pub(crate) fn ready(demo: &Path, date: i64, me: &str) -> bool {
-    // Cache only a successful validation, not hundreds of full replays.
-    static VALID: crate::file_cache::FileCache<()> = std::sync::Mutex::new(Vec::new());
-    let path = file(&stem(demo), date);
-    path.is_file() && crate::file_cache::cached(&VALID, 128, &path, me,
-        || read(&path, Some(me)).map(|_| ()).ok_or_else(String::new)).is_ok()
+/// Without reading it: it is never half written, and `ofdemo` counts again one that does not open.
+pub(crate) fn ready(demo: &Path, date: i64) -> bool {
+    file(&stem(demo), date).is_file()
 }
 
 fn read(file: &Path, me: Option<&str>) -> Option<Report> {
@@ -804,26 +808,6 @@ mod tests {
 
     /// Every local demo against the scoreboard inside the demo itself (the ten), Valve's history and the Stats tab (me).
     /// CS2HL_DATA=<folder> cargo test --release real_reports -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn dump() {
-        let d = std::path::PathBuf::from(std::env::var("FILE").unwrap());
-        let mut r = count(&demo::whole(&d).unwrap(), crate::tests::me().as_deref());
-        let skins = Skins::default();
-        r.radar = skins.radar(&r.map).unwrap();
-        for k in r.rounds.iter_mut().flat_map(|r| &mut r.kills) { k.weapon = plan::weapon_name(&k.weapon) }
-        for w in &mut r.weapons { w.name = plan::weapon_name(&w.weapon) }
-        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap());
-        let v = serde_json::to_value(&r).unwrap();
-        for f in [v["radar"]["image"].as_str(), v["radar"]["lower"][0].as_str()].into_iter().flatten() {
-            let f = f.rsplit('/').next().unwrap();
-            std::fs::write(out.join(format!("{f}.png")), skins.image(&format!("radar/{f}")).unwrap()).unwrap();
-        }
-        let text = serde_json::to_string(&v).unwrap();
-        eprintln!("{} {} KB, bomb {}, smokes gone {:?}", r.map, text.len() / 1024, r.rounds.iter().filter(|x| x.bomb.is_some()).count(), r.nades.iter().filter(|n| n.kind == "smoke" || n.kind == "molotov").map(|n| (n.kind.chars().next().unwrap(), n.gone.map(|g| (g - n.burst).round()))).take(14).collect::<Vec<_>>());
-        std::fs::write(out.join("report.json"), text).unwrap();
-    }
-
     #[test]
     #[ignore]
     fn real_reports() {

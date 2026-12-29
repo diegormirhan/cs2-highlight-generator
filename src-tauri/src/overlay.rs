@@ -1,0 +1,150 @@
+//! Independent, short-lived WebView. No game hooks, screen capture or polling.
+use crate::config::{app_dir, err, write_atomic, Res, Settings};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Options {
+    on: bool,
+    key: String,
+    page: String,
+    dim: u8,
+    #[serde(default)]
+    hidden: Vec<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            on: false,
+            key: "Alt+KeyG".into(),
+            page: "nades".into(),
+            dim: 45,
+            hidden: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Overlay {
+    options: Mutex<Options>,
+    toggle: Mutex<()>,
+}
+
+fn register(app: &AppHandle, key: &str) -> Res<()> {
+    let s = Settings::load();
+    let conflict = || {
+        tr!(
+            "Shortcut unavailable. Choose another.",
+            "Atalho indisponível. Escolha outro."
+        )
+        .to_string()
+    };
+    let key = key.parse::<Shortcut>().map_err(|_| conflict())?;
+    if [s.clips.key, s.replay.key]
+        .iter()
+        .any(|k| k.parse::<Shortcut>().ok() == Some(key))
+    {
+        return Err(conflict());
+    }
+    app.global_shortcut()
+        .on_shortcut(key, |app, _, event| {
+            if event.state == ShortcutState::Pressed {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(e) = overlay_toggle(app) {
+                        crate::log(&format!("Overlay: {e}"));
+                    }
+                });
+            }
+        })
+        .map_err(|_| conflict())
+}
+
+pub fn init(app: &AppHandle) {
+    let mut opts: Options = std::fs::read(app_dir().join("overlay.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice(&s).ok())
+        .unwrap_or_default();
+    if opts.on {
+        if let Err(e) = register(app, &opts.key) {
+            crate::log(&format!("Overlay: {e}"));
+            opts.on = false;
+        }
+    }
+    *app.state::<Overlay>().options.lock().unwrap() = opts;
+}
+
+#[tauri::command(async)]
+pub fn overlay_options(app: AppHandle, next: Option<Options>) -> Res<Options> {
+    let overlay = app.state::<Overlay>();
+    let mut current = overlay.options.lock().unwrap();
+    if let Some(next) = next {
+        let changed = current.key != next.key;
+        let adding = next.on && (!current.on || changed);
+        if adding {
+            register(&app, &next.key)?;
+        }
+        if let Err(e) = write_atomic(
+            &app_dir().join("overlay.json"),
+            serde_json::to_vec(&next).map_err(err)?,
+        ) {
+            if adding {
+                let _ = app.global_shortcut().unregister(next.key.as_str());
+            }
+            return Err(e);
+        }
+        if current.on && (!next.on || changed) {
+            let _ = app.global_shortcut().unregister(current.key.as_str());
+        }
+        *current = next;
+        if !current.on {
+            if let Some(win) = app.get_webview_window("overlay") {
+                let _ = win.destroy();
+            }
+        }
+    }
+    Ok(current.clone())
+}
+
+#[tauri::command(async)]
+pub fn overlay_toggle(app: AppHandle) -> Res<()> {
+    let state = app.state::<Overlay>();
+    let _guard = state.toggle.lock().unwrap();
+    if let Some(win) = app.get_webview_window("overlay") {
+        return win.destroy().map_err(err);
+    }
+    if !state.options.lock().unwrap().on {
+        return Ok(());
+    }
+    let pos = app.cursor_position().map_err(err)?;
+    let monitor = app
+        .monitor_from_point(pos.x, pos.y)
+        .map_err(err)?
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .ok_or("No monitor")?;
+    let win = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
+        .title("CS2 Highlights • Overlay")
+        .decorations(false)
+        .shadow(false)
+        .skip_taskbar(true)
+        .transparent(true)
+        .always_on_top(true)
+        .resizable(false)
+        .visible(false)
+        .build()
+        .map_err(err)?;
+    let place = || -> tauri::Result<()> {
+        win.set_position(*monitor.position())?;
+        win.set_size(*monitor.size())?;
+        win.show()?;
+        win.set_focus()
+    };
+    if let Err(e) = place() {
+        let _ = win.destroy();
+        return Err(err(e));
+    }
+    Ok(())
+}

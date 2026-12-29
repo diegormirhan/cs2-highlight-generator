@@ -16,31 +16,50 @@ const entry = (r: File): Entry => ({
 });
 
 /** The window of the app now, as the recording has it. */
-function Preview({ app }: { app: string }) {
-  const [picture, setPicture] = useState<string | null>(), attempt = useTry(); // null: the window is closed or minimized
+function Preview({ exe, minimized }: { exe: string; minimized: boolean }) {
+  const app = appName(exe);
+  const [retry, restart] = useState(0);
+  const [problem, fail] = useState("");
+  const [picture, setPicture] = useState<{ url: string; paused: boolean }>(), attempt = useTry();
   useEffect(() => {
-    let last = "";
-    const show = (jpeg?: ArrayBuffer) => {
-      URL.revokeObjectURL(last);
-      last = jpeg?.byteLength ? URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" })) : "";
-      setPicture(last || null);
-    };
-    let open = true;
-    attempt(() => api.replayPreview((jpeg) => open && show(jpeg)));
-    return () => { open = false; show(); void api.replayPreviewStop(); };
-  }, []);
+    let open = true, last = "";
+    fail("");
+    setPicture(minimized && !retry ? { url: "", paused: true } : undefined);
+    const timer = window.setTimeout(() => {
+      if (open) fail(tr("No frames received.", "A janela não enviou imagens."));
+    }, 6000);
+    api.replayPreview(exe, (frame) => {
+      if (!open) return;
+      clearTimeout(timer);
+      fail("");
+      if (frame !== "paused") {
+        if (last) URL.revokeObjectURL(last);
+        last = frame === "closed" ? "" : URL.createObjectURL(new Blob([frame], { type: "image/jpeg" }));
+      }
+      setPicture({ url: last, paused: frame === "paused" });
+    }).catch(e => { clearTimeout(timer); if (open) fail(String(e)); });
+    return () => { clearTimeout(timer); open = false; if (last) URL.revokeObjectURL(last); void api.replayPreviewStop(); };
+  }, [exe, retry]);
   return (
     <>
       <div className="preview">
-        {picture ? <img src={picture} alt={tr(`${app}, as it is recorded`, `${app}, do jeito que é gravado`)} />
-          : <p role="status">{picture === null ? tr(`Open ${app}, not minimized, to see it here.`, `Abra o ${app}, sem minimizar, para ver aqui.`) : tr("Opening…", "Abrindo…")}</p>}
+        {picture?.url && <img src={picture.url} alt={picture.paused ? tr(`Last frame of ${app}`, `Última imagem de ${app}`) : tr(`${app}, as it is recorded`, `${app}, do jeito que é gravado`)} />}
+        {problem ? <p role="alert">{problem} <Button onClick={() => restart(n => n + 1)}>{tr("Retry", "Tentar de novo")}</Button></p>
+          : picture?.paused ? <p role="status">{picture.url ? tr("Last frame · No new frames", "Último quadro · Sem novas imagens")
+          : tr(`${app} is minimized and isn't sending frames.`, `O ${app} está minimizado e não envia imagens.`)}</p>
+          : !picture?.url && <p role="status">{picture ? tr(`Open ${app} to see it here.`, `Abra o ${app} para ver aqui.`) : tr("Opening…", "Abrindo…")}</p>}
       </div>
-      <p className="note">{tr("This is how the replay comes out. The preview only runs while this is open.", "É assim que o replay sai. A prévia só roda enquanto isto estiver aberto.")}</p>
+      {picture?.paused && <Button onClick={() => attempt(async () => {
+        // The active capture resumes when Windows restores the source.
+        await api.replayRestore(exe);
+      })}>{tr("Restore window", "Restaurar janela")}</Button>}
+      <p className="note">{picture?.paused ? tr("Restore the window to resume live video.", "Restaure a janela para voltar a ver o vídeo ao vivo.")
+        : tr("This is how the replay comes out. The preview only runs while this is open.", "É assim que o replay sai. A prévia só roda enquanto isto estiver aberto.")}</p>
     </>
   );
 }
 
-export function Replay({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play: PlayFn }) {
+export function Replay({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play?: PlayFn }) {
   const [data, setData] = useState<ReplayData | null>(null);
   const [windows, setWindows] = useState<AppWindow[]>([]);
   const attempt = useTry(), notify = useNotify();
@@ -48,7 +67,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
   const set = (p: Partial<ReplayOptions>) => change({ replay: { ...o, ...p } });
   const { setFolder, ask } = useFolders({ settings, change });
 
-  const load = () => attempt(() => api.replayState().then(setData));
+  const load = () => attempt(() => api.replayState(!play).then(setData));
   useEffect(() => {
     load();
     const off = listen("replay", load);
@@ -59,45 +78,55 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
     look();
     addEventListener("focus", look); // the person may have opened the app just now
     return () => removeEventListener("focus", look);
-  }, []);
+  }, [data?.status.state]);
 
   const status = data?.status, app = appName(o.app);
-  const recording = status?.state === "recording";
+  const recording = o.on && status?.state === "recording";
   const say = recording ? [tr(`Recording ${app}`, `Gravando ${app}`), tr(`${keyName(o.key)} saves the last ${o.minutes} min, also with this app in the background.`, `${keyName(o.key)} salva os últimos ${o.minutes} min, também com este app em segundo plano.`)]
     : !o.on ? [tr("Replay Buffer is off", "Replay Buffer desativado"), tr("Turn it on to record the window of an app and save only the minutes you want.", "Ative para gravar a janela de um app e salvar só os minutos que você quiser.")]
-    : [tr(`Waiting for ${app}`, `Esperando ${app}`), tr("Recording starts when its window is open and not minimized.", "A gravação começa quando a janela dele estiver aberta e não minimizada.")];
-  const apps = new Map(windows.map((w): [string, string] => [w.exe.toLowerCase(), w.exe]));
-  const titles = new Map([...windows].reverse().map((w) => [w.exe.toLowerCase(), w.title])); // of the largest, which is the one filmed
-  const chosen = apps.get(o.app.toLowerCase()) ?? o.app;
-  const options = [...apps].map(([id, exe]): [string, string] => [exe, titles.get(id) === appName(exe) ? appName(exe) : `${appName(exe)} · ${titles.get(id)}`]);
+    : status?.state === "paused" ? [tr(`Recording paused · ${app}`, `Gravação pausada · ${app}`), tr("Restore the minimized window to resume recording.", "Restaure a janela minimizada para retomar a gravação.")]
+    : [tr(`Waiting for ${app}`, `Esperando ${app}`), tr("Recording starts when the app sends frames, even if minimized.", "A gravação começa quando o app envia imagens, mesmo minimizado.")];
+  const apps = new Map<string, AppWindow>();
+  for (const w of windows) {
+    const id = w.exe.toLowerCase();
+    if (!apps.has(id)) apps.set(id, w); // The largest window of each app comes first.
+  }
+  const chosen = apps.get(o.app.toLowerCase())?.exe ?? o.app;
+  const options = [...apps.values()].map(({ exe, title, minimized }): [string, string] => {
+    const name = appName(exe) + (minimized ? tr(" (minimized)", " (minimizado)") : "");
+    return [exe, title === appName(exe) ? name : `${name} · ${title}`];
+  });
   for (const exe of [chosen, "Discord.exe"]) if (!options.some(([v]) => v.toLowerCase() === exe.toLowerCase())) options.unshift([exe, tr(`${appName(exe)} (closed)`, `${appName(exe)} (fechado)`)]);
   const waiting = size(o.minutes * 60 * ((o.mbps * 1e6) / 8 + 192e3 * (o.voice ? 2 : 1)));
 
+  const controls = (
+  <Group note={tr(`While on, the last minutes take up to ${waiting} of the disk. Turning it off, or changing the app or the quality, discards what was not saved. If other people are in the call, tell them you are recording.`, `Ativado, os últimos minutos ocupam até ${waiting} do disco. Desativar, ou trocar o app ou a qualidade, descarta o que não foi salvo. Se houver outras pessoas na call, avise que você está gravando.`)}>
+    <Row label={tr("Sound", "Som")}>
+      <Segmented label={tr("Sound of the replays", "Som dos replays")} value={o.voice ? "voice" : "app"} set={(v) => set({ voice: v === "voice" })} options={[["voice", tr("App and my voice", "App e minha voz")], ["app", tr("App only", "Só o app")]]} />
+    </Row>
+    <Row label={tr("Minutes to keep", "Minutos guardados")} hint={tr("How much each replay saves", "Quanto cada replay salva")}><Slider label={tr("Minutes to keep", "Minutos guardados")} value={o.minutes} set={(minutes) => set({ minutes })} min={1} max={120} step={1} format={(v) => `${v}`} /></Row>
+    <Row label={tr("Shortcut", "Atalho")} hint={tr("Saves the replay at once", "Salva o replay na hora")}><ShortcutButton value={o.key} set={(key) => set({ key })} /></Row>
+    <Row label={tr("Resolution", "Resolução")} hint={tr("Always horizontal, with black bars when the window has another shape", "Sempre horizontal, com barras pretas quando a janela tem outro formato")}>
+      <Segmented label={tr("Resolution of the replays", "Resolução dos replays")} value={`${o.height}`} set={(v) => set({ height: Number(v) })} options={[["720", "720p"], ["1080", "1080p"], ["1440", "1440p"]]} />
+    </Row>
+    <Row label={tr("Frames per second", "Quadros por segundo")}>
+      <Segmented label={tr("Frames per second of the replays", "Quadros por segundo dos replays")} value={`${o.fps}`} set={(v) => set({ fps: Number(v) })} options={[["30", "30"], ["60", "60"]]} />
+    </Row>
+    <Row label={tr("Quality", "Qualidade")} hint={tr("Higher quality, larger file", "Mais alta, arquivo maior")}><Stepper label={tr("Quality of the replays", "Qualidade dos replays")} value={o.mbps} set={(mbps) => set({ mbps })} min={5} max={50} step={5} unit=" Mbps" /></Row>
+    <PathRow label={tr("Replays folder", "Pasta dos replays")} value={o.dir} set={(dir) => setFolder({ replay: { ...o, dir } })} empty={tr("Replays, inside the videos folder", "Replays, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
+  </Group>
+  );
   return (
     <div className="page">
-      <header className="page-head">
+      {play && <header className="page-head">
         <h1>Replay Buffer</h1>
         <div className="actions">
           {!!data?.list.length && <Button icon={<FolderOpen size={15} />} onClick={() => attempt(() => api.open(data.folder))}>{tr("Open folder", "Abrir pasta")}</Button>}
           <Options title={tr("Replay Buffer settings", "Ajustes do Replay Buffer")}>
-            <Group note={tr(`While on, the last minutes take up to ${waiting} of the disk. Turning it off, or changing the app or the quality, discards what was not saved. If other people are in the call, tell them you are recording.`, `Ativado, os últimos minutos ocupam até ${waiting} do disco. Desativar, ou trocar o app ou a qualidade, descarta o que não foi salvo. Se houver outras pessoas na call, avise que você está gravando.`)}>
-              <Row label={tr("Sound", "Som")}>
-                <Segmented label={tr("Sound of the replays", "Som dos replays")} value={o.voice ? "voice" : "app"} set={(v) => set({ voice: v === "voice" })} options={[["voice", tr("App and my voice", "App e minha voz")], ["app", tr("App only", "Só o app")]]} />
-              </Row>
-              <Row label={tr("Minutes to keep", "Minutos guardados")} hint={tr("How much each replay saves", "Quanto cada replay salva")}><Slider label={tr("Minutes to keep", "Minutos guardados")} value={o.minutes} set={(minutes) => set({ minutes })} min={1} max={120} step={1} format={(v) => `${v}`} /></Row>
-              <Row label={tr("Shortcut", "Atalho")} hint={tr("Saves the replay at once", "Salva o replay na hora")}><ShortcutButton value={o.key} set={(key) => set({ key })} /></Row>
-              <Row label={tr("Resolution", "Resolução")} hint={tr("Always horizontal, with black bars when the window has another shape", "Sempre horizontal, com barras pretas quando a janela tem outro formato")}>
-                <Segmented label={tr("Resolution of the replays", "Resolução dos replays")} value={`${o.height}`} set={(v) => set({ height: Number(v) })} options={[["720", "720p"], ["1080", "1080p"], ["1440", "1440p"]]} />
-              </Row>
-              <Row label={tr("Frames per second", "Quadros por segundo")}>
-                <Segmented label={tr("Frames per second of the replays", "Quadros por segundo dos replays")} value={`${o.fps}`} set={(v) => set({ fps: Number(v) })} options={[["30", "30"], ["60", "60"]]} />
-              </Row>
-              <Row label={tr("Quality", "Qualidade")} hint={tr("Higher quality, larger file", "Mais alta, arquivo maior")}><Stepper label={tr("Quality of the replays", "Qualidade dos replays")} value={o.mbps} set={(mbps) => set({ mbps })} min={5} max={50} step={5} unit=" Mbps" /></Row>
-              <PathRow label={tr("Replays folder", "Pasta dos replays")} value={o.dir} set={(dir) => setFolder({ replay: { ...o, dir } })} empty={tr("Replays, inside the videos folder", "Replays, dentro da pasta de vídeos")} clear={tr("Use the default", "Usar a padrão")} />
-            </Group>
+            {controls}
           </Options>
         </div>
-      </header>
+      </header>}
 
       <section className={`recorder ${recording ? "on" : ""}`} aria-label={tr("Recording", "Gravação")}>
         <span className="rec-dot" aria-hidden />
@@ -116,7 +145,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
             <Dialog.Overlay className="scrim" />
             <Dialog.Content className="sheet preview-sheet" aria-describedby={undefined}>
               <header><Dialog.Title>{tr("Preview", "Prévia")} · {app}</Dialog.Title><Dialog.Close asChild><Button look="plain" aria-label={tr("Close", "Fechar")} icon={<X size={18} />} /></Dialog.Close></header>
-              <Preview app={app} />
+              <Preview exe={chosen} minimized={!!apps.get(chosen.toLowerCase())?.minimized} />
             </Dialog.Content>
           </Dialog.Portal>
         </Dialog.Root>
@@ -127,7 +156,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
         <Row label="App" hint={tr("Only its window is recorded, never the whole screen", "Só a janela dele é gravada, nunca a tela inteira")}><Select label={tr("App to record", "App a gravar")} value={chosen} set={(v) => set({ app: v })} options={options} /></Row>
       </Group>
 
-      <section className="group">
+      {!play ? controls : <section className="group">
         <h2>{tr("Saved replays", "Replays salvos")}</h2>
         {data?.list.length === 0 && <p className="note">{tr("No replays yet. The ones you save show up here.", "Nenhum replay ainda. Os que você salvar aparecem aqui.")}</p>}
         <div className="grid">
@@ -153,7 +182,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
             );
           })}
         </div>
-      </section>
+      </section>}
       {ask}
     </div>
   );

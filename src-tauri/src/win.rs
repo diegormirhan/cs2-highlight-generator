@@ -81,6 +81,14 @@ pub struct Window {
     area: i32,
     pub exe: String,
     pub title: String,
+    pub minimized: bool,
+}
+
+/// GetClientRect can be empty and GetWindowRect only the icon while minimized.
+fn restored(w: HWND) -> Option<RECT> {
+    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(w, &mut placement).ok()? };
+    Some(placement.rcNormalPosition)
 }
 
 /// The windows a person sees as open, minimized ones included, the largest first. None of this app nor of the desktop
@@ -96,8 +104,10 @@ pub fn windows() -> Vec<Window> {
         if IsWindowVisible(w).as_bool() && hidden == 0 && !tool && pid != std::process::id() && w != GetShellWindow() {
             let n = GetWindowTextW(w, &mut title) as usize;
             if n > 0 {
+                let minimized = IsIconic(w).as_bool();
+                if minimized { r = restored(w).unwrap_or(r); }
                 let area = (r.right - r.left) * (r.bottom - r.top);
-                (*(to.0 as *mut Vec<Window>)).push(Window { window: w.0 as isize, pid, area, exe: String::new(), title: String::from_utf16_lossy(&title[..n]) });
+                (*(to.0 as *mut Vec<Window>)).push(Window { window: w.0 as isize, pid, area, minimized, exe: String::new(), title: String::from_utf16_lossy(&title[..n]) });
             }
         }
         true.into()
@@ -112,7 +122,18 @@ pub fn windows() -> Vec<Window> {
     out
 }
 
-/// Open and not minimized: it can be filmed.
+/// A Replay Buffer source may still submit frames while minimized.
+pub fn minimized(window: isize) -> bool {
+    let w = HWND(window as _);
+    unsafe { IsIconic(w).as_bool() && IsWindowVisible(w).as_bool() }
+}
+
+/// Open and not minimized.
+/// Restore only on request, leaving focus with the preview.
+pub fn restore_preview(window: isize) -> bool {
+    !minimized(window) || unsafe { ShowWindowAsync(HWND(window as _), SW_SHOWNOACTIVATE).as_bool() }
+}
+
 pub fn showing(window: isize) -> bool {
     let w = HWND(window as _);
     unsafe { IsWindow(Some(w)).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }
@@ -122,6 +143,9 @@ pub fn showing(window: isize) -> bool {
 pub fn inside(window: isize) -> (i32, i32) {
     let mut r = RECT::default();
     let _ = unsafe { GetClientRect(HWND(window as _), &mut r) };
+    if (r.right <= 0 || r.bottom <= 0) && minimized(window) {
+        if let Some(p) = restored(HWND(window as _)) { return (p.right - p.left, p.bottom - p.top); }
+    }
     (r.right, r.bottom)
 }
 

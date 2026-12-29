@@ -242,7 +242,7 @@ export function Match({ demos, best, summary, settings: saved, change: save, bus
               </Row>
             </>}
           </Group>
-          <EffectsAndEditing settings={settings} change={change} gaps={view?.gaps} clutches={view?.strip.flatMap((c) => c.clutch ? [{ round: c.round, against: c.clutch }] : [])} />
+          <EffectsAndEditing settings={settings} change={change} clutches={view?.strip.flatMap((c) => c.clutch ? [{ round: c.round, against: c.clutch }] : [])} />
           {!whole && (
             <Group title={tr("Big effects", "Efeitos grandes")} note={settings.auto_effects ? undefined : view?.notice ?? tr("One for each round at most, with a round free between two of them.", "No máximo um por round, com um round livre entre dois deles.")}>
               <SwitchRow label={tr("Automatic", "Automático")} hint={tr("In at least 8 of each 10 rounds, each time a different one, and in all with 3 kills or more", "Em pelo menos 8 de cada 10 rounds, cada vez um diferente, e em todos com 3 kills ou mais")} on={settings.auto_effects} set={(auto_effects) => change({ auto_effects })} />
