@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Crosshair, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
+import { PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Minus, Palette, Settings as Gear, Scissors, Square, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -22,7 +22,7 @@ const Downloads = lazy(() => import("./Downloads").then(m => ({ default: m.Downl
 const Optimize = lazy(() => import("./Optimize").then(m => ({ default: m.Optimize })));
 const Replay = lazy(() => import("./Replay").then(m => ({ default: m.Replay })));
 const Skins = lazy(() => import("./Skins").then(m => ({ default: m.Skins })));
-const Coach = lazy(() => import("./Coach").then(m => ({ default: m.Coach })));
+const OverlaySettings = lazy(() => import('./OverlaySettings'));
 const Nades = lazy(() => import("./Nades").then(m => ({ default: m.Nades })));
 const Stats = lazy(() => import("./Stats").then(m => ({ default: m.Stats })));
 const Clips = lazy(() => import("./Clips").then(m => ({ default: m.Clips })));
@@ -37,12 +37,12 @@ const OFFER = {
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "coach" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
-const DEPTH: Record<View, number> = { coach: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "overlay" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { overlay: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
-const paint = ({ theme, accent, glass: liquid, less_motion, zoom }: Settings) => {
+const paint = ({ theme, accent, glass: liquid, glass_background, less_motion, zoom }: Settings) => {
   const root = document.documentElement;
   root.style.colorScheme = theme === "auto" ? "light dark" : theme;
   win.setTheme(theme === "auto" ? null : theme).catch(() => {});
@@ -50,7 +50,8 @@ const paint = ({ theme, accent, glass: liquid, less_motion, zoom }: Settings) =>
   root.classList.toggle("still", less_motion);
   MotionGlobalConfig.skipAnimations = less_motion;
   void api.zoom(zoom).catch(() => {});
-  void glass(liquid && !matchMedia("(prefers-reduced-transparency: reduce)").matches).catch(() => {});
+  const allowed = !matchMedia("(prefers-reduced-transparency: reduce)").matches;
+  void glass(liquid && allowed, glass_background && allowed).catch(() => {});
 };
 
 function App({ first }: { first: Settings }) {
@@ -94,7 +95,16 @@ function App({ first }: { first: Settings }) {
     return () => clearTimeout(t);
   }, [settings]);
 
-  useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.less_motion, settings.zoom]);
+  // Both windows share one settings writer, including its debounce after the overlay closes.
+  useEffect(() => {
+    const channel = new BroadcastChannel("recorder-options");
+    channel.onmessage = ({data}) => {
+      if (data === "read") channel.postMessage(now.current.settings);
+      else change(data);
+    };
+    return () => channel.close();
+  }, []);
+  useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.glass_background, settings.less_motion, settings.zoom]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => { // as in a browser
       const { zoom } = now.current.settings, to = { "+": ZOOMS.find((z) => z > zoom), "=": ZOOMS.find((z) => z > zoom), "-": ZOOMS.findLast((z) => z < zoom), "0": 100 }[e.key];
@@ -208,8 +218,8 @@ function App({ first }: { first: Settings }) {
           {tab("replay", ["replay"], "Replay Buffer", History)}
           {tab("analytics", ["analytics"], "YouTube", ChartLine)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
-          {tab("coach", ["coach"], tr("Analysis", "Análise"), Crosshair)}
           {tab("nades", ["nades"], "Nades", Bomb)}
+          {tab("overlay", ["overlay"], "Overlay", PanelsTopLeft)}
           {tab("skins", ["skins"], "Skins", Palette)}
           {tab("optimize", ["optimize"], tr("Optimization", "Otimização"), Gauge)}
           {tab("download", ["download"], tr("Download music", "Baixar música"), Get)}
@@ -264,7 +274,7 @@ function App({ first }: { first: Settings }) {
               {view === "clips" && <Clips settings={settings} change={change} play={play} />}
               {view === "replay" && <Replay settings={settings} change={change} play={play} />}
               {view === "analytics" && <Analytics settings={() => go("settings")} />}
-              {view === "coach" && <Coach matches={() => go("matches")} />}
+              {view === "overlay" && <OverlaySettings />}
               {view === "nades" && <Nades />}
               {view === "stats" && <Stats matches={() => go("matches")} />}
               {view === "download" && <Downloads settings={settings} change={change} tools={() => go("settings")} />}

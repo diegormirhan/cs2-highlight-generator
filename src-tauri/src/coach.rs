@@ -2,12 +2,13 @@
 //! the ten players, as they are who I am compared with. Who sees whom is ours: from the eyes to six points of the body,
 //! against the walls of the map (`walls::Sight`), the smokes and the flashes. In 98% of the kills that went through no wall, it finds none.
 //! A mistake costs what it took from the chance of winning the round (`Kill::swing`), less what a teammate took back.
+//! Why someone died comes from how the two stood when they came into view (`Stand`).
 //! The counting of each match is kept in `coach\`: it stays after the demo is deleted, and the tips come from it.
 use crate::cine::{self, Smoke, Track, EYE};
 use crate::config::{app_dir, err, write_atomic, Res, Settings};
 use crate::demo::{Event, Match, TICKRATE};
 use crate::plan::WEAPONS;
-use crate::report::{self, named, who, Moment, Report, Start, Tip};
+use crate::report::{self, held, named, who, Moment, Report, Start, Tip};
 use crate::stats::{gun, name};
 use crate::steam;
 use crate::walls::Sight;
@@ -18,14 +19,14 @@ use std::sync::{Arc, Mutex};
 
 type V3 = [f64; 3];
 
-const VERSION: u32 = 3; // changes with what is counted: a match whose demo is still here is counted again
+const VERSION: u32 = 4; // changes with what is counted: a match whose demo is still here is counted again
 const STEP: i32 = 2; // ticks between two looks at everybody
 const TRADE: i32 = 5 * TICKRATE;
-const REACH: f64 = 800.0; // units (15 m) from who dies to a teammate who can still avenge them: 1 death in 4 is avenged up to there, 1 in 15 beyond
-const LAST: usize = 15; // matches my usual value comes from
+const CLEARS: i32 = 20 * TICKRATE; // a smoke can be seen through from here on, 2 s before its end: of 63 kills across older ones, CS2 says 2 went through smoke
+const FAR: f64 = 800.0; // units, 15 m
+const LAST: usize = 15; // matches: what the Analysis tab speaks of, and where my usual value comes from
 const SLOW: f64 = 650.0; // ms from sight to the first hit: the slowest quarter of 3549 fights of everybody takes longer; the middle one takes 500
 const AWAY: f64 = 5.0; // degrees from the head: closer than that, the crosshair was already there
-const HURRY: f64 = 90.0; // seconds into the round: a T without the bomb planted can wait no more
 const SURE: f64 = 2.0; // standard errors: with less, luck alone makes a tip
 
 // ---------- who sees whom ----------
@@ -70,7 +71,7 @@ impl Eyes {
         let events = m.events();
         let gone = |e: &Event| events.iter().find(|x| x.0.name == "smokegrenade_expired" && x.int("entityid") == e.int("entityid") && x.0.tick > e.0.tick).map(|x| x.0.tick);
         let smokes = events.iter().filter(|e| e.0.name == "smokegrenade_detonate")
-            .map(|e| Smoke { up: e.0.tick, gone: gone(e).unwrap_or(e.0.tick + 21 * TICKRATE), at: [e.float("x"), e.float("y"), e.float("z")] }).collect();
+            .map(|e| Smoke { up: e.0.tick, gone: gone(e).unwrap_or(i32::MAX).min(e.0.tick + CLEARS), at: [e.float("x"), e.float("y"), e.float("z")] }).collect();
         let mut blind: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
         for e in events.iter().filter(|e| e.0.name == "player_blind") {
             let long = ((e.float("blind_duration") - FADE).max(0.0) * f64::from(TICKRATE)) as i32;
@@ -118,6 +119,22 @@ impl Eyes {
         }
         first
     }
+    /// When the contact `v` died in began: one of the two on the screen of the other, never lost by both for more than half a second.
+    /// 8 looks a second, as in the duels `Stand` was measured on. None: over 3 s before, or never.
+    fn contact(&self, a: &str, v: &str, tick: i32, from: i32) -> Option<i32> {
+        const LOOK: i32 = TICKRATE / 8;
+        let (mut first, mut last, mut gap) = (None, tick, 6 * LOOK);
+        for t in (from..=tick - (tick - from).rem_euclid(LOOK)).rev().step_by(LOOK as usize) {
+            if self.sees(a, v, t) || self.sees(v, a, t) { (first, last, gap) = (Some(t), t, 4 * LOOK) } else if last - t > gap { break }
+            if tick - last > 3 * TICKRATE { return None }
+        }
+        first
+    }
+    /// How far to the side `v` is from where `a` looks, in degrees.
+    fn aside(&self, a: &str, v: &str, tick: i32) -> Option<f64> {
+        let (a, v) = (self.at(a, tick)?, self.at(v, tick)?);
+        Some((((v[1] - a[1]).atan2(v[0] - a[0]).to_degrees() - a[4] + 540.0).rem_euclid(360.0) - 180.0).abs())
+    }
     /// How far the middle of the screen of `a` is from the head of `v`, in degrees.
     fn off(&self, a: &str, v: &str, tick: i32) -> Option<f64> {
         Some(degrees(&self.aim(a, tick)?, &sub(&eye(self.at(v, tick)?), &eye(self.at(a, tick)?))))
@@ -159,11 +176,10 @@ struct Kind {
     least: u32, // events in a match for it to say something
 }
 const fn kind(id: &'static str, unit: &'static str, more: bool, middle: bool, least: u32) -> Kind { Kind { id, unit, more, middle, least } }
-/// The first `TELL` go along with the rating of the ten in each match (rank correlation over 22 matches, from 0.2 to 0.5:
-/// `real_measures`), so they can become tips; `accuracy` has no plays of its own, as its tip is the one of `spray`. The others
-/// stay between -0.15 and 0.1: too rare or too even in one match to say who played well. They are only shown.
-const TELL: usize = 9;
-const KINDS: [Kind; 16] = [
+/// They go along with the impact of the same player in the other rounds of the match (correlation of 0.11 to 0.24, in 22 matches halved
+/// three ways). Avenging teammates, leads lost, deaths alone and grenades did not, so nothing is said of them. `accuracy` has no plays
+/// of its own, as its tip is the one of `spray`.
+const KINDS: [Kind; 7] = [
     kind("crosshair", "°", false, true, 6),
     kind("damage_time", "ms", false, true, 6),
     kind("accuracy", "%", true, false, 40),
@@ -171,16 +187,8 @@ const KINDS: [Kind; 16] = [
     kind("spray", "%", true, false, 25),
     kind("stopping", "%", true, false, 10),
     kind("openings", "%", true, false, 4),
-    kind("trades", "%", true, false, 5),
-    kind("lead", "%", false, false, 5),
-    kind("alone", "%", false, false, 6),
-    kind("avenged", "%", true, false, 6),
-    kind("blind", "%", false, false, 6),
-    kind("flashes", "", true, false, 5),
-    kind("mates", "", false, false, 5),
-    kind("he", "", true, false, 4),
-    kind("unused", "", false, false, 6),
 ];
+const PLAIN: Kind = kind("", "", true, false, 1); // only a sum: rounds, duels, deaths of a cause
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Tally {
@@ -216,7 +224,8 @@ impl Tally {
         if k.unit == "%" { return [other, self.value(k).unwrap_or(0.0)].map(|p| p * (100.0 - p)).iter().fold(400.0, |a, b| b.max(a)).sqrt() / n.sqrt() }
         let mut all = self.all.clone();
         all.sort_by(f32::total_cmp);
-        1.253 * f64::from(all[all.len() * 3 / 4] - all[all.len() / 4]) / 1.349 / n.sqrt()
+        // 1.3: my matches differ from each other that much more than these events alone say (`real_luck`).
+        1.3 * 1.253 * f64::from(all[all.len() * 3 / 4] - all[all.len() / 4]) / 1.349 / n.sqrt()
     }
 }
 
@@ -258,6 +267,42 @@ struct Facts {
     unread: Option<String>, // the map, if its walls could not be read: it has no aim measures
 }
 
+/// How a player stood when a duel began, in log odds of winning it: a logistic regression on 2992 duels of 22 matches. It says who wins
+/// in 0.55 of log loss with the map left out (0.69: a coin; 0.67: only the guns and the armor).
+struct Stand { odds: f64, health: i64, causes: [(&'static str, f64); 6] }
+
+/// Why someone died. After the ones of `Stand`: `aim`, they stood better and lost; `even`, no clear mistake; `unknown`, no contact in the last 3 s.
+const CAUSES: [&str; 9] = ["screen", "hands", "many", "close", "blind", "low", "aim", "even", "unknown"];
+const PART: f64 = 0.12; // of the loss, for a cause to be the one told; from 0.08 to 0.2 the order of the causes is the same
+const BETTER: f64 = 0.55; // chance, to have stood better: two alike have 0.51 as CT and 0.49 as T
+
+impl Stand {
+    /// `aside`: degrees to the enemy; `many`: another one sees them; `near`: units to the enemy.
+    fn new((health, armor, item): (i64, i64, i64), aside: f64, blind: bool, many: bool, near: f64) -> Stand {
+        // The numbers of the items of CS2.
+        let (gun, armed) = match item {
+            7 | 8 | 10 | 13 | 16 | 39 | 60 => (0.0, true),
+            9 | 11 | 38 | 40 => (0.45, true), // snipers
+            14 | 17 | 19 | 23..=29 | 33..=35 => (-0.38, true), // submachine guns, shotguns and machine guns
+            1..=4 | 30 | 32 | 36 | 61 | 63 | 64 => (-0.81, true),
+            _ => (0.0, false),
+        };
+        let hurt = -1.36 * (100 - health.clamp(0, 100)) as f64 / 100.0;
+        let causes = [("screen", if aside > 53.0 { -2.02 } else { 0.0 }), ("hands", if armed { 0.0 } else { -1.69 }), ("many", if many { -0.56 } else { 0.0 }),
+            ("close", if gun > 0.0 && near < 500.0 { -1.10 } else { 0.0 }), ("blind", if blind { -0.60 } else { 0.0 }), ("low", hurt)];
+        Stand { odds: gun + causes.iter().map(|c| c.1).sum::<f64>() - if armor == 0 { 0.36 } else { 0.0 }, health, causes }
+    }
+    /// The main cause of losing to `foe`, how much of the loss is its own, and the chance there was. `side`: 1 is CT.
+    fn why(&self, foe: &Stand, side: usize) -> (&'static str, f64, f64) {
+        let chance = |odds: f64| 1.0 / (1.0 + (-odds).exp());
+        let odds = self.odds - foe.odds + if side == 1 { 0.05 } else { -0.05 };
+        let was = chance(odds);
+        let (id, part) = self.causes.iter().filter(|c| c.0 != "low" || self.health <= 40)
+            .map(|c| (c.0, 1.0 - (1.0 - chance(odds - c.1)) / (1.0 - was))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        if part >= PART { (id, part, was) } else { (if was >= BETTER { "aim" } else { "even" }, 1.0, was) }
+    }
+}
+
 struct Shot { tick: i32, gun: String, hit: bool, seen: bool, still: bool, low: bool, burst: usize, from: i32 } // `low`: crouched; `burst`: shots of the one it is in, which starts at `from`
 struct Hurt { tick: i32, a: String, v: String, gun: String, head: bool }
 
@@ -297,7 +342,7 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
     let me = r.me.clone().unwrap_or_default();
     let mut rows: BTreeMap<String, BTreeMap<&'static str, Tally>> = BTreeMap::new();
     let mut put = |p: &str, id: &'static str, x: f64, apart: bool| {
-        let k = KINDS.iter().chain(&EXTRA).find(|k| k.id == id).unwrap();
+        let k = KINDS.iter().find(|k| k.id == id).unwrap_or(&PLAIN);
         rows.entry(p.into()).or_default().entry(id).or_default().put(k, x, apart);
     };
     let mut plays: Vec<Play> = vec![];
@@ -314,6 +359,7 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
         let alive = |p: &str, t: i32| s.who.contains_key(p) && died.get(p).is_none_or(|d| t < *d);
         let mates = |p: &str, t: i32| -> Vec<&String> { s.who.keys().filter(|q| *q != p && side(q) == side(p) && alive(q, t)).collect() };
         let foes = |p: &str, t: i32| s.who.keys().filter(|q| enemies(p, q) && alive(q, t)).count();
+        let gear = |p: &str, t: i32| held(m, p, s.from, t).map(|r| (r[11].unwrap_or(100), r[12].unwrap_or(0), r[13].unwrap_or(0)));
         // Who killed `k.by` after it, in time to avenge the victim.
         let avenger = |k: &report::Kill| deaths.iter().find(|d| k.by.as_ref() == Some(&d.victim) && (k.tick..=k.tick + TRADE).contains(&d.tick) && d.by.as_ref().is_some_and(|b| enemies(b, &d.victim)));
         // What the death of the victim cost in the end.
@@ -356,7 +402,6 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
             }
         }
 
-        let mut avenged = HashSet::new();
         for k in &deaths {
             let v = k.victim.as_str();
             let duel = k.by.as_deref().filter(|a| enemies(a, v));
@@ -366,38 +411,28 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
                 put(a, "faced", 1.0, true);
                 put(v, "faced", 0.0, true);
             }
-            let near = mates(v, k.tick).iter().filter_map(|q| eyes.far(q, v, k.tick)).fold(f64::INFINITY, f64::min);
             let lost = lost(k);
-            put(v, "blind", eyes.blinded(v, k.tick) as i32 as f64, true);
-            put(v, "unused", f64::from(report::bag(m, v, s.from, k.tick)), true);
-            if near.is_finite() {
-                put(v, "alone", (near > REACH) as i32 as f64, true);
-                put(v, "avenged", avenger(k).is_some() as i32 as f64, true);
+            let stood = eyes.contact(a, v, k.tick, s.from).and_then(|t| {
+                let stand = |p: &str, foe: &str| {
+                    let many = s.who.keys().any(|q| q != foe && enemies(p, q) && (t..=k.tick.min(t + TICKRATE / 2)).step_by(TICKRATE as usize / 8).any(|t| alive(q, t) && alive(p, t) && eyes.sees(q, p, t)));
+                    let (at, to) = (eyes.at(p, t)?, eyes.at(foe, t)?);
+                    let d = sub(&eye(at), &eye(to));
+                    Some(Stand::new(gear(p, t)?, eyes.aside(p, foe, t)?, eyes.blinded(p, t), many, dot(&d, &d).sqrt()))
+                };
+                let (me_, foe) = (stand(v, a)?, stand(a, v)?);
+                Some((me_.why(&foe, side(v)?), t, me_.health))
+            });
+            let (cause, part, chance) = stood.map_or(("unknown", 1.0, 0.0), |s| s.0);
+            put(v, cause, lost * part, true);
+            if let Some((_, t, health)) = stood.filter(|_| v == me && cause != "even") {
+                let says = match cause { "screen" => eyes.aside(v, a, t).unwrap_or(0.0), "low" => health as f64, _ => chance * 100.0 };
+                play(cause, false, k.tick, lost * part, a, says, 0.0);
             }
             if k.opening {
                 put(a, "openings", 1.0, true);
                 put(v, "openings", 0.0, true);
                 if a == me { play("openings", true, k.tick, k.swing, v, sec(k.tick), 0.0) }
             }
-            // The teammates close enough to avenge this one, if nobody else did nor the round ended before.
-            let by = avenger(k).and_then(|d| d.by.as_ref());
-            let late = by.is_none() && s.end < k.tick + TRADE;
-            let close: Vec<&String> = mates(v, k.tick).into_iter().filter(|q| !late && eyes.far(q, v, k.tick).is_some_and(|d| d <= REACH)).collect();
-            for q in close.iter().copied() {
-                if by.map_or(!alive(q, k.tick + TICKRATE), |b| b != q) { continue } // or who died with them
-                put(q, "trades", by.is_some() as i32 as f64, true);
-                if *q != me { continue }
-                match avenger(k) {
-                    Some(d) => if avenged.insert(d.tick) { play("trades", true, d.tick, d.swing, v, sec(d.tick) - sec(k.tick), 0.0) }, // one kill may avenge two
-                    None => {
-                        // Who answered some other way, or died trying, did not stand by.
-                        let then = k.tick..=k.tick + TRADE;
-                        let busy = deaths.iter().any(|d| then.contains(&d.tick) && (d.victim == me || d.by.as_ref() == Some(&me) && enemies(&me, &d.victim))) || hurts.iter().any(|h| then.contains(&h.tick) && h.a == me && h.v == a);
-                        if !busy { play("trades", false, k.tick, k.swing / close.len() as f64, v, eyes.far(q, v, k.tick).unwrap_or(0.0), 0.0) }
-                    }
-                }
-            }
-
             if a == me && gun(&k.weapon) && !sniper(&k.weapon) {
                 let all: Vec<&Shot> = shots.get(&me).into_iter().flatten().filter(|x| x.seen && (k.tick - 2 * TICKRATE..=k.tick).contains(&x.tick)).collect();
                 let hits = all.iter().filter(|x| x.hit).count();
@@ -409,10 +444,6 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
             let mut died = |id: &str, a_: f64, b: f64| play(id, false, k.tick, lost, a, a_, b);
             let ct = side(v) == Some(1);
             if k.opening { died("openings", sec(k.tick), ct as i32 as f64) }
-            let (ours, theirs) = (mates(v, k.tick).len() + 1, foes(v, k.tick));
-            // Whose turn it is to go to the others, by the bomb and the clock, has no lead to wait on.
-            let hurry = if rd.plant.is_some_and(|p| p <= sec(k.tick)) { ct } else { !ct && sec(k.tick) > HURRY };
-            if ours > theirs && !rd.won && !hurry && lost > 0.0 { died("lead", ours as f64, theirs as f64) }
             // The duel itself, only with the enemy in sight and a gun in my hands that is not a sniper.
             let hand = here.iter().find(|e| e.0.name == "player_death" && e.0.tick == k.tick && who(e, "user").as_deref() == Some(v)).map_or(String::new(), |e| e.str("user_active_weapon_name"));
             if !WEAPONS.iter().any(|w| w.1 == hand && gun(w.0) && !sniper(w.0)) { continue }
@@ -430,28 +461,18 @@ fn count(m: &Match, r: &Report, eyes: &Eyes) -> Facts {
             let moving = rifles.iter().filter(|x| !x.still).count();
             if moving * 2 > rifles.len() { died("stopping", moving as f64, rifles.len() as f64) }
             let hit = at_them.iter().filter(|x| x.hit).count();
-            let far = eyes.far(v, a, k.tick).is_some_and(|d| d > REACH); // up close, a long burst is right
+            let far = eyes.far(v, a, k.tick).is_some_and(|d| d > FAR); // up close, a long burst is right
             if far && rifles.len() >= 5 && rifles.iter().any(|x| x.burst >= 5) && hit <= 1 { died("spray", hit as f64, rifles.len() as f64) }
             if hits.len() >= 2 && hits.iter().all(|h| !h.head) { died("heads", hits.len() as f64, 0.0) }
         }
 
-        // The rounds a side was ahead in men, and lost.
-        for t in 0..2 {
-            let of = |t: usize, tick: i32| s.who.iter().filter(|p| p.1 .0 == t && alive(p.0, tick)).count();
-            let ahead = deaths.iter().any(|k| of(t, k.tick + 1) > of(1 - t, k.tick + 1) && of(1 - t, k.tick + 1) > 0);
-            let ours = s.who.get(&me).is_some_and(|w| w.0 == t) || !s.who.contains_key(&me) && r.players.iter().any(|p| p.mine && side(&p.id) == Some(t));
-            if ahead { for p in s.who.iter().filter(|p| p.1 .0 == t) { put(p.0, "lead", (rd.won != ours) as i32 as f64, true) } }
-        }
-
-        for g in r.nades.iter().filter(|g| g.round == s.n && s.who.contains_key(&g.by)) {
-            match g.kind.as_str() {
-                "flash" => {
-                    put(&g.by, "flashes", f64::from(g.enemies), true);
-                    put(&g.by, "mates", f64::from(g.mates), true);
-                }
-                "he" => put(&g.by, "he", f64::from(g.damage), true),
-                _ => {}
-            }
+        // Left alone: did the round go better than its chance?
+        let alone = |t: i32| alive(&me, t) && mates(&me, t).is_empty();
+        if let Some(k) = deaths.iter().find(|k| alone(k.tick + 1) && foes(&me, k.tick + 1) > 0).filter(|_| !alone(s.from)) {
+            let p = rd.chance.iter().rev().find(|c| c.0 <= k.t).map_or(0.0, |c| c.1);
+            put(&me, "clutch", rd.won as i32 as f64, true);
+            put(&me, "clutch_chance", p, true);
+            put(&me, "clutch_luck", p * (1.0 - p), true);
         }
     }
     let rows = r.players.iter().map(|p| {
@@ -524,6 +545,20 @@ fn others(of: &[Facts], k: &Kind) -> Vec<f64> {
     all
 }
 
+/// The one rule of the two groups, here, in the tips and in the causes: `better` is how much better I am than the others, `error` how much
+/// of it luck can be. Some(true): great; Some(false): needs improvement; None: too close to tell.
+fn group(better: f64, error: f64) -> Option<bool> {
+    (better.abs() >= SURE * error.max(1e-6)).then_some(better > 0.0)
+}
+
+/// How much better than the middle one of the others I am in a measure, in standard errors, and the group it gives.
+fn beyond(k: &Kind, tally: &Tally, others: &[f64]) -> Option<(f64, Option<bool>)> {
+    if tally.n < k.least || others.len() < 5 { return None }
+    let lobby = median(others.to_vec())?;
+    let (better, error) = ((tally.value(k)? - lobby) * if k.more { 1.0 } else { -1.0 }, tally.error(k, lobby));
+    Some((better / error.max(1e-6), group(better, error)))
+}
+
 /// My usual value: the middle one of my last matches.
 fn usual(past: &[Facts], k: &Kind) -> Option<f64> {
     let last: Vec<f64> = past.iter().rev().filter_map(|f| f.rows.iter().find(|r| r.me)?.of.get(k.id).filter(|t| t.n >= k.least)?.value(k)).take(LAST).collect();
@@ -531,38 +566,31 @@ fn usual(past: &[Facts], k: &Kind) -> Option<f64> {
     median(last)
 }
 
-/// What to say about `now`, one match or the last ones: at most 3 things to fix, the dearest first, and 2 to keep.
-fn tips(now: &[Facts], past: &[Facts]) -> Vec<Tip> {
-    let many = now.len() > 1;
-    struct Case<'a> { k: &'a Kind, edge: f64, fix: bool, say: Said }
-    let cases: Vec<Case> = KINDS[..TELL].iter().filter_map(|k| {
-        let (tally, others) = (mine(now, k.id), others(now, k));
-        if tally.n < k.least || others.len() < 5 { return None }
-        let (value, lobby, usual, best) = (tally.value(k)?, median(others.clone())?, usual(past, k), others[(others.len() - 1) * 3 / 4]);
-        // How far my value is from another one, in standard errors: above 0 it is better.
-        let than = |x: f64| (value - x) * if k.more { 1.0 } else { -1.0 } / tally.error(k, x).max(1e-6);
-        let mine = usual.map_or(0.0, than);
-        // Clearly worse than the middle one of them; or than my usual, if not as good as them either.
-        let fix = than(lobby) <= -SURE || mine <= -SURE && than(lobby) < 0.0;
-        let edge = if usual.is_none() || mine >= 0.5 { than(lobby) } else { 0.0 }; // what is always so is no news
-        Some(Case { k, edge, fix, say: Said { value, usual, others: lobby, best, n: tally.n, matches: now.len(), up: mine >= 1.0 } })
+/// What to say about a match: at most 3 things to fix, the dearest first, and 2 to keep.
+fn tips(now: &Facts, past: &[Facts]) -> Vec<Tip> {
+    struct Case<'a> { k: &'a Kind, edge: f64, good: bool, say: Said }
+    let one = std::slice::from_ref(now);
+    let cases: Vec<Case> = KINDS.iter().filter_map(|k| {
+        let (tally, others) = (mine(one, k.id), others(one, k));
+        let (edge, good) = beyond(k, &tally, &others)?;
+        Some(Case { k, edge, good: good?, say: Said { value: tally.value(k)?, usual: usual(past, k), others: median(others)?, n: tally.n } })
     }).collect();
-    let mut told: HashSet<(i64, i32)> = HashSet::new();
-    let plays = |k: &Kind, good: bool, told: &HashSet<(i64, i32)>| -> Vec<(i64, &Play)> {
-        now.iter().flat_map(|f| f.plays.iter().map(|p| (f.date, p))).filter(|(d, p)| p.id == k.id && p.good == good && !told.contains(&(*d, p.tick))).collect()
+    let mut told: HashSet<i32> = HashSet::new();
+    let plays = |k: &Kind, good: bool, told: &HashSet<i32>| -> Vec<&Play> {
+        now.plays.iter().filter(|p| p.id == k.id && p.good == good && !told.contains(&p.tick)).collect()
     };
     let mut out = vec![];
-    let mut left: Vec<&Case> = cases.iter().filter(|c| c.fix).collect();
+    let mut left: Vec<&Case> = cases.iter().filter(|c| !c.good).collect();
     while out.len() < 3 {
         // A death already told belongs to that tip: the others count without it.
-        let next = left.iter().enumerate().map(|(i, c)| { let p = plays(c.k, false, &told); (p.iter().map(|p| p.1.cost).sum::<f64>(), i, p) })
-            .filter(|x| if many { x.2.len() >= 5 && x.0 >= 1.0 } else { x.2.len() >= 3 && x.0 >= 0.3 }).max_by(|a, b| a.0.total_cmp(&b.0));
+        let next = left.iter().enumerate().map(|(i, c)| { let p = plays(c.k, false, &told); (p.iter().map(|p| p.cost).sum::<f64>(), i, p) })
+            .filter(|x| x.2.len() >= 3 && x.0 >= 0.3).max_by(|a, b| a.0.total_cmp(&b.0));
         let Some((cost, i, plays)) = next else { break };
-        told.extend(plays.iter().map(|(d, p)| (*d, p.tick)));
+        told.extend(plays.iter().map(|p| p.tick));
         let c = left.remove(i);
         out.push(tip(c.k, false, Some(cost), &c.say, plays));
     }
-    let mut good: Vec<&Case> = cases.iter().filter(|c| !c.fix && c.edge >= if many { 2.0 } else { 1.0 }).collect();
+    let mut good: Vec<&Case> = cases.iter().filter(|c| c.good).collect();
     good.sort_by(|a, b| b.edge.total_cmp(&a.edge));
     let praise: Vec<_> = good.into_iter().filter_map(|c| {
         let plays = plays(c.k, true, &HashSet::new());
@@ -581,50 +609,40 @@ fn shown(k: &Kind, x: f64) -> String {
     match k.unit { "%" => format!("{x:.0}%"), "ms" => format!("{x:.0} ms"), _ => format!("{}°", decimal(x, 1)) }
 }
 
-/// The numbers of a tip. `others`: the middle one of them; `best`: their best quarter; `up`: better than my usual.
-struct Said { value: f64, usual: Option<f64>, others: f64, best: f64, n: u32, matches: usize, up: bool }
+/// The numbers of a tip. `others`: the middle one of them.
+struct Said { value: f64, usual: Option<f64>, others: f64, n: u32 }
 
-fn tip(k: &Kind, good: bool, cost: Option<f64>, s: &Said, mut plays: Vec<(i64, &Play)>) -> Tip {
+fn tip(k: &Kind, good: bool, cost: Option<f64>, s: &Said, plays: Vec<&Play>) -> Tip {
     let count = plays.len() as i32;
-    let ct = plays.iter().filter(|p| p.1.b == 1.0).count() * 2 > plays.len();
-    plays.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
-    plays.truncate(6);
-    plays.sort_by_key(|p| (p.0, p.1.tick));
-    let many = s.matches > 1;
+    let ct = plays.iter().filter(|p| p.b == 1.0).count() * 2 > plays.len();
     let (title, text) = words(k.id, good, count, ct);
-    let (value, others, best) = (shown(k, s.value), shown(k, s.others), shown(k, s.best));
-    let mut numbers = match (many, good) {
-        (false, _) => t!("In this match it was {value}, over {} plays; for the others, {others}.", "Nesta partida foram {value}, em {} lances; para os outros, {others}.", s.n),
-        (_, false) => t!("In your last {} matches it was {value}; for the others, {others}, and {best} for the best quarter of them.", "Nas suas últimas {} partidas foram {value}; para os outros, {others}, e {best} para o melhor quarto deles.", s.matches),
-        _ => t!("In your last {} matches it was {value}; for the others, {others}.", "Nas suas últimas {} partidas foram {value}; para os outros, {others}.", s.matches),
-    };
-    if !good && s.up { numbers += tr!(" You are already better than before.", " Você já melhorou em relação a antes.") }
+    let (value, others) = (shown(k, s.value), shown(k, s.others));
+    let numbers = t!("In this match it was {value}, over {} plays; for the others, {others}.", "Nesta partida foram {value}, em {} lances; para os outros, {others}.", s.n);
     Tip {
         id: k.id.into(), kind: if good { "keep" } else { "fix" }.into(), title, text: format!("{text} {numbers}"), count,
         cost: cost.map(|c| (c * 10.0).round() / 10.0).filter(|c| *c > 0.0), usual: s.usual.map(|u| shown(k, u)), value,
-        moments: plays.into_iter().map(|(date, p)| Moment { round: p.round, tick: p.tick, t: p.t, note: note(p), matched: many.then_some(date) }).collect(),
+        moments: moments(plays.into_iter().map(|p| (None, p)).collect()),
     }
+}
+
+/// The 6 dearest plays, in order. With the date of the match, when they are of several.
+fn moments(mut plays: Vec<(Option<i64>, &Play)>) -> Vec<Moment> {
+    plays.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
+    plays.truncate(6);
+    plays.sort_by_key(|p| (p.0, p.1.tick));
+    plays.into_iter().map(|(matched, p)| Moment { round: p.round, tick: p.tick, t: p.t, note: note(p), matched }).collect()
 }
 
 /// The name of a measure and what it counts.
 fn about(id: &str) -> (&'static str, &'static str) {
     match id {
-        "crosshair" => (tr!("Crosshair placement", "Posição da mira"), tr!("How far you turn from the moment the enemy appears to your first hit. Without snipers.", "Quanto você vira a mira desde que o inimigo aparece até o primeiro acerto. Sem snipers.")),
-        "damage_time" => (tr!("Time to hit", "Tempo até acertar"), tr!("From the moment the enemy appears to your first hit. More than 1 s doesn't count.", "Desde que o inimigo aparece até o primeiro acerto. Mais de 1 s não conta.")),
-        "accuracy" => (tr!("Accuracy", "Precisão"), tr!("Shots that hit, with an enemy in sight. Without snipers.", "Tiros que acertam, com um inimigo à vista. Sem snipers.")),
-        "heads" => (tr!("Shots to the head", "Tiros na cabeça"), tr!("Of the shots that hit. Without snipers.", "Dos tiros que acertam. Sem snipers.")),
-        "spray" => (tr!("Spray", "Spray"), tr!("Shots that hit, in rifle bursts of 3 or more with an enemy in sight.", "Tiros que acertam, em rajadas de rifle de 3 ou mais com um inimigo à vista.")),
-        "stopping" => (tr!("Stopping to shoot", "Parar para atirar"), tr!("Rifle shots that leave with you slow enough for them to be precise.", "Tiros de rifle que saem com você devagar o bastante para serem precisos.")),
-        "openings" => (tr!("First duel of the round", "Primeiro duelo do round"), tr!("Of the ones you were in, how many you won.", "Dos que você disputou, quantos venceu.")),
-        "trades" => (tr!("Avenging teammates", "Vingar colegas"), tr!("Teammates who died up to 15 m from you, and whose killer you killed within 5 s.", "Colegas que morreram a até 15 m de você e que você vingou em até 5 s.")),
-        "alone" => (tr!("Deaths alone", "Mortes sozinho"), tr!("With no teammate up to 15 m away, close enough to avenge you.", "Sem nenhum colega a até 15 m, perto o bastante para vingar você.")),
-        "avenged" => (tr!("Deaths avenged", "Mortes vingadas"), tr!("A teammate killed who killed you within 5 s.", "Um colega matou quem matou você em até 5 s.")),
-        "blind" => (tr!("Deaths while blind", "Mortes cego"), tr!("With the screen still white from a flash.", "Com a tela ainda branca de uma flash.")),
-        "flashes" => (tr!("Enemies per flash", "Inimigos por flash"), tr!("The ones blind for more than 1.1 s.", "Os que ficam cegos por mais de 1,1 s.")),
-        "mates" => (tr!("Teammates per flash", "Colegas por flash"), tr!("The ones your flashes blind for more than 1.1 s.", "Os que as suas flashes cegam por mais de 1,1 s.")),
-        "he" => (tr!("Damage per HE", "Dano por HE"), tr!("Health each HE grenade takes from enemies.", "Vida que cada granada HE tira dos inimigos.")),
-        "unused" => (tr!("Grenades unused", "Granadas sem usar"), tr!("What the ones you still had when dying cost, in dollars.", "Quanto custaram, em dólares, as que ainda estavam com você ao morrer.")),
-        _ => (tr!("Leads lost", "Vantagens perdidas"), tr!("Rounds your team lost after having more players alive.", "Rounds que seu time perdeu depois de ter mais jogadores vivos.")),
+        "crosshair" => (tr!("Crosshair placement", "Posição da mira"), tr!("How far your crosshair still was from the enemy when they appeared. The less, the better: you were already looking at the right place. Snipers don't count.", "Quanto você ainda precisou virar a mira quando o inimigo apareceu. Quanto menos, melhor: você já olhava para o lugar certo. Sniper não conta.")),
+        "damage_time" => (tr!("Time to hit", "Tempo até acertar"), tr!("How long it takes from the enemy appearing to your first hit. The less, the better. Only the ones under 1 s count.", "Quanto tempo passa entre o inimigo aparecer e o seu primeiro acerto. Quanto menos, melhor. Só contam os de até 1 s.")),
+        "accuracy" => (tr!("Accuracy", "Precisão"), tr!("Of every 100 shots with an enemy in sight, how many hit. Snipers don't count.", "De cada 100 tiros com um inimigo à vista, quantos acertam. Sniper não conta.")),
+        "heads" => (tr!("Shots to the head", "Tiros na cabeça"), tr!("Of every 100 shots that hit, how many hit the head. Snipers don't count.", "De cada 100 tiros que acertam, quantos pegam na cabeça. Sniper não conta.")),
+        "spray" => (tr!("Spray", "Spray"), tr!("Holding the trigger of a rifle for 3 shots or more, with an enemy in sight: of every 100 of them, how many hit.", "Segurando o gatilho do rifle por 3 tiros ou mais, com um inimigo à vista: de cada 100 deles, quantos acertam.")),
+        "stopping" => (tr!("Stopping to shoot", "Parar para atirar"), tr!("Of every 100 rifle shots with an enemy in sight, how many you fire standing nearly still. On the run, the bullet doesn't go where you aim.", "De cada 100 tiros de rifle com um inimigo à vista, quantos você dá quase parado. Correndo, a bala não vai para onde você mira.")),
+        _ => (tr!("First duel of the round", "Primeiro duelo do round"), tr!("When the first kill of the round is between you and an enemy, how often it is yours.", "Quando a primeira kill do round sai entre você e um inimigo, quantas vezes ela é sua.")),
     }
 }
 
@@ -643,10 +661,7 @@ fn words(id: &str, good: bool, n: i32, ct: bool) -> (String, String) {
         ("stopping", _) => (tr!("You stop before you shoot", "Você para antes de atirar"), t!("{n} kills started with you still, which is what makes the first bullet go where you aim. Keep it as a habit.", "{n} kills começaram com você parado, e é isso que leva a primeira bala aonde você mira. Mantenha o hábito.")),
         ("openings", false) if ct => (tr!("Don't give away the first duel", "Não entregue o primeiro duelo"), t!("You were the first to die in {n} rounds, most of them as CT. Hold where a teammate can answer for you, and fall back after the first contact instead of looking again.", "Você foi o primeiro a morrer em {n} rounds, a maioria de CT. Segure onde um colega possa responder por você e recue depois do primeiro contato, em vez de olhar de novo.")),
         ("openings", false) => (tr!("Don't give away the first duel", "Não entregue o primeiro duelo"), t!("You were the first to die in {n} rounds. Go in after a flash, or with a teammate right behind you to answer.", "Você foi o primeiro a morrer em {n} rounds. Entre depois de uma flash, ou com um colega logo atrás para responder.")),
-        ("openings", _) => (tr!("You open the rounds", "Você abre os rounds"), t!("You had the first kill of {n} rounds. After it, slow down: with one more player, the hurry is theirs.", "A primeira kill de {n} rounds foi sua. Depois dela, desacelere: com um a mais, a pressa é deles.")),
-        ("trades", false) => (tr!("Avenge who falls beside you", "Vingue quem cai do seu lado"), t!("{n} teammates died close to you, nobody avenged them and you did not answer within 5 s. Stay a step behind who goes first, aiming where they aim.", "{n} colegas morreram perto de você, ninguém os vingou e você não respondeu em 5 s. Fique um passo atrás de quem vai primeiro, mirando onde ele mira.")),
-        ("trades", _) => (tr!("You avenge your teammates", "Você vinga os colegas"), t!("{n} times you killed who had just killed a teammate. Keep staying close to who goes first.", "{n} vezes você matou quem tinha acabado de matar um colega. Continue perto de quem vai primeiro.")),
-        _ => (tr!("With more players, let them come", "Com mais gente viva, espere por eles"), t!("{n} times you died with your team ahead, and the round was lost. With the advantage, hold in pairs instead of looking for another duel.", "{n} vezes você morreu com o seu time na frente, e o round foi perdido. Com a vantagem, segure em dupla em vez de procurar outro duelo.")),
+        _ => (tr!("You open the rounds", "Você abre os rounds"), t!("You had the first kill of {n} rounds. After it, slow down: with one more player, the hurry is theirs.", "A primeira kill de {n} rounds foi sua. Depois dela, desacelere: com um a mais, a pressa é deles.")),
     };
     (title.into(), text)
 }
@@ -666,19 +681,21 @@ fn note(p: &Play) -> String {
         ("stopping", _) => t!("{who}, standing still", "{who}, parado para atirar"),
         ("openings", false) => t!("{who} killed you {a:.0} s into the round", "{who} matou você aos {a:.0} s de round"),
         ("openings", _) => t!("{who}, {a:.0} s into the round", "{who}, aos {a:.0} s de round"),
-        ("trades", false) => t!("{who} died {:.0} m from you", "{who} morreu a {:.0} m de você", a / 52.5), // units of the map
-        ("trades", _) => t!("You avenged {who} in {} s", "Você vingou {who} em {} s", decimal(a.max(0.1), 1)),
-        _ => t!("It was {a:.0} against {b:.0} before you died to {who}", "Estava {a:.0} contra {b:.0} antes de {who} matar você"),
+        ("screen", _) => t!("{who} was {a:.0}° away from where you looked", "{who} estava a {a:.0}° de onde você olhava"),
+        ("hands", _) => t!("{who} found you without a gun in your hands", "{who} pegou você sem arma na mão"),
+        ("many", _) => t!("{who} was not the only one who saw you", "{who} não era o único que via você"),
+        ("close", _) => t!("{who} was less than 10 m from you and your sniper", "{who} estava a menos de 10 m de você e da sua sniper"),
+        ("blind", _) => t!("{who}, with your screen white", "{who}, com a sua tela branca"),
+        ("low", _) => t!("{who}, with you at {a:.0} of health", "{who}, com você em {a:.0} de vida"),
+        _ => t!("{who}, in a duel that was {a:.0}% yours", "{who}, num duelo que era {a:.0}% seu"),
     }
 }
 
 /// The tips of a counted match, against my matches before it. `date`: the one it was kept with, in ms.
 pub fn of(me: &str, date: i64) -> Vec<Tip> {
     let all = known(me);
-    all.iter().position(|f| f.date / 1000 == date / 1000).map_or(vec![], |i| tips(&all[i..=i], &all[..i]))
+    all.iter().position(|f| f.date / 1000 == date / 1000).map_or(vec![], |i| tips(&all[i], &all[..i]))
 }
-
-const EXTRA: [Kind; 2] = [kind("rounds", "", true, false, 1), kind("faced", "%", true, false, 1)];
 
 #[derive(Serialize)]
 struct Score { id: &'static str, value: u8, low: u8, high: u8, matches: usize }
@@ -690,28 +707,37 @@ const AIM: &[Weight] = &[("accuracy", 0.050, 164.), ("spray", 0.045, 258.), ("he
     ("stopping", 0.078, 103.), ("crosshair", -0.17, 50.), ("damage_time", -31., 59.)];
 const DUELS: &[Weight] = &[("kpr", 0.239, 11.), ("adr", 22.4, 10.), ("faced", 0.114, 23.), ("openings", 0.164, 9.)];
 
-fn edge(f: &Facts, weights: &[Weight]) -> Option<f64> {
+/// My sum of a measure in a match less what the others would have in as many events, and the events. Above 0 is more.
+fn beside(f: &Facts, &(id, ..): &Weight) -> Option<(f64, f64)> {
     if f.unread.is_some() { return None }
-    let mine = f.rows.iter().find(|r| r.me)?;
-    let (mut sum, mut used) = (0., 0);
-    for &(id, spread, half) in weights {
-        let total = |row: &Row| {
-            let t = row.of.get(id)?;
-            if t.n == 0 { return None }
-            let x = if id == "crosshair" {
-                if t.all.len() != t.n as usize { return None }
-                t.all.iter().map(|&v| f64::from(v).ln_1p()).sum()
-            } else { t.sum };
-            Some((x, f64::from(t.n)))
-        };
-        let Some((x, n)) = total(mine) else { continue };
-        let (mut other, mut count) = (0., 0.);
-        for (y, m) in f.rows.iter().filter(|r| !r.me).filter_map(total) { other += y; count += m }
-        if count == 0. { continue }
-        sum += (x - n * other / count) / ((n + half) * spread);
-        used += 1;
-    }
-    (used * 2 > weights.len()).then_some(sum / weights.len() as f64)
+    let total = |row: &Row| {
+        let t = row.of.get(id)?;
+        if t.n == 0 { return None }
+        let x = if id == "crosshair" {
+            if t.all.len() != t.n as usize { return None }
+            t.all.iter().map(|&v| f64::from(v).ln_1p()).sum()
+        } else { t.sum };
+        Some((x, f64::from(t.n)))
+    };
+    let (x, n) = total(f.rows.iter().find(|r| r.me)?)?;
+    let (other, count) = f.rows.iter().filter(|r| !r.me).filter_map(total).fold((0., 0.), |a, t| (a.0 + t.0, a.1 + t.1));
+    (count > 0.).then(|| (x - n * other / count, n))
+}
+
+fn edge(f: &Facts, weights: &[Weight]) -> Option<f64> {
+    let all: Vec<f64> = weights.iter().filter_map(|w| beside(f, w).map(|(x, n)| x / ((n + w.2) * w.1))).collect();
+    (all.len() * 2 > weights.len()).then(|| all.iter().sum::<f64>() / weights.len() as f64)
+}
+
+/// A number of some matches, and the 90% interval it has when whole matches are drawn again. The same one on every visit.
+fn draws<T: Copy>(of: &[T], value: impl Fn(&[T]) -> f64) -> (f64, f64, f64) {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut all: Vec<f64> = (0..1000).map(|_| value(&(0..of.len()).map(|_| {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        of[seed as usize % of.len()]
+    }).collect::<Vec<_>>())).collect();
+    all.sort_by(f64::total_cmp);
+    (value(of), all[49], all[949])
 }
 
 fn scores(recent: &[Facts]) -> Vec<Score> {
@@ -720,32 +746,54 @@ fn scores(recent: &[Facts]) -> Vec<Score> {
         let matches = values.len();
         if matches < 5 { return None }
         // Standard normal CDF approximation. Local estimate, never a global rank.
-        let score = |sum: f64| {
-            let z = sum / (matches as f64 * spread);
-            (50. * (1. + (0.79788456 * (z + 0.044715 * z.powi(3))).tanh())).round().min(99.) as u8
-        };
-        // Resample whole matches, keeping the same interval on refresh.
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut draws = [0u8; 1000];
-        for d in &mut draws {
-            *d = score((0..matches).map(|_| {
-                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                values[seed as usize % matches]
-            }).sum());
-        }
-        draws.sort_unstable();
-        Some(Score { id, value: score(values.iter().sum()), low: draws[49], high: draws[949], matches })
+        let (value, low, high) = draws(&values, |v| {
+            let z = v.iter().sum::<f64>() / (v.len() as f64 * spread);
+            (50. * (1. + (0.79788456 * (z + 0.044715 * z.powi(3))).tanh())).round().min(99.)
+        });
+        Some(Score { id, value: value as u8, low: low as u8, high: high as u8, matches })
     }).collect()
+}
+
+// ---------- why I died ----------
+
+#[derive(Serialize)]
+struct Cause { id: &'static str, count: u32, mine: f64, others: f64, more: bool, cost: f64, moments: Vec<Moment> } // `mine`, `others`: for each 100 rounds
+
+/// The causes of my deaths, the dearest first, beside how often the others die of each.
+fn causes(recent: &[Facts]) -> Vec<Cause> {
+    // Not without the walls, nor from before the causes were counted.
+    let of: Vec<&Facts> = recent.iter().filter(|f| f.unread.is_none() && f.rows.iter().any(|r| CAUSES.iter().any(|c| r.of.contains_key(*c)))).collect();
+    let sum = |me: bool, id: &str| of.iter().flat_map(|f| &f.rows).filter(|r| r.me == me).filter_map(|r| r.of.get(id)).fold((0, 0.0), |a, t| (a.0 + t.n, a.1 + t.sum));
+    let (mine, theirs) = (f64::from(sum(true, "kpr").0), f64::from(sum(false, "kpr").0));
+    if mine == 0.0 || theirs == 0.0 { return vec![] }
+    let mut all: Vec<Cause> = CAUSES.into_iter().filter_map(|id| {
+        let ((count, cost), other) = (sum(true, id), f64::from(sum(false, id).0) / theirs);
+        let due = other * mine;
+        (count > 0).then(|| Cause {
+            id, count, cost, mine: 100.0 * f64::from(count) / mine, others: 100.0 * other,
+            more: count >= 5 && group(due - f64::from(count), due.max(f64::from(count)).sqrt()) == Some(false),
+            moments: moments(of.iter().flat_map(|f| f.plays.iter().filter(|p| p.id == id).map(|p| (Some(f.date), p))).collect()),
+        })
+    }).collect();
+    all.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+    all
+}
+
+/// The rounds I was the last one alive in: how many, how many were won and how many the chance gave. Only if luck does not explain it.
+fn clutches(recent: &[Facts]) -> Option<(u32, u32, f64)> {
+    let (won, due, luck) = (mine(recent, "clutch"), mine(recent, "clutch_chance"), mine(recent, "clutch_luck"));
+    (won.n >= 20 && won.sum - due.sum >= SURE * luck.sum.sqrt()).then_some((won.n, won.sum as u32, due.sum))
 }
 
 #[derive(Serialize)]
 pub struct Coach {
     matches: usize,
+    recent: usize, // of them, how many the page speaks of
+    since: i64,    // ms, of the first of these
+    causes: Vec<Cause>,
+    clutches: Option<(u32, u32, f64)>,
     scores: Vec<Score>,
-    since: i64, // ms
-    tips: Vec<Tip>,
     measures: Vec<Measure>,
-    recent: Option<Vec<Measure>>,
 }
 
 #[derive(Serialize)]
@@ -757,16 +805,16 @@ struct Measure {
     better: &'static str,
     mine: Option<f64>,
     lobby: Option<f64>,         // the middle one of the others, each in each match
-    spread: Option<(f64, f64)>, // from their worst quarter to their best one
-    enough: bool,
-    missing: Option<u32>,
+    group: Option<bool>, // see `group`; none: too close to the others, or too few plays
+    missing: u32,        // plays, to be compared
+    moments: Vec<Moment>,
     line: Vec<Point>,
 }
 
 #[derive(Serialize)]
 struct Point { date: i64, value: f64 }
 
-/// The Analysis tab: all my matches counted, with the tips from the last ones.
+/// The Analysis tab: what my last matches say.
 pub fn all() -> Res<Coach> {
     let me = steam::my_steamid64().ok_or(tr!("Open Steam with your account to see your numbers.", "Abra a Steam com a sua conta para ver seus números."))?;
     Ok(sum(&known(&me)))
@@ -775,22 +823,22 @@ pub fn all() -> Res<Coach> {
 fn measures(all: &[Facts]) -> Vec<Measure> {
     let round = |x: f64| (x * 100.0).round() / 100.0;
     KINDS.iter().map(|k| {
-        let (tally, others, need) = (mine(all, k.id), others(all, k), k.least * 3);
+        let (tally, others) = (mine(all, k.id), others(all, k));
         let (name, what) = about(k.id);
-        let quarter = |i: usize| round(others[(others.len() - 1) * i / 4]);
+        let group = beyond(k, &tally, &others).and_then(|b| b.1);
+        let plays = |good| all.iter().flat_map(|f| f.plays.iter().filter(move |p| p.id == k.id && p.good == good).map(|p| (Some(f.date), p))).collect();
         Measure {
             id: k.id, name, what, unit: k.unit, better: if k.more { "more" } else { "less" },
-            mine: tally.value(k).map(round), lobby: median(others.clone()).map(round), spread: (others.len() >= 4).then(|| (quarter(1), quarter(3))),
-            enough: tally.n >= need, missing: (tally.n < need).then(|| need - tally.n),
+            mine: tally.value(k).map(round), lobby: median(others).map(round), group, missing: k.least.saturating_sub(tally.n),
+            moments: group.map_or(vec![], |good| moments(plays(good))),
             line: all.iter().filter_map(|f| Some(Point { date: f.date, value: round(Some(mine(std::slice::from_ref(f), k.id)).filter(|t| t.n >= k.least)?.value(k)?) })).collect(),
         }
     }).collect()
 }
 
 fn sum(all: &[Facts]) -> Coach {
-    let last = all.len().saturating_sub(LAST);
-    let recent = (last > 0).then(|| measures(&all[last..]));
-    Coach { recent, measures: measures(all), matches: all.len(), scores: scores(&all[last..]), since: all.first().map_or(0, |f| f.date), tips: tips(&all[last..], &all[..last]) }
+    let recent = &all[all.len().saturating_sub(LAST)..];
+    Coach { matches: all.len(), recent: recent.len(), since: recent.first().map_or(0, |f| f.date), causes: causes(recent), clutches: clutches(recent), scores: scores(recent), measures: measures(recent) }
 }
 
 #[cfg(test)]
@@ -801,14 +849,42 @@ mod tests {
     fn demos() -> Vec<PathBuf> { steam::list_demos(&steam::replays_dir(&steam::find_cs2("").unwrap())) }
 
     #[test]
-    fn recent_brief_excludes_older_games() {
+    fn the_page_speaks_of_the_last_matches() {
         let games: Vec<_> = (0..=LAST).map(|i| facts(i as i64, &[("accuracy", if i == 0 { 0 } else { 50 }, 100)], &[], vec![])).collect();
-        let report = sum(&games);
-        assert!(sum(&games[1..]).recent.is_none());
-        let recent = report.recent.unwrap();
-        let accuracy = recent.iter().find(|m| m.id == "accuracy").unwrap();
-        assert_eq!(accuracy.mine, Some(50.));
-        assert_eq!(accuracy.line.len(), LAST);
+        let c = sum(&games);
+        assert_eq!((c.matches, c.recent, c.since), (LAST + 1, LAST, 1));
+        let accuracy = c.measures.iter().find(|m| m.id == "accuracy").unwrap();
+        assert_eq!((accuracy.mine, accuracy.line.len()), (Some(50.), LAST));
+    }
+
+    #[test]
+    fn why_a_duel_was_lost() {
+        let rifle = |health, aside| Stand::new((health, 100, 7), aside, false, false, 900.0);
+        let is = |me: Stand, foe: Stand| me.why(&foe, 0).0;
+        assert_eq!(is(rifle(100, 90.0), rifle(100, 0.0)), "screen");
+        assert_eq!(is(rifle(20, 0.0), rifle(100, 0.0)), "low");
+        assert_eq!(is(rifle(50, 0.0), rifle(100, 0.0)), "even"); // hurt, but not so much as to be the reason
+        assert_eq!([0, 1].map(|side| rifle(100, 0.0).why(&rifle(100, 0.0), side).0), ["even"; 2]); // the side alone is no advantage
+        assert_eq!(is(rifle(100, 0.0), rifle(100, 90.0)), "aim");
+        assert_eq!(is(Stand::new((100, 100, 43), 0.0, false, false, 900.0), rifle(100, 0.0)), "hands");
+        assert_eq!(is(Stand::new((100, 100, 7), 0.0, false, true, 900.0), rifle(100, 0.0)), "many");
+        assert_eq!(["close", "even"], [300.0, 900.0].map(|d| Stand::new((80, 0, 9), 0.0, false, false, d).why(&rifle(100, 0.0), 0).0));
+        let (_, part, chance) = rifle(100, 90.0).why(&rifle(100, 0.0), 1);
+        assert!((chance - 0.122).abs() < 0.001 && (part - 0.445).abs() < 0.001, "{chance} {part}");
+    }
+
+    #[test]
+    fn causes_are_told_beside_the_others() {
+        let with = |mine: &[(&str, i32, i32)], theirs: &[(&str, i32, i32)], plays| {
+            let mut f = facts(1000, mine, theirs, plays);
+            for r in &mut f.rows { r.of.insert("kpr".into(), Tally { n: 20, ..Default::default() }); }
+            f
+        };
+        let f = with(&[("screen", 0, 8), ("low", 0, 1)], &[("screen", 0, 2), ("low", 0, 2)], vec![play("screen", false, 9, 0.4)]);
+        let all = causes(&[f.clone(), Facts { unread: Some("x".into()), ..f.clone() }, facts(5, &[("accuracy", 1, 2)], &[], vec![])]); // the last two have no causes
+        let screen = all.iter().find(|c| c.id == "screen").unwrap();
+        assert_eq!((all.len(), screen.count, screen.mine, screen.others, screen.more, screen.moments[0].matched), (2, 8, 40.0, 10.0, true, Some(1000)));
+        assert!(causes(&[with(&[("screen", 0, 3)], &[("screen", 0, 2)], vec![])]).iter().all(|c| !c.more) && causes(&[]).is_empty());
     }
 
     #[test]
@@ -841,8 +917,8 @@ mod tests {
             eprintln!("{} report {read:.1?}, measures {:.1?}, {} KB", r.map, t.elapsed() - read, file(d, &me).metadata().unwrap().len() / 1024);
         }
         let all = known(&me);
-        eprintln!("{:12} {:>5} {:>8} {:>8} {:>17} | me better in | rank with the rating, of the ten in each match", "", "n", "mine", "lobby", "worst-best 1/4");
-        for (k, m) in KINDS.iter().zip(sum(&all).measures) {
+        eprintln!("{:12} {:>5} {:>8} {:>8} {:>17} | me better in | rank with the rating, of the ten in each match", "", "n", "mine", "lobby", "great");
+        for (k, m) in KINDS.iter().zip(measures(&all)) {
             let (mut ranks, mut better, mut of) = (vec![], 0, 0);
             for f in &all {
                 let v: Vec<(f64, f64)> = f.rows.iter().filter_map(|r| Some((r.of.get(k.id).filter(|t| t.n >= k.least)?.value(k)? * if k.more { 1.0 } else { -1.0 }, r.rating))).collect();
@@ -852,7 +928,7 @@ mod tests {
             let n = ranks.len() as f64;
             let mean = ranks.iter().sum::<f64>() / n;
             let error = (ranks.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
-            eprintln!("{:12} {:5} {:8.2} {:8.2} {:>17} | {better:2} of {of:2}     | {mean:+.2} +- {error:.2} in {n}", k.id, mine(&all, k.id).n, m.mine.unwrap_or(f64::NAN), m.lobby.unwrap_or(f64::NAN), format!("{:?}", m.spread.unwrap_or_default()));
+            eprintln!("{:12} {:5} {:8.2} {:8.2} {:>17} | {better:2} of {of:2}     | {mean:+.2} +- {error:.2} in {n}", k.id, mine(&all, k.id).n, m.mine.unwrap_or(f64::NAN), m.lobby.unwrap_or(f64::NAN), format!("{:?}", m.group));
         }
     }
 
@@ -888,6 +964,8 @@ mod tests {
             tracks: HashMap::from([("1".into(), stay([0.0; 5])), ("2".into(), two), ("3".into(), stay([-500.0, 0.0, 0.0, 0.0, 0.0]))]),
             sight: Some(Arc::new(Sight::new(wall(500.0, [-100.0, 100.0]).to_vec()))), smokes: vec![], blind: HashMap::new(),
         };
+        assert_eq!((eyes.contact("1", "2", 100, 0), eyes.contact("1", "2", 20, 0), eyes.contact("2", "1", 100, 0)), (Some(40), None, Some(40)));
+        assert!((eyes.aside("1", "2", 60).unwrap() - 16.7).abs() < 0.1 && eyes.aside("1", "3", 60) == Some(180.0));
         assert!(!eyes.sees("1", "2", 20) && eyes.sees("1", "2", 60) && !eyes.sees("1", "3", 60) && eyes.sees("3", "1", 60));
         assert_eq!((eyes.since("1", "2", 100, 0), eyes.since("1", "2", 100, 80), eyes.since("1", "2", 20, 0)), (Some(40), Some(80), None));
         assert!((eyes.off("1", "2", 60).unwrap() - 16.7).abs() < 0.1);
@@ -918,17 +996,18 @@ mod tests {
 
     /// My plays with something wrong, in a round lost by 1 and 2 against 3 and 4. `four`: where 4 is; I look along x, with 3 far ahead.
     fn mistakes(ct: bool, four: [f64; 2], events: Vec<GameEvent>) -> Vec<String> {
-        let row = |id: i64| {
-            let mut r = vec![Some(100), Some(id), Some(if (id <= 2) == ct { 3 } else { 2 }), Some(1), Some(4000), Some(0), Some(0), Some(0), Some(id)];
+        let row = |tick: i64, id: i64| {
+            let mut r = vec![Some(tick), Some(id), Some(if (id <= 2) == ct { 3 } else { 2 }), Some(1), Some(4000), Some(0), Some(0), Some(0), Some(id)];
             r.resize(Match::COLS.len(), Some(0));
+            (r[11], r[12], r[13]) = (Some(100), Some(100), Some(7));
             r
         };
         let mut events = [vec![event(50, "round_start", &[])], events, vec![event(900, "round_end", &[("round", "1"), ("reason", "x"), ("winner", if ct { "T" } else { "CT" })])]].concat();
         events.sort_by_key(|e| e.tick);
-        let m = Match { map: "de_mirage".into(), people: ["1", "2", "3", "4"].map(|p| (p.into(), format!("p{p}"))).into(), freezes: vec![100], rows: (1..=4).map(row).collect(), bags: vec![vec![]; 4], events };
+        let m = Match { map: "de_mirage".into(), people: ["1", "2", "3", "4"].map(|p| (p.into(), format!("p{p}"))).into(), freezes: vec![100], rows: (100..900).step_by(16).flat_map(|t| (1..=4).map(move |id| (t, id))).map(|(t, id)| row(t, id)).collect(), bags: vec![], events };
         let eyes = Eyes {
             tracks: HashMap::from([("1".to_string(), track(|_| [0.0; 5])), ("2".into(), track(|_| [-100.0, 0.0, 0.0, 0.0, 180.0])), ("3".into(), track(|_| [3000.0, 0.0, 0.0, 0.0, 180.0])),
-                ("4".into(), track(|t| [four[0], if t < 400.0 { -9000.0 } else { four[1] }, 0.0, 0.0, 180.0]))]),
+                ("4".into(), track(|t| [four[0], if t < 400.0 { -9000.0 } else { four[1] }, 0.0, 0.0, if four[0] < 0.0 { 0.0 } else { 180.0 }]))]),
             sight: Some(Arc::new(Sight::new(vec![]))), smokes: vec![], blind: HashMap::new(),
         };
         let f = count(&m, &report::count(&m, Some("1")), &eyes);
@@ -939,20 +1018,13 @@ mod tests {
     #[test]
     fn only_real_mistakes_are_told() {
         let has = |plays: Vec<String>, id: &str| plays.iter().any(|p| p == id);
-        // 2 dies beside me: I did nothing for 5 s, or hit who did it, or killed the other one, or died.
-        let fell = |then: Vec<GameEvent>| has(mistakes(false, [900.0, 400.0], [vec![death(300, "3", "2", "AK-47")], then].concat()), "trades");
-        assert!(fell(vec![]) && fell(vec![hurt(700, "1", "3", "chest")]) && fell(vec![hurt(400, "1", "4", "chest")]));
-        assert!(!fell(vec![hurt(400, "1", "3", "chest")]) && !fell(vec![death(500, "1", "4", "AK-47")]) && !fell(vec![death(500, "4", "1", "AK-47")]));
         // 4 shows up at tick 400 and kills me 0.9 s later: away from my crosshair, already in it, sooner, or with no gun in my hands.
         let slow = |at, tick, hand| mistakes(false, at, vec![death(tick, "4", "1", hand)]);
         assert!(has(slow([900.0, 400.0], 460, "AK-47"), "damage_time") && has(slow([900.0, 400.0], 460, "AK-47"), "crosshair"));
         assert!(!has(slow([900.0, 40.0], 460, "AK-47"), "damage_time") && !has(slow([900.0, 400.0], 436, "AK-47"), "damage_time"));
-        assert_eq!(["knife_t", "C4 Explosive", "Smoke Grenade", "AWP"].map(|hand| slow([900.0, 400.0], 460, hand)), [(); 4].map(|_| vec!["openings".to_string()]));
-        // 2 against 1: waiting is right, but not for a CT with the bomb planted; and a death avenged at once took nothing.
-        let ahead = |ct, more: Vec<GameEvent>| has(mistakes(ct, [900.0, 400.0], [vec![death(300, "2", "3", "AK-47"), death(460, "4", "1", "AK-47")], more].concat()), "lead");
-        let plant = || event(350, "bomb_planted", &[]);
-        assert!(ahead(true, vec![]) && ahead(false, vec![]) && ahead(false, vec![plant()]));
-        assert!(!ahead(true, vec![plant()]) && !ahead(false, vec![death(470, "2", "4", "AK-47")]));
+        assert!(["knife_t", "C4 Explosive", "Smoke Grenade", "AWP"].iter().all(|hand| !has(slow([900.0, 400.0], 460, hand), "damage_time")));
+        // Behind me, seeing me.
+        assert!(has(slow([-900.0, 400.0], 460, "AK-47"), "screen") && !has(slow([900.0, 400.0], 460, "AK-47"), "screen"));
         // 6 shots that miss: from 17 m it is a mistake, from 9 m it is how it is done.
         let spray = |x| has(mistakes(false, [x, 0.0], (0..6).map(|i| shot(410 + i * 6, "1")).chain([death(460, "4", "1", "AK-47")]).collect()), "spray");
         assert!(spray(900.0) && !spray(500.0));
@@ -969,7 +1041,7 @@ mod tests {
             r
         };
         let m = Match {
-            map: "de_mirage".into(), people: ["1", "2", "3", "4"].map(|p| (p.into(), format!("p{p}"))).into(), freezes: vec![100], rows: vec![row(100, 1, 2), row(100, 2, 2), row(100, 3, 3), row(100, 4, 3), row(448, 1, 2)], bags: vec![vec![45]; 5],
+            map: "de_mirage".into(), people: ["1", "2", "3", "4"].map(|p| (p.into(), format!("p{p}"))).into(), freezes: vec![100], rows: vec![row(100, 1, 2), row(100, 2, 2), row(100, 3, 3), row(100, 4, 3), row(448, 1, 2)], bags: vec![],
             events: vec![event(50, "round_start", &[]), death(300, "3", "2"), shot(330, "1"), hurt(330, "1", "3", "head"), death(330, "1", "3"),
                 shot(440, "1"), shot(448, "1"), shot(456, "1"), hurt(460, "4", "1", "chest"), death(460, "4", "1"), event(900, "round_end", &[("round", "1"), ("reason", "t_killed"), ("winner", "CT")])],
         };
@@ -986,10 +1058,10 @@ mod tests {
         let of = |id: &str| me.of.get(id).map(|t| (t.n, t.sum));
         assert_eq!((of("accuracy"), of("stopping"), of("heads")), (Some((3, 1.0)), Some((3, 1.0)), Some((1, 1.0)))); // the last shot was blind
         assert_eq!(me.of["accuracy"].apart, 2); // one shot, and a burst
-        assert_eq!((of("trades"), of("openings"), of("alone"), of("blind"), of("unused"), of("lead")), (Some((1, 1.0)), None, None, Some((1, 1.0)), Some((1, 300.0)), None));
-        assert_eq!(f.rows.iter().filter_map(|r| r.of.get("lead")).map(|t| (t.n, t.sum)).collect::<Vec<_>>(), [(1, 0.0), (1, 0.0)]); // 3 and 4 were ahead and won
+        assert_eq!((of("openings"), of("clutch"), of("clutch_chance").map(|c| c.0)), (None, Some((1, 0.0)), Some(1))); // 1 is left alone, against two
+        assert_eq!(CAUSES.iter().filter_map(|c| of(c)).map(|c| c.0).sum::<u32>(), 1); // one death, one cause
         let plays: Vec<_> = f.plays.iter().map(|p| (p.id.as_str(), p.good, p.tick, p.a, p.b)).collect();
-        assert!(plays.contains(&("trades", true, 330, 0.46875, 0.0)) && plays.contains(&("stopping", true, 330, 0.0, 0.0)) && plays.contains(&("stopping", false, 460, 2.0, 2.0)), "{plays:?}");
+        assert!(plays.contains(&("stopping", true, 330, 0.0, 0.0)) && plays.contains(&("stopping", false, 460, 2.0, 2.0)), "{plays:?}");
         assert!(plays.iter().any(|p| p.0 == "crosshair" && !p.1 && p.3 > 20.0));
         assert!(f.plays.iter().all(|p| (0.0..=1.0).contains(&p.cost)));
     }
@@ -997,7 +1069,7 @@ mod tests {
     /// A match where I had `mine` (measure, yes, of how many) and the others `theirs`.
     fn facts(date: i64, mine: &[(&str, i32, i32)], theirs: &[(&str, i32, i32)], plays: Vec<Play>) -> Facts {
         let row = |me: bool, of: &[(&str, i32, i32)]| Row { me, rating: 1.0, of: of.iter().map(|(id, yes, n)| {
-            let k = KINDS.iter().find(|k| k.id == *id).unwrap();
+            let k = KINDS.iter().find(|k| k.id == *id).unwrap_or(&PLAIN);
             let mut t = Tally::default();
             for i in 0..*n { t.put(k, (i < *yes) as i32 as f64, true) }
             (id.to_string(), t)
@@ -1011,43 +1083,42 @@ mod tests {
 
     #[test]
     fn a_death_feeds_one_tip() {
-        let all = [("stopping", 5, 20), ("lead", 8, 10), ("openings", 0, 4), ("heads", 19, 20), ("trades", 0, 4)];
-        let them = [("stopping", 16, 20), ("lead", 3, 10), ("openings", 2, 4), ("heads", 4, 20), ("trades", 3, 5)];
-        let mut plays = vec![play("lead", false, 10, 0.3), play("lead", false, 20, 0.3), play("lead", false, 30, 0.2)];
+        let all = [("stopping", 5, 20), ("spray", 8, 40), ("openings", 0, 4), ("heads", 19, 20), ("accuracy", 0, 9)];
+        let them = [("stopping", 16, 20), ("spray", 20, 40), ("openings", 2, 4), ("heads", 4, 20), ("accuracy", 30, 50)];
+        let mut plays = vec![play("spray", false, 10, 0.3), play("spray", false, 20, 0.3), play("spray", false, 30, 0.2)];
         plays.extend([10, 20, 40, 50].map(|t| play("stopping", false, t, 0.25)));
         plays.extend([10, 60].map(|t| play("openings", false, t, 0.3))); // one of its two is told by another
         plays.extend([1, 2, 3].map(|t| play("heads", true, t, 0.1)));
-        plays.extend([4, 5, 6].map(|t| play("trades", false, t, 0.3))); // too few for the measure
-        let tips_ = tips(&[facts(1000, &all, &them, plays.clone())], &[]);
+        let tips_ = tips(&facts(1000, &all, &them, plays.clone()), &[]);
         assert_eq!(tips_.iter().map(|t| (t.id.as_str(), t.kind.as_str(), t.count, t.cost)).collect::<Vec<_>>(), [("stopping", "fix", 4, Some(1.0)), ("heads", "keep", 3, None)]);
         assert_eq!((tips_[0].value.as_str(), &tips_[0].usual, tips_[0].moments[0].matched), ("25%", &None, None));
 
-        // A little worse than them and far below my usual is worth a tip; as good as them, it is not.
+        // Worse than my usual but as good as the others is neither.
         let past: Vec<Facts> = (0..6).map(|d| facts(d, &[("stopping", 20, 20)], &them, vec![])).collect();
-        let now = |yes| tips(&[facts(1000, &[("stopping", yes, 20)], &them, plays.clone())], &past);
-        assert_eq!((now(15).len(), now(15)[0].usual.as_deref(), now(16).len()), (1, Some("100%"), 0));
+        let now = |yes| tips(&facts(1000, &[("stopping", yes, 20)], &them, plays.clone()), &past);
+        assert_eq!((now(16).len(), now(10)[0].usual.as_deref()), (0, Some("100%")));
         // Nor what luck gives: 13 of 20 against 80% is less than 2 standard errors. Of bursts all alike, neither is 5 of 20.
         let once = |mine: &[(&str, i32, i32)], alike: u32, plays: &[Play]| {
             let mut f = facts(1000, mine, &them, plays.to_vec());
             for t in f.rows[0].of.values_mut() { t.apart /= alike }
-            tips(&[f], &[]).len()
+            tips(&f, &[]).len()
         };
         let four = [10, 20, 40, 50].map(|t| play("stopping", false, t, 0.25));
         assert_eq!((once(&[("stopping", 13, 20)], 1, &four), once(&[("stopping", 5, 20)], 1, &four), once(&[("stopping", 5, 20)], 10, &four), once(&[("stopping", 5, 20)], 1, &four[..2])), (0, 1, 0, 0));
-        // Over many matches the best quarter of them is only a goal: as good as their middle one, there is nothing to fix.
-        let mut same: Vec<Facts> = (0..15).map(|d| facts(d, &[("stopping", 16, 20)], &them, four.to_vec())).collect();
-        for f in &mut same { for i in 1..5 { f.rows[i] = facts(0, &[("stopping", 20, 20)], &[], vec![]).rows.remove(0); f.rows[i].me = false } }
-        assert!(tips(&same, &[]).is_empty());
-        for f in &mut same { f.rows[0] = facts(0, &[("stopping", 10, 20)], &[], vec![]).rows.remove(0) }
-        assert!(tips(&same, &[])[0].text.ends_with("it was 50%; for the others, 80%, and 100% for the best quarter of them."));
         let five: Vec<Facts> = (0..5).map(|d| facts(d, &all, &them, plays.clone())).collect();
-        let many = tips(&five, &[]);
-        assert_eq!((many[0].count, many[0].moments.len(), many[0].moments[5].matched), (20, 6, Some(1)));
-        assert!(tips(&[], &[]).is_empty() && sum(&[]).matches == 0);
-        let m = &sum(&five).measures;
-        let (stopping, he) = (m.iter().find(|m| m.id == "stopping").unwrap(), m.iter().find(|m| m.id == "he").unwrap());
-        assert_eq!((stopping.mine, stopping.lobby, stopping.enough, stopping.line.len()), (Some(25.0), Some(80.0), true, 5));
-        assert_eq!((he.mine, he.lobby, he.enough, he.missing), (None, None, false, Some(12)));
+        assert_eq!(sum(&[]).matches, 0);
+        let unread: Vec<_> = five.iter().map(|f| Facts { unread: Some("x".into()), ..f.clone() }).collect();
+        assert!(sum(&unread).causes.is_empty());
+        let m = &measures(&five);
+        let (stopping, turn) = (m.iter().find(|m| m.id == "stopping").unwrap(), m.iter().find(|m| m.id == "crosshair").unwrap());
+        assert_eq!((stopping.mine, stopping.lobby, stopping.group, stopping.line.len()), (Some(25.0), Some(80.0), Some(false), 5));
+        // The tips of a match and the tab over that same match put a measure in the same group.
+        let tab = sum(&[facts(1000, &all, &them, plays.clone())]);
+        for t in &tips_ {
+            let m = tab.measures.iter().find(|m| m.id == t.id).unwrap();
+            assert_eq!((m.group, m.moments.iter().all(|x| x.matched == Some(1000))), (Some(t.kind == "keep"), true));
+        }
+        assert_eq!((turn.mine, turn.lobby, turn.group, turn.missing), (None, None, None, 6));
     }
 
     #[test]
@@ -1092,7 +1163,7 @@ mod tests {
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut draw = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
         let told = |all: &[Facts], add: f64, sums: &mut BTreeMap<(String, String), f64>| for i in 0..all.len() {
-            for t in tips(&all[i..=i], &all[..i]) { *sums.entry((t.kind, t.id)).or_default() += add }
+            for t in tips(&all[i], &all[..i]) { *sums.entry((t.kind, t.id)).or_default() += add }
         };
         let (mut real, mut luck) = (BTreeMap::new(), BTreeMap::new());
         told(&all, 1.0, &mut real);
@@ -1115,7 +1186,7 @@ mod tests {
             eprintln!("{kind}: {} real, {:.1} by luck, in {} matches", sum(&real), sum(&luck), all.len());
         }
         // Whether the error is right: how much my matches differ from each other, in errors. 1: as much as luck; more: I vary, or the error is short.
-        for (k, pool) in KINDS.iter().zip(&pool).filter(|k| k.0.unit != "") {
+        for (k, pool) in KINDS.iter().zip(&pool) {
             let Some(usual) = pool.value(k) else { continue };
             let off: Vec<f64> = all.iter().filter_map(|f| Some(mine(std::slice::from_ref(f), k.id)).filter(|t| t.n >= k.least)).map(|t| ((t.value(k).unwrap() - usual) / t.error(k, usual)).powi(2)).collect();
             eprintln!("{:12} {} events, {} apart; {:.2} in {} matches", k.id, pool.n, pool.apart, off.iter().sum::<f64>() / off.len() as f64, off.len());
@@ -1143,8 +1214,20 @@ mod tests {
         }
         let t = std::time::Instant::now();
         let all = all().unwrap();
-        eprintln!("== all {} since {} in {:.0?}; {}", all.matches, all.since, t.elapsed(), serde_json::to_string(&all.measures[0]).unwrap());
+        eprintln!("== all {} since {} in {:.0?}", all.matches, all.since, t.elapsed());
         assert_eq!(all.matches, demos.len());
-        say(all.tips);
+    }
+
+    /// The causes of the deaths and the clutches of each match, to check against another program, and the answer to the tab: CS2HL_DATA=<folder of real_measures> cargo test --release real_causes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_causes() {
+        crate::lang::set(&std::env::var("LANGUAGE").unwrap_or("en".into()));
+        for f in known(&crate::tests::me().unwrap()) {
+            let of = |me: bool| CAUSES.map(|c| f.rows.iter().filter(|r| r.me == me).filter_map(|r| r.of.get(c)).fold((0, 0.0), |a, t| (a.0 + t.n, a.1 + t.sum)));
+            let c = |id| mine(std::slice::from_ref(&f), id);
+            println!("{}", serde_json::json!({ "date": f.date, "me": of(true), "others": of(false), "clutch": [f64::from(c("clutch").n), c("clutch").sum, c("clutch_chance").sum] }));
+        }
+        println!("{}", serde_json::to_string(&all().unwrap()).unwrap()); // what the tab gets
     }
 }

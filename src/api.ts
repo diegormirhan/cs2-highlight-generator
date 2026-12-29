@@ -5,7 +5,7 @@ export const keyName = (key: string) => key.replace(/Key|Digit/, "").replaceAll(
 
 export type Settings = {
   sharecode: string; steamid: string; mode: "kills" | "match"; only_highlights: boolean; play_length: "cuts" | "uncut" | "full_round"; include_victims: boolean;
-  match_spectate_when_dead: boolean; pre: number; post: number; join_gap: number; order: "auto" | "match" | "best_last" | "custom";
+  match_spectate_when_dead: boolean; pre: number; post: number; order: "auto" | "match" | "best_last" | "custom";
   /** Order of the rounds of this video, with order "custom"; never saved. */
   rounds?: number[];
   /** The big effect chosen for some rounds of this video, or none; never saved. */
@@ -18,16 +18,16 @@ export type Settings = {
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
   replay: ReplayOptions;
   optimize: OptimizeOptions;
-  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; zoom: number; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
+  clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; glass_background: boolean; zoom: number; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
 };
 export type ClipOptions = {
   on: boolean; auto: string[]; before: number; after: number; key: string; chime: string; length: number; height: number; fps: number; mbps: number;
   sound: "game" | "all" | "none"; dir: string; at_end: boolean; disk: boolean; discord: boolean;
 };
 export type ReplayOptions = { on: boolean; app: string; voice: boolean; minutes: number; height: number; fps: number; mbps: number; key: string; dir: string };
-export type AppWindow = { exe: string; title: string };
+export type AppWindow = { exe: string; title: string; minimized: boolean };
 export type Replay = { path: string; app: string; date: number; size: number; seconds: number };
-export type ReplayData = { list: Replay[]; folder: string; status: { state: "" | "off" | "waiting" | "recording"; problem: string; saving: boolean; ready: boolean } };
+export type ReplayData = { list: Replay[]; folder: string; status: { state: "" | "off" | "waiting" | "recording" | "paused"; problem: string; saving: boolean; ready: boolean } };
 /** What happens by itself when CS2 opens. */
 export type OptimizeOptions = { calm_others: boolean; overclock: boolean };
 /** The PC in this second. Null: this PC does not tell it. `peak`: the highest numbers of the last match. */
@@ -87,8 +87,7 @@ export type Moment = { match: number; round: number; badge: string; kills: Kill[
 export type Big = "death" | "path" | "freeze" | "dive" | "travel" | "dolly" | "xray" | "orbit" | "bullet" | "angle" | "enemy" | "split";
 /** A round of the video, in its place. `big`: its effect; `can`: the ones it takes. */
 export type Card = { id: number; match: number; round: number; badge: string; seconds: number; big: Big | null; slow: boolean; clutch: number | null };
-export type KillGap = { round: number; match: number; span: number; cut: number; before: number };
-export type Preview = { player: string; map: string; stats: string; moments: Moment[]; gaps: KillGap[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
+export type Preview = { player: string; map: string; stats: string; moments: Moment[]; count: number; strip: Card[]; notice: string | null; seconds: number; shorts: Choice[] };
 /** A round Shorts can be made of, and the seconds it takes there. */
 export type Choice = { id: number; match: number; map: string; round: number; badge: string; kills: string[]; seconds: number };
 /** A program the app needs. `bundled`: comes with the app, which cannot download it. */
@@ -139,12 +138,14 @@ export const api = {
   filesToMove: (settings: Settings) => invoke<number>("files_to_move", { settings }),
   changeFolders: (settings: Settings) => invoke<{ music: string; moved: number; stayed: number; problem: string | null }>("change_folders", { settings }),
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
-  replayState: () => invoke<ReplayData>("replay_state"),
+  replayState: (statusOnly = false) => invoke<ReplayData>("replay_state", { statusOnly }),
   replayWindows: () => invoke<AppWindow[]>("replay_windows"),
-  replayPreview: (each: (jpeg: ArrayBuffer) => void) => {
+  replayRestore: (app: string) => invoke<void>("replay_restore", { app }),
+  replayPreview: (app: string, each: (frame: ArrayBuffer | "closed" | "paused") => void) => {
     const to = new Channel<ArrayBuffer>();
-    to.onmessage = each;
-    return invoke<void>("replay_preview", { to });
+    // The preview sends an empty buffer for a closed app and [1] for a suspended window.
+    to.onmessage = (frame) => each(!frame.byteLength ? "closed" : frame.byteLength === 1 ? "paused" : frame);
+    return invoke<void>("replay_preview", { app, to });
   },
   replayPreviewStop: () => invoke<void>("replay_preview_stop"),
   replaySave: () => invoke<string>("replay_save"),

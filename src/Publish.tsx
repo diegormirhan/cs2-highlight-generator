@@ -63,7 +63,7 @@ export function Publish({ entry: e, version, tags, edit, editTags, settings, cha
   };
   const mine = upload?.video === e.video ? upload : null, going = mine && mine.state !== "error" ? mine : null;
   const scheduled = useScheduled(going?.publish_at);
-  const waiting = !mine && (upload?.state === "sending" || upload?.state === "thumbnail"), percent = Math.round(mine?.percent ?? 0);
+  const waiting = !mine && (upload?.state === "sending" || upload?.state === "thumbnail"), percent = Math.floor(mine?.percent ?? 0);
   useEffect(() => { attempt(look); }, [mine?.state]); // an expired sign-in only shows up when publishing
   const signIn = () => attempt(async () => {
     setSigning(true);
@@ -134,7 +134,7 @@ export function Publish({ entry: e, version, tags, edit, editTags, settings, cha
                 : tr("By publishing, you agree with the YouTube Terms of Service.", "Ao publicar, você concorda com os Termos de Serviço do YouTube.")}</p>}
             <div className="actions">
               {going ? <>
-                {going.state === "sending" ? <Button look="danger" onClick={() => attempt(api.stopPublishing)}>{tr("Cancel upload", "Cancelar envio")}</Button>
+                {going.state === "sending" ? percent < 100 && <Button look="danger" onClick={() => attempt(api.stopPublishing)}>{tr("Cancel upload", "Cancelar envio")}</Button>
                   : scheduled ? <Button icon={<ExternalLink size={15} />} onClick={() => attempt(() => api.editSchedule(going.id))}>{tr("Manage in Studio", "Gerenciar no Studio")}</Button>
                   : <Button icon={<ExternalLink size={15} />} onClick={() => attempt(api.openPublished)}>{tr("Open on YouTube", "Abrir no YouTube")}</Button>}
                 <Button look={going.state === "sending" ? undefined : "primary"} onClick={close}>{tr("Close", "Fechar")}</Button>

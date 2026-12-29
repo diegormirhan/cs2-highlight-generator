@@ -171,6 +171,7 @@ impl Drop for Ear {
 struct Live {
     recorder: Recorder,
     shape: (u32, u32), // the room its picture has in the frame
+    minimized_since: Option<f64>,
     ears: Vec<Ear>,
     warning: Arc<Mutex<String>>,
 }
@@ -183,11 +184,12 @@ impl Live {
         let warning = Arc::new(Mutex::new(String::new()));
         let sources = [Some(Source::Program(w.pid)), o.voice.then_some(Source::Microphone)];
         let ears = sources.into_iter().flatten().map(|s| Ear::open(s, recorder.started, keep, warning.clone())).collect();
-        Ok(Self { recorder, shape: shape(w.window, o.height), ears, warning })
+        Ok(Self { recorder, shape: shape(w.window, o.height), minimized_since: w.minimized.then(clock), ears, warning })
     }
 
     /// What there is up to `end`.
     fn take(&self, end: f64) -> Take {
+        let end = self.minimized_since.map_or(end, |since| end.min(self.recorder.last_picture().unwrap_or(since).max(since)));
         let pieces = self.recorder.all();
         let from = pieces.first().map_or(end, |p| p.at);
         Take { pieces, sounds: self.ears.iter().map(|e| e.chunks.lock().unwrap().iter().cloned().collect()).collect(), from, end }
@@ -196,6 +198,16 @@ impl Live {
 
 fn shape(window: isize, height: u32) -> (u32, u32) {
     fitted(win::inside(window), height * 16 / 9, height)
+}
+
+fn source(app: &str) -> Option<win::Window> {
+    win::windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(app))
+}
+
+// A still call can legitimately have no new pictures for a long time. Only pause if
+// the window is minimized, allowing the encoder to finish any frames in flight.
+fn stalled(minimized_since: Option<f64>, last: Option<f64>, now: f64) -> bool {
+    minimized_since.is_some_and(|since| now - since.max(last.unwrap_or(since)) >= 2.0)
 }
 
 /// Filmed without stopping, from one opening of the window to its closing.
@@ -324,7 +336,7 @@ pub fn ours(dir: &Path, path: &Path) -> bool {
 
 #[derive(Clone, Default, PartialEq, Serialize)]
 pub struct Status {
-    state: &'static str, // off | waiting (for the window) | recording
+    state: &'static str, // off | waiting (for the window) | paused (no pictures while minimized) | recording
     problem: String,
     saving: bool,
     ready: bool, // there is something to save
@@ -376,35 +388,60 @@ impl Preview {
         self.0.fetch_add(1, Relaxed);
     }
 
-    pub fn show(&self, shown: impl Fn() -> bool, send: impl Fn(Vec<u8>) + Send + Clone + 'static) -> Res<()> {
+    pub fn show(&self, app: &str, shown: impl Fn() -> bool, send: impl Fn(Vec<u8>) + Send + Clone + 'static) -> Res<()> {
         let turn = self.0.fetch_add(1, Relaxed) + 1;
-        while self.0.load(Relaxed) == turn {
-            let o = Settings::load().replay;
-            let window = win::windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(&o.app) && win::showing(w.window)).filter(|_| shown());
+        while self.0.load(Relaxed) == turn && shown() {
+            let window = source(app);
             let Some(w) = window else {
                 send(vec![]); // nothing to see
                 std::thread::sleep(Duration::from_millis(700));
                 continue;
             };
+            if win::minimized(w.window) { send(vec![1]); }
+            let started = clock();
             let shaped = shape(w.window, 540);
             let filter = camera(&format!("hwnd={}", w.window), win::inside(w.window), (960, 540), 15, "scale_aspect", false) + "[v]";
             let mut child = command(&Settings::load().ffmpeg_path()?)
-                .args(args!["-loglevel", "error", "-filter_complex", filter, "-map", "[v]", "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", 4, "-pix_fmt", "yuvj420p", "-f", "mjpeg", "-flush_packets", 1, "pipe:1"])
+                .args(args!["-loglevel", "error", "-filter_complex", filter, "-map", "[v]", "-fps_mode", "passthrough", "-c:v", "mjpeg", "-threads", "1", "-q:v", 4, "-pix_fmt", "yuvj420p", "-f", "mjpeg", "-flush_packets", 1, "pipe:1"])
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(err)?;
             let _tied = win::Contained::adopt(&child);
-            let (mut from, send) = (std::io::BufReader::new(child.stdout.take().unwrap()), send.clone());
-            std::thread::spawn(move || {
+            let (mut from, picture) = (std::io::BufReader::new(child.stdout.take().unwrap()), send.clone());
+            let received = Arc::new(Mutex::new(None));
+            let latest = received.clone();
+            let reader = std::thread::spawn(move || {
                 let mut jpeg = vec![];
                 // each one ends in FF D9, that never shows up inside
                 while std::io::BufRead::read_until(&mut from, 0xd9, &mut jpeg).is_ok_and(|n| n > 0) {
-                    if jpeg.ends_with(&[0xff, 0xd9]) { send(std::mem::take(&mut jpeg)) }
+                    if jpeg.ends_with(&[0xff, 0xd9]) {
+                        *latest.lock().unwrap() = Some(clock());
+                        picture(std::mem::take(&mut jpeg));
+                    }
                 }
             });
-            while self.0.load(Relaxed) == turn && child.try_wait().is_ok_and(|e| e.is_none()) && shown() && win::showing(w.window) && shape(w.window, 540) == shaped {
+            let mut since = None;
+            while self.0.load(Relaxed) == turn && child.try_wait().is_ok_and(|e| e.is_none()) && shown() {
+                if win::minimized(w.window) {
+                    since.get_or_insert_with(clock);
+                    if stalled(since, *received.lock().unwrap(), clock()) { break; }
+                } else {
+                    since = None;
+                    if !win::showing(w.window) || shape(w.window, 540) != shaped { break; }
+                    if clock() - started > 5. && received.lock().unwrap().is_none() { break; }
+                }
                 std::thread::sleep(Duration::from_millis(300));
             }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
+            if self.0.load(Relaxed) != turn || !shown() { break; }
+            if win::minimized(w.window) {
+                send(vec![1]);
+                while self.0.load(Relaxed) == turn && shown() && win::minimized(w.window) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            } else if received.lock().unwrap().is_none() && win::showing(w.window) && shape(w.window, 540) == shaped {
+                return Err(tr!("No frames received. Try again.", "A janela não enviou imagens. Tente novamente.").into());
+            }
         }
         Ok(())
     }
@@ -463,6 +500,7 @@ fn work(handle: &AppHandle, log: fn(&str)) {
     let (mut key, mut key_problem) = (String::new(), String::new());
     let (mut picture, mut recipe) = (s.replay.picture(), None);
     let mut shaped = (0, 0); // the shape of the window in the last look
+    let mut paused = None;
     while !shared.quit.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
         let now = clock();
@@ -479,29 +517,40 @@ fn work(handle: &AppHandle, log: fn(&str)) {
         if !o.on || picture != o.picture() {
             *buffer = Buffer::default(); // its files go with it
             (picture, trouble) = (o.picture(), String::new());
+            paused = None;
         }
+        paused = paused.filter(|w| win::minimized(*w));
         if let Some(live) = &mut buffer.live {
             let asleep = now - before > 10.0; // the PC slept: that time is not part of the recording
             let died = live.recorder.child.try_wait().is_ok_and(|e| e.is_some());
             let old = now - live.recorder.started > 12.0 * 3600.0; // the time in the pieces goes back to zero after 26 h
-            if died && win::showing(live.recorder.window) {
+            let minimized = win::minimized(live.recorder.window);
+            if minimized {
+                live.minimized_since.get_or_insert(now);
+                if died || stalled(live.minimized_since, live.recorder.last_picture(), now) {
+                    paused = Some(live.recorder.window);
+                }
+            } else {
+                live.minimized_since = None;
+            }
+            if died && !minimized && win::showing(live.recorder.window) {
                 trouble = live.recorder.problem.lock().unwrap().trim().to_string();
                 log(&format!("Replay recording stopped: {trouble}"));
                 if !live.recorder.has_picture() { encoder = s.ffmpeg_path().ok().map(|f| pick_encoder(&f, &[])) }
             }
             // Resized: another start puts it back in the middle, once the person has let it go.
-            let moved = slow && {
+            let moved = slow && !minimized && {
                 let seen = shape(live.recorder.window, o.height);
                 std::mem::replace(&mut shaped, seen) == seen && seen != live.shape
             };
-            if died || old || asleep || moved || !win::showing(live.recorder.window) || recipe != Some((o.minutes, o.voice)) {
+            if died || old || asleep || moved || paused.is_some() || (!minimized && !win::showing(live.recorder.window)) || recipe != Some((o.minutes, o.voice)) {
                 buffer.stop(if asleep { before } else { now });
-                tried = if died { now } else { -100.0 };
+                tried = if died && !minimized { now } else { -100.0 };
             }
         }
-        if o.on && buffer.live.is_none() && now - tried > 3.0 {
+        if o.on && buffer.live.is_none() && paused.is_none() && now - tried > 3.0 {
             tried = now - 2.0; // looks for the window every second
-            if let Some(w) = win::windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(&o.app) && win::showing(w.window)) {
+            if let Some(w) = source(&o.app) {
                 tried = now;
                 let made = fs::create_dir_all(waiting()).map_err(err).and_then(|_| s.ffmpeg_path()).and_then(|f| {
                     // not HEVC: a long replay would take minutes to become H.264
@@ -532,7 +581,8 @@ fn work(handle: &AppHandle, log: fn(&str)) {
                 trouble = l.recorder.problem.lock().unwrap().lines().next().unwrap_or_default().into(); // it works again, or the disk is full
             }
         }
-        let state = if !o.on { "off" } else if buffer.live.is_some() { "recording" } else { "waiting" };
+        let state = if !o.on { "off" } else if paused.is_some() { "paused" }
+            else if filming || buffer.live.as_ref().is_some_and(|l| l.minimized_since.is_none()) { "recording" } else { "waiting" };
         drop(guard); // registering waits for the main thread
 
         // The shortcut belongs to this app only while there is something to save.
@@ -570,6 +620,15 @@ fn work(handle: &AppHandle, log: fn(&str)) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_minimized_window_without_fresh_frames_pauses() {
+        assert!(!stalled(None, None, 120.0));
+        assert!(!stalled(Some(20.0), Some(1.0), 20.4));
+        assert!(!stalled(Some(20.0), Some(49.5), 50.0));
+        assert!(stalled(Some(20.0), None, 22.0));
+        assert!(stalled(Some(20.0), Some(49.5), 52.0));
+    }
+
     /// Films a window of ffplay (a flash and a beep every second), closed and opened again halfway, without the microphone.
     /// CS2HL_DATA=<empty folder> OUT=<folder> cargo test --release real_replay -- --ignored --nocapture
     #[test]
@@ -596,7 +655,7 @@ mod tests {
             let (preview, seen) = (Preview::default(), std::sync::Arc::new(Mutex::new(vec![])));
             std::thread::scope(|scope| {
                 let seen = seen.clone();
-                scope.spawn(|| preview.show(|| true, move |jpeg| seen.lock().unwrap().push(jpeg)).unwrap());
+                scope.spawn(|| preview.show(&o.app, || true, move |jpeg| seen.lock().unwrap().push(jpeg)).unwrap());
                 std::thread::sleep(Duration::from_secs(4));
                 preview.stop();
             });

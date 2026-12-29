@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowDownToLine, ClockArrowRight, RefreshCw, X } from "lucide-react";
 import { api, type Career, type MatchStats, type Past, type WeaponStats } from "./api";
 import { Bubbles, Columns, Evolution, Meter, Num, Ring, Spark } from "./charts";
+import { Coach } from "./Coach";
 import { MapTile } from "./Matches";
 import { Button, Segmented, Select, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
@@ -295,7 +296,7 @@ const fromDemo = (m: MatchStats): Past => ({
   date: m.date, premier: !!m.premier, map: m.map, score: m.score, kills: m.kills, assists: m.assists, deaths: m.deaths, mvps: 0, hs: Math.round(100 * ratio(m.headshots, m.kills)), seconds: 0, rating: m.rating,
 });
 
-export function Stats({ matches }: { matches: () => void }) {
+export function Stats({ matches }: { matches?: () => void }) {
   const [known, setKnown] = useState<Awaited<ReturnType<typeof api.stats>> | null>(null);
   const [problem, setProblem] = useState("");
   const [work, setWork] = useState("");
@@ -311,7 +312,7 @@ export function Stats({ matches }: { matches: () => void }) {
   const load = async () => {
     const first = await api.stats();
     if (here.current) setKnown(first);
-    if (!counting.current) {
+    if (matches && !counting.current) {
       counting.current = true;
       void count(first.missing).catch((e) => { if (here.current) { setWork(""); setProblem(String(e)); } }).finally(() => { counting.current = false; });
     }
@@ -357,10 +358,16 @@ export function Stats({ matches }: { matches: () => void }) {
     if (!here.current) return;
     setReading("");
     const more = listed(await load()).length - before;
-    const found = more ? tr(`${many(more)} added.`, `${many(more)} a mais.`) : "";
-    const problems = done.flatMap((d) => (d.status === "rejected" ? [String(d.reason)] : []));
-    if (problems.length) notify({ text: [found, ...problems].filter(Boolean).join(" "), kind: "error" });
-    else notify(found || tr("No new match: everything is up to date.", "Nenhuma partida nova: está tudo em dia."));
+    const found = more > 0 ? tr(more === 1 ? "1 new match added." : `${more} new matches added.`,
+      more === 1 ? "1 partida nova adicionada." : `${more} partidas novas adicionadas.`) : "";
+    const historyFailed = done[0].status === "rejected";
+    const matchesFailed = done[1].status === "rejected";
+    if (historyFailed || matchesFailed) {
+      const message = historyFailed && matchesFailed ? tr("Couldn’t update matches.", "Não foi possível atualizar as partidas.")
+        : historyFailed ? tr("Steam history update incomplete.", "A atualização do histórico da Steam ficou incompleta.")
+        : tr("Couldn’t refresh recent matches.", "Não foi possível atualizar as partidas recentes.");
+      notify({ text: [found, message, tr("Try again later.", "Tente novamente mais tarde.")].filter(Boolean).join(" "), kind: "error" });
+    } else notify(found || tr("Matches are up to date.", "Suas partidas estão em dia."));
   });
 
   const demos = known?.matches ?? [], history = known?.history ?? [], all = listed(known);
@@ -408,11 +415,12 @@ export function Stats({ matches }: { matches: () => void }) {
         )}
         <Over list={list} />
         <div className="pair"><Spread list={list} /><When list={list} /></div>
+        <Coach />
         <Numbers list={list} />
         <Maps list={inSpan(inMode)} map={map} choose={setMap} />
         <Deep list={deep} of={list.length} side={work ? <small role="status">{work}</small>
           : waiting.length ? <Button look="plain" icon={<ArrowDownToLine size={15} />} title="Uns 250 MB cada" onClick={download}>{waiting.length === 1 ? "Baixar mais 1 demo" : `Baixar mais ${waiting.length} demos`}</Button>
-          : demos.length ? null : <Button look="plain" onClick={matches}>{tr("See matches", "Ver partidas")}</Button>} />
+          : demos.length || !matches ? null : <Button look="plain" onClick={matches}>{tr("See matches", "Ver partidas")}</Button>} />
         {known!.career && <Weapons career={known!.career} />}
         <List list={list} />
         <p className="note">Rating 3.0 {exact ? tr(`calculated in ${many(exact)} with a demo on this PC`, `calculado em ${many(exact)} com demo neste PC`) : ""}{exact && exact < list.length ? " e " : ""}{exact < list.length ? tr(`estimated in ${many(list.length - exact)}, from kills, deaths, assists and rounds`, `estimado em ${many(list.length - exact)}, por kills, mortes, assistências e rounds`) : ""}{tr(". HLTV does not publish the formula: this one follows what it explains and may differ a little from theirs.", ". A HLTV não divulga a fórmula: este cálculo segue o que ela explica e pode diferir um pouco do dela.")}</p>

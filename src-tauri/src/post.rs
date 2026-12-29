@@ -285,7 +285,6 @@ fn stretched(&(a, b, from, to): &Piece, t: f64) -> f64 {
 #[derive(Clone, Default)]
 pub struct Clip {
     pub pov: Option<(i32, i32)>, // first local demo tick and slot for a map title
-    pub scene: Option<crate::clutch::Scene>,
     pub path: PathBuf,
     pub enemy: bool,   // seen by an enemy: in washed out colors
     pub from: f64,     // part of the file used, in seconds
@@ -401,8 +400,9 @@ pub struct Edit<'a> {
     pub lines: Option<[String; 2]>, // title and a smaller line over the first seconds; not in a vertical video
     pub vertical: bool,
     pub music: Option<&'a Music>,
-    pub vary: Option<u32>, // the zoom of each kill changes with it
+    pub vary: u32, // the zoom of each kill changes with it
     pub nth_title: u32, // the "1x3" made before this video
+    pub scene: Option<&'a dyn Fn(&Clip) -> Option<crate::clutch::Scene>>, // the camera and the floor of a map title, read where it is drawn
     pub joins: Vec<Kind>, // how each clip after the first comes in; empty = chosen here
 }
 
@@ -516,7 +516,7 @@ fn assemble(cancel: &AtomicBool, mut encode: impl FnMut(bool) -> Res<(bool, Stri
 }
 
 pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out: &Path, cancel: &AtomicBool) -> Res<()> {
-    let Edit { mut clips, lines, vertical, music, vary, mut nth_title, joins } = edit;
+    let Edit { mut clips, lines, vertical, music, vary, mut nth_title, scene, joins } = edit;
     let tmp = tempfile::tempdir().map_err(err)?;
     let mut text = Text::new(tmp.path());
     let fps = s.fps;
@@ -662,7 +662,7 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         let (mut zoom, mut when) = (vec![], vec![]);
         for k in c.kills.iter().map(|k| c.shown(*k)) {
             nth_kill += 1;
-            let much = 0.03 + vary.map_or(0.0, |v| 0.01 * crate::card::noise(v.wrapping_mul(997).wrapping_add(nth_kill)));
+            let much = 0.03 + 0.01 * crate::card::noise(vary.wrapping_mul(997).wrapping_add(nth_kill));
             zoom.push(format!("{much:.4}*between({t},{0:.3},{1:.3})*clip(({t}-{0:.3})/0.05,0,1)*exp(({k:.3}-{t})*5)*clip(({1:.3}-{t})/0.2,0,1)", k - 0.05, k + 0.6));
             when.push(format!("between(t,{:.3},{:.3})", k - 0.05, k + 0.6));
         }
@@ -736,7 +736,8 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
                 let mi = input([part.clone(), args!["-i", matte.display()]].concat());
                 format!("{},lut=y='255-clip((val-110)*3,0,255)'", cut_out(mi))
             });
-            let stage = crate::clutch::Stage { ffmpeg, dir: tmp.path(), label: &format!("1x{enemies}"), w: size.0, h: size.1, scene: c.scene.as_ref() };
+            let scene = scene.filter(|_| crate::clutch::uses_map(&s.clutch_style, nth_title)).and_then(|read| read(c));
+            let stage = crate::clutch::Stage { ffmpeg, dir: tmp.path(), label: &format!("1x{enemies}"), w: size.0, h: size.1, scene: scene.as_ref() };
             let effect = crate::clutch::effect(&s.clutch_style, nth_title, &stage)?;
             nth_title += 1;
             let first = (c.shown(at) * fps as f64).round() as u64;
@@ -807,9 +808,9 @@ pub fn compile_video(s: &Settings, ffmpeg: &Path, encoder: &str, edit: Edit, out
         for i in 1..n { changes[i].get_or_insert_with(|| Join::new(Kind::Fade, in_frames(fades[i]), fps, Default::default())); }
         for i in 0..n {
             // never more frames than the clip has
-            let spare = all[i].saturating_sub([i, i + 1].iter().filter_map(|k| changes.get(*k)?.as_ref()).map(|j| j.cross).sum()) / 2;
-            if let Some(j) = &mut changes[i] { j.after = j.after.min(spare) }
-            if let Some(Some(j)) = changes.get_mut(i + 1) { j.before = j.before.min(spare) }
+            let spare = all[i].saturating_sub([i, i + 1].iter().filter_map(|k| changes.get(*k)?.as_ref()).map(|j| j.cross).sum());
+            let after = changes[i].as_mut().map_or(0, |j| { j.after = j.after.min(spare); j.after });
+            if let Some(Some(j)) = changes.get_mut(i + 1) { j.before = j.before.min(spare - after) }
         }
         let mut parts = vec![];
         for i in 0..n {
@@ -1052,6 +1053,9 @@ pub mod tests {
                 for (i, f) in frames.iter().enumerate() { assert!(f.iter().filter(|p| **p > 235).count() < 700, "{kind:?} {vertical} {i}") }
             }
         }
+        let short = Clip { to: 0.8, kills: vec![], ..clips[1].clone() };
+        let (eyes, there) = transitions::see(&ff, &clips[0], &short, 0.3);
+        assert_eq!(transitions::choose(None, &eyes, &there, &[]), Kind::Fade, "no time for more between two changes");
         assert_eq!(transitions::see(&ff, &clips[0], &clips[1], 0.3).0.gun, false, "the colors under the weapon are others");
     }
 
@@ -1263,7 +1267,7 @@ pub mod tests {
         make(false).unwrap();
         // A storm darkens the background, so the mean luminance can fall even
         // with the title visible. Check for both the light fill and its colored edge.
-        let title_at = |t: f64, [x,y,w,h]: [u32;4], blue: bool| {
+        let title_at = |t: f64, [x,y,w,h]: [u32;4]| {
             let a = args!["-v", "error", "-ss", format!("{t:.3}"), "-i", out.display(), "-frames:v", "1", "-vf", format!("crop={w}:{h}:{x}:{y},format=rgb24"), "-f", "rawvideo", "-"];
             let pixels = command(&ff).args(a).output().unwrap().stdout;
             let area = (w*h) as usize;
@@ -1272,13 +1276,13 @@ pub mod tests {
             let mut edge = 0;
             for p in pixels.chunks_exact(3) {
                 if p.iter().all(|&c| c > 200) { light += 1; }
-                let (high, low) = if blue { (p[2], p[0]) } else { (p[0], p[2]) };
-                if high > 150 && high.saturating_sub(low) > 35 { edge += 1; }
+                // Storm and Shatter both use a violet edge.
+                if p[2] > 150 && p[2].saturating_sub(p[1]) > 35 && p[0] > p[1] { edge += 1; }
             }
             light > area / 15 && edge > area / 250
         };
         for (t, title) in [(at[0] - 1.2, false), (at[0], true), (at[0] + 1.0, false), (at[1] - 1.2, false), (at[1], true)] {
-            assert_eq!(title_at(t, [120, 80, 400, 170], t < at[1] - 1.2), title, "{t}");
+            assert_eq!(title_at(t, [120, 80, 400, 170]), title, "{t}");
         }
         // with everything else that adds files to a clip
         let matte = args!["-v", "error", "-f", "lavfi", "-i", "color=black:s=320x240:r=120:d=7", "-pix_fmt", "yuv420p", "-f", "mp4", file.with_extension("wet").display()];
@@ -1288,8 +1292,22 @@ pub mod tests {
         for vertical in [false, true] {
             compile_video(&s, &ff, "libx264", Edit { clips: vec![two.clone(), all.clone()], vertical, ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
             let (start, at) = (two.length() - CUT + all.shown(2.0), if vertical { [140, 600, 800, 600] } else { [120, 80, 400, 170] });
-            assert!(gray(&ff, &out, start - 0.2, at) < 60.0 && title_at(start + 0.9, at, false), "{vertical}");
+            assert!(gray(&ff, &out, start - 0.2, at) < 60.0 && title_at(start + 0.9, at), "{vertical}");
         }
+    }
+
+    /// The first title waits for the opening: a map title reads its scene there, not where it was planned.
+    #[test]
+    fn a_map_title_reads_its_scene_where_it_is_drawn() {
+        let s = Settings { width: 320, height: 180, fps: 30, bitrate: "1M".into(), clutch_style: "street".into(), ..Default::default() };
+        let (ff, d) = (s.ffmpeg_path().unwrap(), tempfile::tempdir().unwrap());
+        let (path, out) = (d.path().join("a.mp4"), d.path().join("out.mp4"));
+        make(&ff, &path, "320x180", 9.0, false);
+        let clips = vec![Clip { path, to: 9.0, kills: vec![8.0], card: Some((2.0, 2)), ..Default::default() }];
+        let read = std::cell::RefCell::new(vec![]);
+        let scene = |c: &Clip| { read.borrow_mut().push(c.card_at()); None };
+        compile_video(&s, &ff, "libx264", Edit { clips, lines: Some(["a".into(), "b".into()]), scene: Some(&scene), ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+        assert_eq!(read.into_inner(), [Some(5.5)]);
     }
 
     #[test]
@@ -1360,7 +1378,7 @@ pub mod tests {
             let mut clips = clips.clone();
             let c = &mut clips[0];
             (c.freeze, c.slow, c.cine, c.hard, c.word) = (true, None, Some(0.8), c.kills.clone(), Some((1.5, "ACE".into())));
-            compile_video(&all, &ff, &enc, Edit { clips, vertical, vary: Some(3), ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
+            compile_video(&all, &ff, &enc, Edit { clips, vertical, vary: 3, ..Default::default() }, &out, &AtomicBool::new(false)).unwrap();
             let dur = probe(&ff, &out).unwrap().0;
             assert!((dur - (5.5 + FREEZE - CUT)).abs() < 0.2, "{dur}");
         }

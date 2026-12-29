@@ -283,7 +283,7 @@ pub fn known() -> Res<Known> {
         let s = std::fs::read_to_string(f.path()).ok().and_then(|t| serde_json::from_str::<Stats>(&t).ok());
         if let Some(s) = s.filter(|s| s.version <= VERSION && s.player == me) {
             // Keep a previous result visible if its demo no longer exists.
-            if s.version == VERSION && (s.rounds == 0 || s.rating.is_some() && report::ready(&f.path(), s.date, &me) && coach::done(&f.path(), &me)) {
+            if s.version == VERSION && (s.rounds == 0 || s.rating.is_some() && report::ready(&f.path(), s.date) && coach::done(&f.path(), &me)) {
                 done.insert(f.file_name());
             }
             if s.rounds > 0 {

@@ -250,7 +250,7 @@ pub fn finish(info: &Info, j: &mut Job) {
 pub fn build(info: &Info, s: &Settings, skip: &HashSet<i32>) -> Plan {
     let tr = TICKRATE as f64;
     let song = !s.music.is_empty() && !s.continuous();
-    let (pre, post, gap) = ((s.pre * tr) as i32, (s.post * tr) as i32, (s.join_gap * tr) as i32);
+    let (pre, post, gap) = ((s.pre * tr) as i32, (s.post * tr) as i32, (3.0 * tr) as i32);
     let gap = if song { gap.min((APART * tr) as i32 - pre - post) } else { gap };
     // Clips recorded without the HUD are never reused with it. ("" = older clips, with players visible through walls.)
     let hud = take(s);
@@ -491,7 +491,7 @@ pub mod tests {
         assert_eq!(me.iter().map(Job::seconds).collect::<Vec<_>>(), [7.0, 6.0, 4.0]); // the lone kill is shorter
         assert_eq!(me.iter().map(|j| j.slow).collect::<Vec<_>>(), [false, true, false]); // only the clutch's last kill
         assert!(me[1].score > me[0].score && me[0].score > me[2].score);
-        let joined = build(&info, &Settings { join_gap: 7.0, ..s.clone() }, &none).me;
+        let joined = build(&info, &Settings { pre: s.pre + 4.0, ..s.clone() }, &none).me;
         assert_eq!(joined.iter().map(|j| j.kills.len()).collect::<Vec<_>>(), [3, 1]);
         let best = build(&info, &Settings { order: "best_last".into(), ..s.clone() }, &none).me;
         assert!(best[2].badge.starts_with("3K") && best[0].round == 2);

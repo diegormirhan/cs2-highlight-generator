@@ -3,7 +3,7 @@
 //! Every generated final video shows up on its own (`sync` scans the output folder); each one has a small
 //! summary next to it (same name, .json; older runs: highlights.json) so the texts can be suggested later. The list lives in
 //! %APPDATA%\CS2HighlightGenerator\videos_salvos.json, one entry per video file (same format as the Python version).
-use crate::config::{app_dir, err, Res};
+use crate::config::{app_dir, err, write_atomic, Res};
 use crate::demo::Info;
 use crate::plan::{self, Kind};
 use chrono::{DateTime, Local};
@@ -105,18 +105,7 @@ fn load() -> Res<Vec<Entry>> {
 }
 
 fn store(entries: &[Entry]) -> Res<()> {
-    std::fs::create_dir_all(app_dir()).map_err(err)?;
-    let bytes = serde_json::to_vec_pretty(entries).map_err(err)?;
-    replace(&file(), |out| std::io::Write::write_all(out, &bytes))
-}
-
-/// Don't truncate an existing list or cover if writing or flushing the new one fails.
-fn replace(dst: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Res<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap()).map_err(err)?;
-    write(tmp.as_file_mut()).map_err(err)?;
-    tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(dst).map_err(err)?;
-    Ok(())
+    write_atomic(&file(), serde_json::to_vec_pretty(entries).map_err(err)?)
 }
 
 /// Adds or replaces the entry of `entry.video`. Its thumbnail is copied next to the video.
@@ -130,7 +119,7 @@ pub fn save(mut entry: Entry) -> Res<Entry> {
         let ext = src.extension().unwrap_or_default().to_string_lossy().to_lowercase();
         let dst = video.with_file_name(format!("{}_thumbnail.{ext}", video.file_stem().unwrap_or_default().to_string_lossy()));
         if key(&entry.thumbnail) != key(&dst.to_string_lossy()) {
-            replace(&dst, |tmp| std::io::copy(&mut std::fs::File::open(src)?, tmp).map(|_| ()))
+            std::fs::read(src).map_err(err).and_then(|picture| write_atomic(&dst, picture))
                 .map_err(|e| t!("Could not copy the thumbnail: {e}", "Não consegui copiar a thumbnail: {e}"))?;
         }
         entry.thumbnail = dst.to_string_lossy().into();
@@ -491,20 +480,6 @@ mod tests {
         assert_eq!((all.len(), all.iter().filter(|e| e.title == "My title" && Path::new(&e.video).starts_with(&there) && Path::new(&e.thumbnail).starts_with(&there)).count()), (2, 1));
         std::fs::write(file(), "{broken").unwrap();
         assert!(load().unwrap().is_empty()); // a damaged file never breaks the app
-    }
-
-    #[test]
-    fn disk_full_leaves_the_previous_file_and_no_half_copy() {
-        let d = tempfile::tempdir().unwrap();
-        let dst = d.path().join("previous.json");
-        std::fs::write(&dst, b"original").unwrap();
-        let result = replace(&dst, |tmp| {
-            std::io::Write::write_all(tmp, b"incomplete")?;
-            Err(std::io::ErrorKind::StorageFull.into())
-        });
-        assert!(result.is_err());
-        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]

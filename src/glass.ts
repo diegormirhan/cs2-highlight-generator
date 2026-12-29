@@ -43,7 +43,7 @@ let last = 0;
 /** Gives `el` a lens of its size. Until it is ready, the plain blur of styles.css is there. */
 async function fit(el: HTMLElement) {
   const { offsetWidth: w, offsetHeight: h } = el;
-  if (!el.isConnected || !w || !h) return;
+  if (!filters.isConnected || !el.isConnected || !w || !h) return;
   const css = getComputedStyle(el), r = parseFloat(css.borderTopLeftRadius) || 0, frost = parseFloat(css.getPropertyValue("--frost")) || 2;
   const size = `${w} ${h} ${r} ${frost}`;
   if (el.dataset.lens === size) return;
@@ -87,24 +87,40 @@ function melt(change: () => void) {
   document.startViewTransition(change).ready.catch(() => {}); // the window is hidden: it changes at once
 }
 
-/** Turns the glass on or off, in the theme there is now. */
-export async function glass(on: boolean) {
-  const was = now;
-  now = on ? (dark() ? "dark" : "light") : "";
-  if (now === was) return;
-  if (on && !was) {
+/** Refraction belongs to the controls. Only the desktop needs the Windows compositor. */
+function components(on: boolean) {
+  root.classList.toggle("flat", !on);
+  if (root.classList.contains("liquid") === on) return;
+  root.classList.toggle("liquid", on);
+  if (on) {
     document.body.prepend(filters);
     added.observe(document.body, { childList: true, subtree: true });
-    panes(document.body).forEach((el) => sizes.observe(el));
-  } else if (!on) {
+    panes(document.body).forEach(el => sizes.observe(el));
+  } else {
     added.disconnect();
     sizes.disconnect();
-    document.querySelectorAll<HTMLElement>("[data-lens]").forEach((el) => { delete el.dataset.lens; el.style.backdropFilter = ""; });
+    waiting.forEach(timer => clearTimeout(timer));
+    waiting.clear();
+    document.querySelectorAll<HTMLElement>("[data-lens]").forEach(el => { delete el.dataset.lens; el.style.backdropFilter = ""; });
     filters.replaceChildren();
     filters.remove();
   }
-  const frosted = !(await api.glass(on, now === "dark")); // a Windows without the light blur has the strong one, of Acrylic
-  if (frosted !== root.classList.contains("frosted")) await getCurrentWindow().setEffects({ effects: [frosted ? Effect.Acrylic : Effect.Mica] });
-  if (!was || !on) melt(() => { root.classList.toggle("liquid", on); root.classList.toggle("frosted", frosted); });
 }
-night.addEventListener("change", () => { if (now) void glass(true); });
+
+async function background(on: boolean) {
+  const theme = on ? (dark() ? "dark" : "light") : "";
+  if (now === theme) return;
+  now = theme;
+  const native = await api.glass(on, theme === "dark");
+  if (now !== theme) return;
+  const frosted = on && !native;
+  if (frosted !== root.classList.contains("frosted")) await getCurrentWindow().setEffects({ effects: [frosted ? Effect.Acrylic : Effect.Mica] });
+  if (now !== theme) return;
+  root.classList.toggle("frosted", frosted);
+  if (root.classList.contains("desktop") !== on) melt(() => { root.classList.toggle("desktop", !!now); });
+}
+export function glass(design: boolean, desktop: boolean) {
+  components(design);
+  return background(desktop);
+}
+night.addEventListener("change", () => { if (now) void background(true); });

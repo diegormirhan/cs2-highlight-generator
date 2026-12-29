@@ -11,9 +11,9 @@ use Kind::*;
 pub enum Kind {
     Cut,
     Fade,
-    Scope,  // the game supplies both the ring and its reticle
+    Scope,  // the next scene is seen through a scope: it comes in large and settles
+    Flash,  // the lights of the first scene flare up, and the ones of the next go down
     Wide,   // the next scene opens in a wide lens and settles
-    Flash,  // what is bright burns out, and its glow goes away over the next scene
     Turn,   // both views turn to the same side: cut where both are only a blur to that side
     Weapon, // the place changes behind my weapon
     Focus,  // a lens loses the focus and finds it in the next scene
@@ -26,21 +26,22 @@ pub struct Scene {
     pub turn: f64, // how much of the picture the view turns by in the quarter of a second beside the cut; to the left below 0
     pub scoped: bool, // it is seen through a scope
     pub gun: bool, // of the first scene: its weapon can be cut out, and the next one has the same in the same place
-    pub word: bool, // the text of its last kill is still over it
     pub light: (f64, f64), // the brightness that a third of the picture is above, and that only its lights are
 }
 
 /// Less than this is no fast turn: 20 degrees in a quarter of a second.
 const TURN: f64 = 0.19;
-/// How much wider the lens of `Wide` starts, in the middle of the picture. It leaves the numbers of the game, around it, as they are.
-const WIDE: f64 = 0.5;
+/// How much larger than it is the scope comes in: just enough for its ring to be out of the picture.
+const ZOOM: f64 = 0.9;
+/// How much wider the lens of `Wide` starts, in the middle of the picture. The numbers of the game, around it, stay as they are.
+const WIDE: f64 = 0.3;
 
 impl Kind {
     /// Seconds it takes before and after the cut, over each scene.
     fn reach(self) -> (f64, f64) {
         match self {
             Cut | Fade | Weapon => (0.0, 0.0),
-            Scope => (0.14, 0.30),
+            Scope => (0.0, 0.45),
             Wide => (0.0, 0.5),
             Turn => (0.12, 0.16),
             Flash => (0.12, 0.5),
@@ -57,17 +58,16 @@ pub fn choose(beat: Option<f64>, out: &Scene, into: &Scene, used: &[Kind]) -> Ki
         let (before, after) = k.reach();
         Some(k) != last && (out.room >= before + 0.2 && into.room >= after + 0.15) && match k {
             Scope => into.scoped,
-            Wide => !into.scoped, // the lens must not bend an actual sight
-            Turn => out.turn * into.turn > 0.0 && out.turn.abs().min(into.turn.abs()) >= TURN,
+            Wide => !into.scoped, // it would bend the scope
             Weapon => out.gun,
-            Flash => out.light.1 - out.light.0 >= 15.0, // a flat picture would be all white
+            Turn => out.turn * into.turn > 0.0 && out.turn.abs().min(into.turn.abs()) >= TURN,
+            Flash => [out, into].iter().all(|s| s.light.1 - s.light.0 >= 15.0), // a flat picture has no lights to flare
             _ => true,
         }
     };
     // First what only these two scenes can have, then the one seen least.
-    let any: &[Kind] = if beat.is_some_and(|b| b < 0.8) { &[Focus, Fade] } else { &[Flash, Wide, Focus] };
-    // Scope is available only in the preview render.
-    [Turn, Weapon].into_iter().find(fits)
+    let any: &[Kind] = match beat { None => &[Flash, Wide, Focus, Fade], Some(b) if b < 0.8 => &[Focus, Fade], _ => &[Flash, Wide, Focus] };
+    [Scope, Turn, Weapon].into_iter().find(fits)
         .or_else(|| any.iter().copied().filter(fits).min_by_key(|k| used.iter().filter(|u| *u == k).count()))
         .unwrap_or(Cut)
 }
@@ -110,7 +110,7 @@ fn scoped(p: &[u8]) -> bool {
 /// The two sides of the change from `out` to `into`, `cross` seconds of which they share.
 pub fn see(ffmpeg: &Path, out: &Clip, into: &Clip, cross: f64) -> (Scene, Scene) {
     let (end, start) = (out.to - cross / 2.0 / out.pace(), into.from + cross / 2.0 / into.pace());
-    let (a, b) = (pictures(ffmpeg, &out.path, end - 0.25, 0.25), pictures(ffmpeg, &into.path, start, 0.3));
+    let (a, b) = (pictures(ffmpeg, &out.path, end - 0.25, 0.25), pictures(ffmpeg, &into.path, start, 0.45)); // all that `Scope` takes
     let turn = |p: &[Vec<u8>]| p.windows(2).map(|w| pan(&w[0], &w[1])).sum::<i32>() as f64 / W as f64;
     let light = |p: Option<&Vec<u8>>| p.map_or((128.0, 200.0), |p| {
         let mut y = p[..W * H].to_vec();
@@ -127,8 +127,9 @@ pub fn see(ffmpeg: &Path, out: &Clip, into: &Clip, cross: f64) -> (Scene, Scene)
     };
     let kill = out.kills.last().map_or(0.0, |k| out.shown(*k));
     let next = into.kills.first().map_or(into.length(), |k| into.shown(*k)).min(into.text_at().unwrap_or(f64::MAX));
-    let eyes = Scene { room: out.length() - cross / 2.0 - kill, turn: turn(&a), gun: same().unwrap_or(false), word: out.word.as_ref().is_some_and(|w| !w.1.is_empty()), light: light(a.last()), ..Default::default() };
-    let there = Scene { room: next - cross / 2.0, turn: turn(&b), scoped: !b.is_empty() && b.iter().all(|p| scoped(p)), light: light(b.first()), ..Default::default() };
+    let eyes = Scene { room: out.length() - cross / 2.0 - kill, turn: turn(&a), gun: same().unwrap_or(false), light: light(a.last()), ..Default::default() };
+    let next = next.min(into.length() - cross); // what the next change shares is not free either
+    let there = Scene { room: next - cross / 2.0, turn: turn(&b[..b.len().min(12)]), scoped: !b.is_empty() && b.iter().all(|p| scoped(p)), light: light(b.first()), ..Default::default() };
     (eyes, there)
 }
 /// The most the colors under the weapon differ on average, when it is the same one.
@@ -183,36 +184,26 @@ impl Join {
             Wide => {
                 // The middle of the game gets smaller, what is around it a little longer, and its edges stay: nothing from outside of the picture is asked for.
                 // Where each pixel comes from is worked out in a small picture, as it changes little from one to the next.
-                let e = format!("st(0,2*(X+0.5)/W-1);st(1,((Y+0.5)/H*{h}-{middle})*2/{tall});st(2,1-pow(ld(0)/0.98,2)-pow(ld(1)/0.8,2));st(3,{WIDE}*pow(max(ld(2),0),2)*{})", settle("T", into, 0.5, 2.0));
+                let e = format!("st(0,2*(X+0.5)/W-1);st(1,((Y+0.5)/H*{h}-{middle})*2/{tall});st(2,1-pow(ld(0)/0.95,2)-pow(ld(1)/0.75,2));st(3,{WIDE}*pow(max(ld(2),0),2)*{})", settle("T", into, 0.5, 2.0));
                 right = format!("scale={}:{}:flags=bicubic,format=yuv444p[w1{n}];nullsrc=s={}x{}:r={fps}:d={},format=gray16le,split[w2{n}][w3{n}];\
                     [w2{n}]geq=lum='{e};{w}*(1+ld(0)*(1+ld(3)))',scale={w}:{h}:flags=bilinear[w4{n}];[w3{n}]geq=lum='{e};2*{middle}+{tall}*ld(1)*(1+ld(3))',scale={w}:{h}:flags=bilinear[w5{n}];\
                     [w1{n}][w4{n}][w5{n}]remap,setsar=1,format=yuv420p",
                     w * 2.0, h * 2.0, w as usize / 4, h as usize / 4, (self.cross + self.after) as f64 / rate);
             }
             Scope => {
-                // Pull focus off the old view and settle on the real sight. Keep its
-                // center fixed even when the game sits below the middle of a Short.
-                frames = (0.08 * rate).round() as usize;
-                let start = (cut - 0.14).max(0.0);
-                left = blur("a", (start, cut + 1.0), &format!("0.1+{}*{}", tall / 75.0, rise(start, cut - start, 2.0)), true)?;
-                let zoom = format!("(1+0.42*{})", settle(&format!("in/{fps}"), into, 0.30, 2.0));
+                // Its ring starts out of the picture. The middle stays in its place even in a Short, where the game is not in the middle.
+                let zoom = format!("(1+{ZOOM}*{})", settle(&format!("in/{fps}"), into, 0.45, 3.0));
                 let (x, y0, y1) = (format!("W*(0.5-0.5/{zoom})"), format!("{middle}*(1-1/{zoom})"), format!("({middle}+{}/{zoom})", h - middle));
-                right = format!("perspective=x0='{x}':y0='{y0}':x1='W-{x}':y1='{y0}':x2='{x}':y2='{y1}':x3='W-{x}':y3='{y1}':interpolation=cubic:eval=frame:enable='lt(t,{:.4})'", into + 0.30);
+                right = format!("perspective=x0='{x}':y0='{y0}':x1='W-{x}':y1='{y0}':x2='{x}':y2='{y1}':x3='W-{x}':y3='{y1}':interpolation=cubic:eval=frame:enable='lt(t,{:.4})'", into + 0.45);
             }
             Flash => {
-                // Only what is the brightest of each scene, by its own light, as a white glow with no outline.
-                let glow = |side: &str, (from, top): (f64, f64), shown: &str, much: &str| format!(
-                    "scale={}:{}:flags=area,format=yuv420p,split[{side}1{n}][{side}2{n}];[{side}1{n}]lutyuv=y=235:u=128:v=128[{side}3{n}];\
-                     [{side}2{n}]format=gray,geq=lum='min(1,max(0,(lum(X,Y)-{from:.1})/{:.1}))*{shown}*{much}*255',gblur=sigma={:.1}[{side}4{n}];[{side}3{n}][{side}4{n}]alphamerge,scale={w}:{h}:flags=bicubic",
-                    w as usize / 16 * 2, h as usize / 16 * 2, (top - from).max(12.0) * 1.3, h / 8.0 / 22.0);
-                // the text of a kill does not burn: only what is under it
-                let shown = if self.scenes.0.word { "clip((Y/H-0.46)*12,0,1)" } else { "1" };
-                // the light of the first scene stays a little after it
-                let first = glow("fa", self.scenes.0.light, shown, &format!("0.9*if(lt(T,{cut:.4}),{},{})", rise(cut - 0.12, 0.12, 1.5), settle("T", cut, 0.3, 1.5)));
-                let next = glow("fb", self.scenes.1.light, "1", &format!("0.9*if(lt(T,{into:.4}),0,{})", settle("T", into, 0.5, 2.0)));
-                left = format!("split[fa{n}][fa0{n}];[fa0{n}]tpad=stop_mode=clone:stop_duration=0.3,{first}[fa5{n}];[fa{n}]null");
-                right = format!("split[fb{n}][fb0{n}];[fb0{n}]{next},setpts=PTS+{:.6}/TB[fb5{n}];[fb{n}]null", self.before as f64 / rate);
-                mixed = format!("null[f1{n}];[f1{n}][fa5{n}]overlay=eof_action=pass:format=yuv420[f2{n}];[f2{n}][fb5{n}]overlay=eof_action=pass:format=yuv420,format=yuv420p");
+                // The exposure of each scene goes up and its own lights bloom, in their colors: nothing of the first is left over the next.
+                let glow = |side: &str, (from, top): (f64, f64), much: &str| format!(
+                    "split[{side}1{n}][{side}2{n}];[{side}2{n}]scale={1}:{2}:flags=area,format=yuv420p,geq=lum='16+219*clip((lum(X,Y)-{from:.1})/{3:.1},0,1)*{much}':cb=128:cr=128,gblur=sigma={4:.1},scale={w}:{h}:flags=bicubic[{side}3{n}];\
+                     [{side}1{n}]eq=contrast='1+0.45*{0}':brightness='112/255*0.45*{0}':eval=frame[{side}4{n}];[{side}4{n}][{side}3{n}]blend=c0_expr='st(0,min(235,A));ld(0)+(235-ld(0))*(B-16)/219'", much.replace('T', "t"),
+                    w as usize / 16 * 2, h as usize / 16 * 2, (top - from).max(12.0) * 1.3, h / 8.0 / 18.0);
+                left = glow("fa", self.scenes.0.light, &rise(cut - 0.12, 0.12, 1.5));
+                right = glow("fb", self.scenes.1.light, &settle("T", into, 0.5, 2.0));
             }
             Turn => {
                 frames = 4;
@@ -258,18 +249,20 @@ mod tests {
         assert_eq!(pick(Some(0.8), &out, &into, &[]), Flash);
         // what only these scenes have, but never again right after
         let scope = Scene { scoped: true, ..into.clone() };
-        assert_eq!(pick(None, &out, &scope, &[Flash]), Focus);
+        assert_eq!(pick(None, &out, &scope, &[Flash]), Scope);
         assert_eq!(pick(None, &out, &scope, &[Scope, Cut]), Flash);
         let turning = |a, b| pick(None, &Scene { turn: a, ..out.clone() }, &Scene { turn: b, ..into.clone() }, &[Flash]);
         assert_eq!([turning(0.4, 0.3), turning(-0.4, -0.3), turning(0.4, -0.3), turning(0.4, 0.05)], [Turn, Turn, Wide, Wide]);
         assert_eq!(pick(Some(1.0), &Scene { gun: true, ..out.clone() }, &into, &[]), Weapon);
-        // a flat picture does not burn, and no effect reaches a kill
-        assert_eq!(pick(None, &Scene { light: (180.0, 185.0), ..out.clone() }, &into, &[]), Wide);
+        // a flat picture does not flare, and no effect reaches a kill
+        let flat = |s: &Scene| Scene { light: (180.0, 185.0), ..s.clone() };
+        assert_eq!([pick(None, &flat(&out), &into, &[]), pick(None, &out, &flat(&into), &[])], [Wide, Wide]);
         assert_eq!(pick(None, &out, &Scene { room: 0.55, ..scope.clone() }, &[]), Focus);
-        assert_eq!(pick(None, &Scene { room: 0.25, ..out.clone() }, &Scene { room: 0.2, ..into.clone() }, &[]), Cut);
+        assert_eq!(pick(None, &Scene { room: 0.3, ..out.clone() }, &Scene { room: 0.2, ..into.clone() }, &[]), Fade);
+        assert_eq!(pick(None, &Scene { room: 0.1, ..out.clone() }, &into, &[]), Cut);
         // without a song they take turns, each time the same
         let run = || (0..9).fold(vec![], |mut used, _| { used.push(pick(None, &out, &into, &used)); used });
-        assert_eq!(run(), [Flash, Wide, Focus, Flash, Wide, Focus, Flash, Wide, Focus]);
+        assert_eq!(run(), [Flash, Wide, Focus, Fade, Flash, Wide, Focus, Fade, Flash]);
     }
 
     #[test]

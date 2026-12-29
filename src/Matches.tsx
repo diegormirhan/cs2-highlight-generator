@@ -94,7 +94,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
     if (here.current) await load();
   });
   const pick = (d: Demo) => {
-    if (!d.ready) return setReport(d);
+    if (!d.ready) return open(d);
     const s = summaries.get(d.path);
     choose([d], s === "bad" ? undefined : s);
   };
@@ -119,11 +119,16 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
   const chosen = (demos ?? []).filter((d) => d.ready && choosing?.includes(d.path)).sort((a, b) => a.date - b.date);
   const mark = (path: string) => setPicked((p) => p && (p.includes(path) ? p.filter((x) => x !== path) : [...p, path]));
 
-  if (report) return <Report key={report.path} demo={report} close={() => setReport(null)}
-    download={() => download(report)} percent={downloads.get(report.path)}
-    highlights={() => choose([report], undefined, true)} />;
-  return (
-    <div className={`page ${choosing ? "choosing" : ""}`}>
+  const opener = useRef<Element | null>(null);
+  const open = (d: Demo) => { opener.current = document.activeElement; setReport(d); };
+  useEffect(() => { if (!report) (opener.current as HTMLElement | null)?.focus({ preventScroll: true }); }, [report]);
+
+  // The list stays under the report, hidden, to be where it was on the way back.
+  return <>
+    {report && <Report key={report.path} demo={report} close={() => setReport(null)}
+      download={() => download(report)} percent={downloads.get(report.path)}
+      highlights={() => choose([report], undefined, true)} />}
+    <div className={`page ${choosing ? "choosing" : ""}`} hidden={!!report}>
       <header className="page-head">
         <h1>{tr("Matches", "Partidas")}</h1>
         <div className="actions">
@@ -189,7 +194,7 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
                     : <span className="getting"><Ring value={percent / 100} size={20} width={3} />{percent}%</span>}
                 </span>
               </button>
-              {d.ready && !choosing && <button type="button" className="star" style={{ right: 78 }} disabled={bad} title={tr("Match report", "Painel da partida")} aria-label={tr("Match report", "Painel da partida") + " · " + (map ?? d.name)} onClick={() => setReport(d)}><ChartNoAxesColumn size={17}/></button>}
+              {d.ready && !choosing && <button type="button" className="star" style={{ right: 78 }} disabled={bad} title={tr("Match report", "Painel da partida")} aria-label={tr("Match report", "Painel da partida") + " · " + (map ?? d.name)} onClick={() => open(d)}><ChartNoAxesColumn size={17}/></button>}
               {d.ready && !choosing && (
                 <button type="button" className="star" aria-pressed={favorite(d)} aria-label={tr(`Favorite: ${map ?? d.name}, ${when(d.date)}`, `Favorita: ${map ?? d.name}, ${when(d.date)}`)} title={favorite(d) ? tr("Remove from favorites", "Tirar dos favoritos") : tr("Add to favorites", "Favoritar")} onClick={() => star(d)}>
                   <Star size={17} aria-hidden />
@@ -212,5 +217,5 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
         </footer>
       )}
     </div>
-  );
+  </>;
 }

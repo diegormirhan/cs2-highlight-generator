@@ -112,6 +112,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Cutter {
     tables: [Vec<u8>; 2], // the stream's own index: every piece starts with it
     current: Option<(f64, Vec<u8>)>,
+    last_picture: Option<f64>,
 }
 
 impl Cutter {
@@ -123,6 +124,7 @@ impl Cutter {
             return None;
         }
         let (video, starts, extra) = (id == 0x100, p[1] & 0x40 != 0, p[3] & 0x20 != 0);
+        if video && starts { self.last_picture = Some(clock()); }
         let mut done = None;
         if video && starts && extra && p[4] > 0 && p[5] & 0x40 != 0 {
             if let Some(t) = p.get(5 + p[4] as usize + 9..).filter(|t| t.len() >= 5) {
@@ -269,6 +271,10 @@ impl Recorder {
     /// There is some picture, even if the window stands still.
     pub(crate) fn has_picture(&self) -> bool {
         self.filming() || self.cutter.lock().unwrap().current.is_some()
+    }
+
+    pub(crate) fn last_picture(&self) -> Option<f64> {
+        self.cutter.lock().unwrap().last_picture
     }
 
     /// All there is, with the piece still being filmed: a window that stands still never ends it.

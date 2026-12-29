@@ -28,6 +28,7 @@ mod matches;
 mod music;
 mod nades;
 mod optimize;
+mod overlay;
 mod pipeline;
 mod plan;
 mod post;
@@ -300,39 +301,8 @@ fn preview(app: State<App>, settings: Settings, skip: HashSet<i32>) -> Res<Value
     Ok(json!({
         "player": info.me_name, "map": plan::place(info), "stats": plan::stats(info), "moments": moments, "count": count, "strip": strip,
         "notice": used.notice(&settings),
-        "gaps": kill_gaps(&used.me),
         "seconds": seconds.values().sum::<f64>(), "shorts": pipeline::choices(&used.me.iter().collect::<Vec<_>>(), info),
     }))
-}
-
-fn kill_gaps(jobs: &[plan::Job]) -> Vec<Value> {
-    // Show the actual cuts after the song, clutch rules and manual selection.
-    let mut gaps = vec![];
-    let mut previous: Option<(i32, i32, i32)> = None;
-    for job in jobs {
-        for kill in &job.kills {
-            if let Some((round, tick, end)) = previous.filter(|p| p.0 == job.round) {
-                let seconds = |ticks: i32| ticks as f64 / demo::TICKRATE as f64;
-                gaps.push(json!({ "round": round % demo::ROUNDS, "match": round / demo::ROUNDS,
-                    "span": seconds(kill.tick - tick), "cut": seconds((job.cut.0 - end).max(0)),
-                    "before": seconds(end - tick) }));
-            }
-            previous = Some((job.round, kill.tick, job.cut.1));
-        }
-    }
-    gaps
-}
-
-#[test]
-fn preview_uses_the_actual_gap_between_selected_clips() {
-    let info = plan::tests::synthetic();
-    let gaps = |gap| kill_gaps(&plan::build(&info, &Settings { join_gap: gap, ..Default::default() }, &HashSet::new()).me);
-    let cuts = gaps(3.);
-    assert_eq!(cuts.len(), 2);
-    assert_eq!(cuts[0]["cut"], 0.);
-    assert_eq!(cuts[1]["span"], 12.);
-    assert_eq!(cuts[1]["cut"], 6.);
-    assert_eq!(gaps(6.)[1]["cut"], 0.);
 }
 
 fn log(text: &str) {
@@ -526,7 +496,10 @@ fn delete_clip(path: PathBuf) -> Res<()> {
 
 /// The replays folder and whether it is recording.
 #[tauri::command(async)]
-fn replay_state(app: AppHandle, state: State<replay::Replay>) -> Value {
+fn replay_state(app: AppHandle, state: State<replay::Replay>, status_only: Option<bool>) -> Value {
+    if status_only == Some(true) {
+        return json!({ "status": state.status.lock().unwrap().clone(), "list": [], "folder": "" });
+    }
     let folder = replay::folder(&Settings::load());
     let _ = app.asset_protocol_scope().allow_directory(&folder, false);
     let status = state.status.lock().unwrap().clone();
@@ -538,11 +511,21 @@ fn replay_windows() -> Vec<win::Window> {
     win::windows()
 }
 
-/// Sends the preview to the page until `replay_preview_stop`; an empty picture = the window is closed or minimized.
+/// JPEG, empty for closed, or [1] for a minimized window with no new pictures.
 #[tauri::command(async)]
-fn replay_preview(handle: AppHandle, preview: State<replay::Preview>, to: tauri::ipc::Channel<tauri::ipc::Response>) -> Res<()> {
-    let shown = || handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
-    preview.show(shown, move |jpeg| { let _ = to.send(tauri::ipc::Response::new(jpeg)); })
+fn replay_preview(app: String, window: tauri::WebviewWindow, preview: State<replay::Preview>, to: tauri::ipc::Channel<tauri::ipc::Response>) -> Res<()> {
+    let shown = || window.is_visible().unwrap_or(false);
+    preview.show(&app, shown, move |jpeg| { let _ = to.send(tauri::ipc::Response::new(jpeg)); })
+}
+
+#[tauri::command]
+fn replay_restore(app: String) -> Res<()> {
+    let w = win::windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(&app))
+        .ok_or(tr!("Window closed.", "A janela foi fechada."))?;
+    if !win::restore_preview(w.window) {
+        return Err(tr!("Could not restore the window.", "Não foi possível restaurar a janela.").into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -982,6 +965,7 @@ pub fn main() {
     app.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(App::default())
+        .manage(overlay::Overlay::default())
         .manage(clips::Clips::default())
         .manage(replay::Replay::default())
         .manage(replay::Preview::default())
@@ -992,8 +976,12 @@ pub fn main() {
             if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() }
         })
         .setup(|app| {
+            // Here only the first app of this folder is left: another one could be recording.
+            if let Err(e) = cs2::recover_settings() { log(&format!("CS2 settings not put back: {e}")) }
+            if let Ok(cs2) = steam::find_cs2(&Settings::load().cs2_dir) { steam::drop_parts(&steam::replays_dir(&cs2)) }
             tray(app)?;
             let handle = app.handle().clone();
+            overlay::init(&handle);
             replay::run(handle.clone(), log);
             optimize::run(handle.clone(), log);
             clips::run(handle.clone(), move || handle.state::<App>().busy.load(Relaxed), log);
@@ -1008,9 +996,10 @@ pub fn main() {
             });
         })
         .invoke_handler(tauri::generate_handler![
+            overlay::overlay_options, overlay::overlay_toggle,
             nades::nade_maps, nades::nade_list, nades::nade_radars, nades::nade_source, nades::nade_details, nades::nade_cancel,
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_restore, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_studio, youtube_dashboard, youtube_reach, youtube_visit, sync_youtube_uploads, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])

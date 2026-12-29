@@ -46,7 +46,7 @@ export function Segmented<T extends string>({ value, set, options, label }: { va
   );
 }
 
-export function Select({ value, set, options, label, placeholder }: { value: string; set: (v: string) => void; options: [string, string][]; label: string; placeholder?: string }) {
+export function Select({ value, set, options, label, placeholder, preview }: { preview?: (id: string) => ReactNode; value: string; set: (v: string) => void; options: [string, string][]; label: string; placeholder?: string }) {
   return (
     <RSelect.Root value={value} onValueChange={set}>
       <RSelect.Trigger className="select" aria-label={label}>
@@ -59,6 +59,7 @@ export function Select({ value, set, options, label, placeholder }: { value: str
             {options.map(([v, text]) => (
               <RSelect.Item key={v} value={v} className="item">
                 <span className="tick"><RSelect.ItemIndicator><Check size={14} strokeWidth={2.5} /></RSelect.ItemIndicator></span>
+                {preview?.(v)}
                 <RSelect.ItemText>{text}</RSelect.ItemText>
               </RSelect.Item>
             ))}

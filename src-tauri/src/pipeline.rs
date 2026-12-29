@@ -873,7 +873,7 @@ struct Studio<'a> {
 }
 
 impl Studio<'_> {
-    fn save(&self, kind: Kind, mut clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta, big: &effects::Used) -> Res<PathBuf> {
+    fn save(&self, kind: Kind, clips: Vec<Clip>, lines: Option<[String; 2]>, meta: library::Meta, big: &effects::Used) -> Res<PathBuf> {
         if self.cancel.load(Relaxed) {
             return Err(cancelled().into());
         }
@@ -882,14 +882,11 @@ impl Studio<'_> {
         let titles = clips.iter().filter(|c| c.card.is_some()).count() as u32;
         // `past` is from before the first video of this run
         let nth_title = History::load().titles;
-        for (i, c) in clips.iter_mut().filter(|c| c.card_at().is_some()).enumerate() {
-            if !crate::clutch::uses_map(&self.s.clutch_style, nth_title + i as u32) { continue }
+        let scene = |c: &Clip| {
             let m = (c.round / ROUNDS) as usize;
-            if let Some((demo, map)) = self.demos.get(m).zip(self.info.maps.get(m)) {
-                c.scene = crate::clutch::Scene::read(demo, map, c);
-            }
-        }
-        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { joins: vec![], nth_title, clips, lines, vertical: short, music: self.music.filter(|_| !short), vary: Some(self.past.made.wrapping_add(short as u32)) }, &out, self.cancel)?;
+            crate::clutch::Scene::read(self.demos.get(m)?, self.info.maps.get(m)?, c)
+        };
+        post::compile_video(self.s, self.ffmpeg, self.encoder, Edit { joins: vec![], nth_title, clips, lines, vertical: short, music: self.music.filter(|_| !short), vary: self.past.made.wrapping_add(short as u32), scene: Some(&scene) }, &out, self.cancel)?;
         // lets "Videos" suggest the texts of this video, and make Shorts of it later
         let meta = library::Meta { credit: crate::songs::credit(song), music: song.into(), demos: self.demos.to_vec(), ..meta };
         std::fs::write(out.with_extension("json"), serde_json::to_string(&meta).map_err(err)?).map_err(err)?;
@@ -951,7 +948,7 @@ fn recorded(jobs: Vec<Job>, roots: &[PathBuf], look: &str, cine: Option<Big>, pr
         let (_, file, (a, b)) = files.filter_map(|f| {
             let name = f.file_name().to_string_lossy().into_owned();
             // or an older one, without them
-            let c = kind.captures([&base, &base.replace(plan::MATE, ""), &base.replace(plan::FED, "").replace(plan::MATE, "")].into_iter().find_map(|b| name.strip_prefix(b.as_str()))?)?;
+            let c = kind.captures([&base, &base.replace(plan::MATE, ""), &base.replace(plan::FED, ""), &base.replace(plan::FED, "").replace(plan::MATE, "")].into_iter().find_map(|b| name.strip_prefix(b.as_str()))?)?;
             let ticks = match c.get(3) {
                 Some(_) => (c[4].parse().ok()?, c[5].parse().ok()?),
                 None => probe(&f.path()).filter(|d| (d - l.seconds()).abs() < 1.0).map(|_| (l.start, l.end))?, // older: always the planned length
@@ -1751,6 +1748,10 @@ mod tests {
         std::fs::write(older.path().join("meu_pov").join("R01_ak47_a+b_hud2.mp4"), "x").unwrap();
         let old = |seconds: f64| recorded(plan::build(&synthetic(), &s, &HashSet::new()).me, &[older.path().into()], &plan::take(&s), None, &|_| Some(seconds)).len();
         assert_eq!((old(7.0), old(3.0)), (1, 0)); // without ticks in the name, only with the planned length
+        // Recorded with the switch to a teammate, and without the kills kept in the feed.
+        let mate = Job { name: format!("R09_a{}{}{}", plan::FED, plan::MATE, plan::take(&s)), ..plan::build(&synthetic(), &s, &HashSet::new()).me.remove(0) };
+        add(&format!("R09_a{}{}_500-800.mp4", plan::MATE, plan::take(&s)));
+        assert_eq!(recorded(vec![mate], &roots, &plan::take(&s), None, &|_| None).len(), 1);
     }
 
     /// Shorts of a video already made: VIDEO=<copy of its folder, with the same name>\meus_highlights.mp4 [ROUNDS="3 5+1002"]

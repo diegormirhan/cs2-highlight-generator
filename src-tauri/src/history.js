@@ -48,14 +48,20 @@ JSON.stringify((() => {
       return { kills: n(cell("K", 2)), assists: n(cell("A", 3)), deaths: n(cell("D", 4)), mvps: stars.includes("★") ? n(stars) || 1 : 0, hs: n(cell("HSP", 6)) };
     };
     const { mvps, ...numbers } = line(rows[own]);
-    const players = [];
-    for (const [i, row] of rows.entries()) {
+    let players = []; // null: the scoreboard is odd, but my line is good
+    // Steam page scripts may replace Array.entries with a list of elements, not pairs.
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       if (i === middle || row.querySelector("th")) continue;
-      if (row.querySelectorAll("td").length < 7) return null;
+      if (row.querySelectorAll("td").length < 7) {
+        if (i === own) return null;
+        players = null;
+        break;
+      }
       const { mvps: _, ...of } = line(row);
       players.push({ id: ids[i], name: text(row.querySelector(".playerNickname") || row.querySelector("td")), mine: (i < middle) === (own < middle), ...of });
     }
-    if (!players.some(p => p.id === me) || !players.some(p => !p.mine)) return null;
+    if (players && !players.some((p) => !p.mine)) players = null;
     const time = about.map((t) => /Duration:\s*([\d:]+)/.exec(t)).find(Boolean);
     const points = [Number(score[1]), Number(score[2])];
     return {
@@ -83,15 +89,16 @@ JSON.stringify((() => {
       let token = (/g_sGcContinueToken\s*=\s*['"]([^'"]+)['"]/.exec(html) || [])[1];
       for (let page = 0; page < 500; page++) {
         const doc = new DOMParser().parseFromString(page ? `<table class="csgo_scoreboard_root">${html}</table>` : html, "text/html");
-        const found = [...doc.querySelectorAll(".csgo_scoreboard_inner_right")].map((t) => read(t.closest("table.csgo_scoreboard_root > tbody > tr") || t.parentElement.parentElement, tab));
+        const rows = [...doc.querySelectorAll(".csgo_scoreboard_inner_right")].map((t) => read(t.closest("table.csgo_scoreboard_root > tbody > tr") || t.parentElement.parentElement, tab));
+        const found = rows.filter(Boolean); // one odd match must not hold the others
         const empty = !token && !doc.querySelector(".csgo_scoreboard_inner_left") &&
           (page ? !html.trim() : !!doc.querySelector("table.csgo_scoreboard_root") || /no (?:match history|matches (?:found|played))\b/i.test(text(doc.body)));
-        if (doc.querySelector('form[action*="/login"], #loginForm, #error_box') || (!found.length && !empty) || found.some(m => !m)) {
+        if (doc.querySelector('form[action*="/login"], #loginForm, #error_box') || (!rows.length && !empty) || (rows.length > 1 && !found.length)) {
           throw new Error(tr("Could not read the match history. Check your Steam sign-in and try again.", "Não consegui ler o histórico de partidas. Confira se você está conectado à Steam e tente de novo."));
         }
         all.push(...found);
         window.cs2hl = { state: "reading", count: all.length };
-        if (!token || !found.length || found.some((m) => m.date <= SINCE)) break;
+        if (!token || !rows.length || found.some((m) => m.date <= SINCE)) break;
         await wait(350);
         const next = await (await get(`${url}&ajax=1&continue_token=${encodeURIComponent(token)}&sessionid=${encodeURIComponent(window.g_sessionID || "")}`)).json();
         if (!next.success) throw new Error(tr("Steam stopped the reading. Try again in a little while.", "A Steam interrompeu a leitura. Tente de novo daqui a pouco."));

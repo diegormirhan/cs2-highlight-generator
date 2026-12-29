@@ -85,7 +85,7 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `coach.rs` (the tips of a match and the Analysis tab), `report.rs` (page of a match), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
+Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `coach.rs` (match tips and the Analysis card in Stats), `report.rs` (page of a match), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
 `discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
@@ -136,7 +136,10 @@ A won clutch stays together except for long gaps in Cuts mode. A manual choice c
 Up to 6 s before the first kill of the clutch, the game darkens in slow motion for 1.7 s. The title (`clutch.rs`) stays behind the weapon and has no sound of its own. Its styles move the picture of the game too, so
 `post::Stretch` reads those frames of the clip alone, `clutch::play` changes them and the video takes them back in the same places. `clutch_style` selects one of eleven styles. Plasma has cyan, violet and amber variants. `auto` and unknown ids rotate through `STYLES` starting at `History::titles`.
 Only `street` needs the camera and floor. `Studio::save` reads local demo ticks for that title and maps them to the time in the edit. `clutch/street.rs` uses a fixed view if the demo or map is missing, the player faces a very close wall, or a flying camera opens the clip.
-The cut stays on the beat. `transitions::choose` considers how much time the surrounding kills leave, the motion and light of both scenes and the previous transition. Scope is available in the preview test only.
+The cut stays on the beat. `transitions::choose` considers how much time the surrounding kills leave, the motion and light of both scenes and the previous transition.
+There are eight, and a switch turns them off (`crossfade` = 0): a straight cut, always the one inside a bar of the song; a real scope of the next scene that comes in large and settles; a turn of both views to the same side;
+a flare of the lights of each scene; a wide lens that settles, only over the middle of the game, so its numbers and the canvas of a Short stay straight; the focus lost and found; a dissolve; and the place changing behind the weapon,
+which needs the matte of the weapon at the end of the clip: today only clips recorded in the rain have it there.
 The match page shows a preview of each before the video is made (`ClutchTitle.tsx`). A new style is a function from (picture, matte, seconds) to picture in `clutch.rs`, a line in its `STYLES` and its name and preview there.
 The weapon is cut out with HLAE's `viewModelMatte`, recorded only in the slow moments (`gun_matte`, a `.wet` beside the clip); a clip without it has the text over the weapon.
 Full Round keeps 1.5 s after a winning shot at round end, subject to the demo's final frames.
@@ -276,14 +279,19 @@ what they do not say is `null`, never zero. The radar and its scale come from th
 
 **Tips and Analysis** (`coach.rs`, command `coach`): what I did wrong and what to improve, by measured rules, with no AI service. Each measure is counted for the ten, as the others are who I am compared with;
 `stats::add` keeps the counting in `coach\<steamid>\`, and the tips are made from it in the language of now. Who sees whom is ours: from the eyes to six points of the body, against the walls (`walls::Sight`), the smokes and the flashes.
-Only the measures that go along with the rating of the ten in each match can become tips (`KINDS`, measured by `real_measures`): the others are only shown. A tip costs what its deaths took from the chance of winning the round, less
-what a teammate took back, and a death feeds only one tip. At most 3 to fix, the dearest first, and 2 to keep; never from few events. Something is to fix only when it is 2 standard errors (`SURE`) worse than the middle one of the others, or than my usual (the middle one of my last 15 matches) and not as good as them either:
-with 1, two of each three were luck. Most matches have none, and it is right; the best quarter of the others is only a goal in the text. The shots of a burst count as one in that error (`Tally::apart`). `real_luck` draws my matches again with the same skill in all of them and tells how many tips luck alone gives: run it after any change of the rules.
-The plays of a tip leave out what was no mistake: a teammate not avenged while I hit or killed someone or died, a lead with no time to wait, a long burst up close, a duel without a gun in hand or with the crosshair already there.
+Only the measures that go along with playing better in the other rounds of the same match are counted (`KINDS`). Avenged teammates, leads lost, deaths alone and grenades did not, and left: do not bring them back without that proof. A tip costs what its deaths took from the chance of winning the round, less
+what a teammate took back, and a death feeds only one tip. **One rule** (`group`) decides "Needs improvement" and "Great" everywhere, in the tips, the measures and the causes: 2 standard errors (`SURE`) from the middle one of the others. What is closer is in neither, and the page says so. With 1, two of each three were luck.
+A match shows at most 3 to fix, the dearest first, and 2 to keep, and only the ones with plays to show. Most matches have none to fix, and it is right. The shots of a burst count as one in that error (`Tally::apart`). `real_luck` draws my matches again with the same skill in all of them and tells how many tips luck alone gives: run it after any change of the rules.
+The plays of a tip leave out what was no mistake: a long burst up close, a duel without a gun in hand or with the crosshair already there.
 A count without the walls of the map says so (`Facts::unread`) and is done again once they can be read; a damaged one too.
+A smoke hides for 20 s at most (`CLEARS`): its number in the demo comes back in later rounds, so its end cannot be trusted alone.
 The chance is the formula of `rating.rs`. Logistic regressions and small trees with health, time and bomb were tried on 439 rounds, each match tested by what the others taught: log loss of 0.501 at best against 0.507, better in 15 of 22 matches. Too little to change it; try again with more demos.
 
-Aim and Duels compare the player with the others in each of the last 15 matches. Each score needs five usable matches. `coach::scores` resamples matches as a whole for the 90% interval. The percentiles are local estimates. Their weights were calibrated on 22 matches.
+The Analysis card in Stats opens a short summary of recent matches. It lists areas to improve before strengths. Detailed plays remain on the match page.
+- **Why I died** (`Stand`, `causes`): one cause for each death, from how the two stood when they came into view. The weights are a logistic regression on 2992 duels of 22 matches: do not change one alone. One clearly more common than among the others goes to "Needs improvement" instead.
+A play opens over the tab, which stays under it, hidden, to keep the scroll and the open tip.
+Left out: a training goal followed match by match. The weakest measure of half of the rounds was below the middle in the other half in only 64% of the cases.
+A match counted by an older version has no causes until its demo is counted again, which the Stats tab does. `real_causes` prints the counts of each match.
 
 **Compilation of several matches:** in Matches > Downloaded, **Select several** joins the best plays in a single video. Inside, the
 matches become one (`demo::join`: rounds and ticks of each one shifted). The clips stay in the folder of their match and serve any video.
@@ -334,8 +342,8 @@ dark. The `target` of Vite has to be `chrome123` or newer; below that the colors
 A window taller than wide (`orientation: portrait`, a monitor on its side) puts the sections in a narrow column, and in Nades the video and the list go under the map.
 `zoom` is the size of everything, in percent (`ZOOMS`), by the zoom of WebView2 itself; Ctrl +, Ctrl − and Ctrl 0 change the same setting. Under 940 x 620 the page is cut, so the smallest size of the window grows
 along (`make_room` in `lib.rs`). A place of the page that goes to the engine has to be in pixels of the screen: times `devicePixelRatio`, as in `Songs.tsx`.
-The design is one, with the floating sidebar and the round shapes of Liquid Glass, whether it is on or not: `html.liquid` only changes the material, never a shape or a size.
-`glass` is Liquid Glass, as in iOS (`glass.rs`, `glass.ts`, `html.liquid` in `styles.css`). It fades in and out over Mica, which stays under it, in half a second (`FADE`), and the page along with it by a view transition (`melt`). Windows itself draws what is behind the window, as in Alt+Tab: the engine only says which windows are there and where, and a composition
+The component finish (`glass`, `html.liquid` or `html.flat`) is independent of the live desktop background (`glass_background`, `html.desktop`). Both inherit the old preference on upgrade.
+The desktop background uses `glass.rs` and `glass.ts`. It fades in and out over Mica, which stays under it, in half a second (`FADE`), and the page along with it by a view transition (`melt`). Windows itself draws what is behind the window, as in Alt+Tab: the engine only says which windows are there and where, and a composition
 under the page shows each one live, with a light blur (`BLUR`) and a curve that holds back only what would hide the text (`curve`): what is bright on the dark theme, what is dark on the light one. With it and the tones of `styles.css`,
 every text keeps its 4.5 even over a white window: measure again if you change one of them. The function that shows a window live has no name (number 147 of dwmapi.dll). Where it fails, Acrylic takes its place (`html.frosted`);
 the file `glass` in the data folder, left by a crash, keeps it from being tried again. `real_glass` tells whether this Windows has it.
@@ -384,6 +392,11 @@ After YouTube accepts it, `library.rs` keeps the video ID and UTC `publish_at` i
 the local zone. Changes made separately in Studio are not synced.
 Use simulated requests and dates crossing midnight for tests. Never publish a test video.
 
+### Overlay
+
+The opt-in Alt+G shortcut creates a separate Tauri window on the cursor monitor. Closing the panel with Esc destroys the window. The overlay loads controls on demand and shares the main settings writer via BroadcastChannel. Keep the clip library and saved replays out of this window. The replay preview captures only the selected app and offers to restore it if minimized.
+The title renderer in `clutch/violet.rs` uses the weapon mask and vector outlines. Keep the corresponding animated previews in `src/titles` in sync when changing a style.
+
 ### Nades
 
 `Nades.tsx` loads the public CSNADES.gg sitemap and a map at a time through
@@ -397,15 +410,15 @@ site's own radar picture, which has another crop than the one of CS2): orange fo
 in it. Lineups less than `NEAR` apart share a dot; clicking it shows where each is thrown from. `nade_radars` keeps only the address of the
 picture of each floor. Community lineups have no place: they are only in the list.
 
-Selecting a lineup streams HQ WebM with MP4 fallback from assets.csnades.gg in
-the app's video element. Never embed a site, mirror media or store MP4s.
+Selecting a lineup streams WebM with MP4 fallback from assets.csnades.gg in
+the app's video element: 1080p, or 1440p when it is shown wider than 1300 pixels. Never embed a site, mirror media or store MP4s.
 Cache only catalog and practice metadata. Copy numeric setpos and setang
 commands without executing them. For a community lineup, request the public
 community JSON on selection. Play its YouTube IDs in the official embedded
 player, respecting start and end times. Never embed the CSNADES page.
 Keep a manual source link available when a clip cannot play.
 Serialize requests, pause between them,
-and stop on denial or a challenge. Favorites and the last map live in localStorage.
+and stop on denial or a challenge. Favorites live in localStorage.
 
 ## Inside
 
@@ -422,6 +435,8 @@ With `fullscreen_min_on_focus_loss 1` in the player's configuration, CS2 minimiz
 `-windowed`) and the recording gets ~8 times slower. So:
 - CS2 uses a **copy** of the player's configuration (`USRLOCALCSGO`), with a borderless window that never minimizes;
   the original files are not touched;
+- it still writes to the folder of the Steam cloud, and once left there the settings CS2 comes with: `Kept` keeps the files of the person before it opens and puts them back after it closes,
+  or when the app opens again (`recover_settings`), and the hidden CS2 is given their settings (`setting_commands`). Never record without it;
 - it runs on another Windows desktop (`CreateDesktopW`), where neither the game nor the DemoTools2 menu shows up;
 - it is tied to the app by a Job Object: if the app closes, the hidden CS2 closes with it;
 - in a compilation the same CS2 goes from one match to the next by `playdemo` (`Session::next`), in 13 s instead of the 36 s of opening it; it opens again only if that fails.

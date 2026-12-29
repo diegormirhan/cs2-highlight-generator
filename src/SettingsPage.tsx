@@ -2,11 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
-import { type Accounts, api, type ClipOptions, keyName, type KillGap, type Settings, type Tool } from "./api";
+import { type Accounts, api, type ClipOptions, keyName, type Settings, type Tool } from "./api";
 import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry, ZOOMS } from "./ui";
 import { tr } from "./i18n";
+import { Look } from "./Look";
 import { ClutchTitle } from "./ClutchTitle";
-import { GapPreview, TransitionPreview } from "./EditingPreview";
 
 const SIZES: [string, string][] = [["1280x720", "720p"], ["1920x1080", "1080p"], ["2560x1440", "1440p"]];
 const ENCODERS: [string, string][] = [["h264_amf", tr("H.264 (AMD card)", "H.264 (placa AMD)")], ["hevc_amf", tr("HEVC (AMD card)", "HEVC (placa AMD)")], ["av1_amf", tr("AV1 (AMD card)", "AV1 (placa AMD)")], ["libx264", tr("H.264 (processor)", "H.264 (processador)")]];
@@ -202,30 +202,23 @@ export function ClipSettings({ settings, change }: Props) {
 }
 
 /** Settings of the videos the app makes, for the tabs of the matches and of the videos. */
-export function EffectsAndEditing({ settings: s, change, gaps, clutches }: Props & { gaps?: KillGap[]; clutches?: { round: number; against: number }[] }) {
+export function EffectsAndEditing({ settings: s, change, clutches }: Props & { clutches?: { round: number; against: number }[] }) {
   return <>
     {s.mode !== "match" && <ClutchTitle value={s.clutch_style} set={(clutch_style) => change({ clutch_style })} clutches={clutches} />}
     <Group title={tr("Effects", "Efeitos")} note={tr("Motion blur, background, sky and rain are recorded in CS2: changing them records the clips again. Color and snow are not.", "Desfoques, céu e chuva são gravados no CS2: ao mudar, os clipes são gravados de novo. Cor e neve, não.")}>
       <SwitchRow label={tr("Motion blur", "Desfoque de movimento")} hint={tr("Smoother turns, but the recording takes longer. Off while it rains", "Giros mais suaves, mas a gravação demora mais. Desligado quando chove")} on={s.blur} set={(blur) => change({ blur })} />
       <SwitchRow label={tr("Blurred background", "Fundo desfocado")} hint={tr("What is far goes out of focus, distant enemies too", "O que está longe perde o foco, inclusive inimigos distantes")} on={s.focus} set={(focus) => change({ focus })} />
-      <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
-      <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
+      <Row label={tr("Color filter", "Filtro de cor")}><Select label={tr("Color filter", "Filtro de cor")} value={s.filter || "none"} options={FILTERS} preview={id => <Look filter={id} />} set={(v) => change({ filter: v === "none" ? "" : v })} /></Row>
+      <Row label={tr("Sky", "Céu")}><Select label={tr("Sky", "Céu")} value={s.sky || "none"} options={SKIES} preview={id => <Look sky={id} />} set={(v) => change({ sky: v === "none" ? "" : v })} /></Row>
       <Row label={tr("Weather", "Clima")} hint={tr("The rain is the one of CS2 and stops at the roofs. The snow falls in front of the camera, indoors too", "A chuva é a do próprio CS2 e para nos telhados. A neve cai na frente da câmera, também em lugares fechados")}>
-        <Segmented label={tr("Weather", "Clima")} value={s.weather} set={(weather) => change({ weather })} options={[["", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
+        <Select label={tr("Weather", "Clima")} value={s.weather || "none"} set={v => change({ weather: v === "none" ? "" : v })} preview={id => <Look weather={id} />} options={[["none", tr("None", "Nenhum")], ["rain", tr("Rain", "Chuva")], ["snow", tr("Snow", "Neve")]]} />
       </Row>
     </Group>
     <Group title={tr("Editing", "Edição")}>
       <SwitchRow label={tr("Fixed kill feed", "Kill feed fixo")} hint={tr("Your kills stay on the screen until the round is over, even when it has cuts", "Suas kills ficam na tela até o fim do round, mesmo quando ele tem cortes")} on={s.feed} set={(feed) => change({ feed })} />
       <SwitchRow label={tr("Camera shake", "Tremor de câmera")} hint={tr("On kills with the AWP, the Deagle and grenades", "Nas kills de AWP, Deagle e granada")} on={s.shake} set={(shake) => change({ shake })} />
       <SwitchRow label={tr("Cinema bars", "Faixas pretas de cinema")} hint={tr("Above and below, while a camera flies to your eyes. Not in the Shorts", "Em cima e embaixo, enquanto uma câmera voa até os seus olhos. Não nos Shorts")} on={s.bars} set={(bars) => change({ bars })} />
-      <Row label={tr("Join close kills", "Juntar kills próximas")} hint={tr("Keep a gap between two clips if it fits this limit", "Se o espaço entre dois clipes for de até esse tempo, o vídeo segue sem pular.")}>
-        <Stepper label={tr("Join close kills", "Juntar kills próximas")} value={s.join_gap} set={(join_gap) => change({ join_gap })} min={0} max={20} unit=" s" />
-      </Row>
-      <GapPreview settings={s} gaps={gaps} />
-      <Row label={tr("Transition between clips", "Transição entre clipes")} hint={tr("At zero, a straight cut. From 0.2 s, the scenes and the beat can change the effect and shorten the mix", "Em zero, corte seco. A partir de 0,2 s, as cenas e a batida podem mudar o efeito e encurtar a mistura")}>
-        <Stepper label={tr("Transition between clips", "Transição entre clipes")} value={s.crossfade} set={(crossfade) => change({ crossfade })} min={0} max={1} step={0.1} unit=" s" />
-      </Row>
-      <TransitionPreview seconds={s.crossfade} />
+      <SwitchRow label={tr("Transitions between rounds", "Transições entre rounds")} hint={tr("Chosen for each change of round, by its scenes and the beat. Off, every change is a straight cut", "Escolhidas a cada troca de round, conforme as cenas e a batida. Desligado, toda troca é um corte seco")} on={s.crossfade > 0} set={(on) => change({ crossfade: on ? 0.3 : 0 })} />
       <SwitchRow label={tr("Even out the volume", "Equilibrar o volume")} hint={tr("Brings the sound to the level YouTube uses", "Deixa o som no nível que o YouTube usa")} on={s.normalize_audio} set={(normalize_audio) => change({ normalize_audio })} />
     </Group>
   </>;
@@ -286,7 +279,8 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
         <Row label="Zoom" hint={tr("Makes everything in the app larger or smaller. Also with Ctrl +, Ctrl − and Ctrl 0", "Aumenta ou diminui tudo no app. Também com Ctrl +, Ctrl − e Ctrl 0")}>
           <Select label={tr("Zoom of the app", "Zoom do app")} value={`${s.zoom}`} set={(v) => change({ zoom: Number(v) })} options={ZOOMS.map((z) => [`${z}`, `${z}%`])} />
         </Row>
-        <SwitchRow label="Liquid Glass" hint={tr("The app turns into glass, and what is behind it shows through", "O app vira vidro e deixa ver o que está atrás dele")} on={s.glass} set={(glass) => change({ glass })} />
+        <SwitchRow label="Liquid Glass" hint={tr("Glass finish on buttons, menus and panels", "Efeito de vidro nos botões, menus e painéis")} on={s.glass} set={(glass) => change({ glass })} />
+        <SwitchRow label={tr("Glass background", "Fundo de vidro")} hint={tr("See the desktop and windows behind the app", "Mostra a área de trabalho e as janelas atrás do app")} on={s.glass_background} set={(glass_background) => change({ glass_background })} />
         <SwitchRow label={tr("Fewer animations", "Menos animações")} hint={tr("Takes less of the processor and of the graphics card", "Usa menos o processador e a placa de vídeo")} on={s.less_motion} set={(less_motion) => change({ less_motion })} />
       </Group>
       <Group title={tr("Application", "Aplicativo")}>

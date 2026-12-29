@@ -1,9 +1,9 @@
 //! Public lineup index. Only the user's cache contains third-party data.
-use crate::config::{app_dir, err, Res};
+use crate::config::{app_dir, err, write_atomic, Res};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -14,8 +14,12 @@ use std::{
 
 const SITE: &str = "https://csnades.gg/";
 const MEDIA: &str = "https://assets.csnades.gg/nades/";
-static NETWORK: Mutex<Option<Instant>> = Mutex::new(None);
+static NETWORK: Mutex<Net> = Mutex::new(Net { last: None, refused: None });
 static STOP: AtomicU32 = AtomicU32::new(0);
+
+/// When the last request ended, and when the site last said no: nothing is asked for a while after that.
+struct Net { last: Option<Instant>, refused: Option<Instant> }
+const REST: Duration = Duration::from_secs(300);
 
 fn folder() -> Res<PathBuf> {
     let dir = app_dir().join("nades");
@@ -39,7 +43,7 @@ fn check(token: u32) -> Res<()> {
 
 // Only network misses wait in line. Check the cache again inside the lock:
 // another caller might have completed this exact download in the meantime.
-fn network(token: u32) -> Res<MutexGuard<'static, Option<Instant>>> {
+fn network(token: u32) -> Res<MutexGuard<'static, Net>> {
     loop {
         check(token)?;
         match NETWORK.try_lock() {
@@ -61,7 +65,7 @@ fn url_ok(url: &str) -> bool {
 // Stream to a temporary file in the destination directory. A curl failure,
 // disk error or cancellation can never leave a partial file under its final name.
 fn request(
-    last: &mut Option<Instant>,
+    net: &mut Net,
     url: &str,
     limit: u64,
     token: u32,
@@ -69,7 +73,10 @@ fn request(
     if !url_ok(url) {
         return Err(tr!("Invalid lineup URL", "Link de jogada inválido").into());
     }
-    while last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+    if net.refused.is_some_and(|t| t.elapsed() < REST) {
+        return Err(refusal());
+    }
+    while net.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
         check(token)?;
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -79,6 +86,8 @@ fn request(
         .args([
             "-q",
             "-fs",
+            "-w",
+            "%{stderr}%{http_code}",
             "--connect-timeout",
             "12",
             "--max-time",
@@ -88,6 +97,7 @@ fn request(
             url,
         ])
         .stdout(file.reopen().map_err(err)?)
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(err)?;
     let result = loop {
@@ -104,8 +114,14 @@ fn request(
         let _ = child.kill();
         let _ = child.wait();
     }
-    *last = Some(Instant::now());
+    net.last = Some(Instant::now());
     let status = result?;
+    let mut code = String::new();
+    let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut code));
+    if matches!(code.as_str(), "403" | "429") {
+        net.refused = net.last;
+        return Err(refusal());
+    }
     if status.code() == Some(23) {
         return Err(tr!(
             "Could not save the download. Check your free disk space.",
@@ -124,29 +140,18 @@ fn request(
     Ok(file)
 }
 
-fn page(last: &mut Option<Instant>, url: &str, token: u32) -> Res<String> {
-    let file = request(last, url, 8_000_000, token)?;
+fn refusal() -> String {
+    tr!("CSNADES.gg refused the request. Try again in a few minutes.", "O CSNADES.gg recusou o pedido. Tente de novo em alguns minutos.").into()
+}
+
+fn page(net: &mut Net, url: &str, token: u32) -> Res<String> {
+    let file = request(net, url, 8_000_000, token)?;
     let text = fs::read_to_string(file.path()).map_err(err)?;
     if text.contains("Just a moment...") || text.contains("cf-chl-") {
-        return Err(tr!("CSNADES.gg unavailable", "CSNADES.gg indisponível").into());
+        net.refused = net.last;
+        return Err(refusal());
     }
     Ok(text)
-}
-
-fn publish(file: tempfile::NamedTempFile, path: &Path) -> Res<()> {
-    file.as_file().sync_all().map_err(err)?;
-    file.persist(path).map_err(err)?;
-    Ok(())
-}
-
-fn save(path: &Path, bytes: &[u8]) -> Res<()> {
-    let mut file = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .ok_or(tr!("Missing folder", "Pasta não encontrada"))?,
-    )
-    .map_err(err)?;
-    file.write_all(bytes).map_err(err)?;
-    publish(file, path)
 }
 
 fn read_text(path: &Path, limit: u64) -> Option<String> {
@@ -161,7 +166,7 @@ fn cached_catalog<T>(
     path: &Path,
     refresh: bool,
     parse: impl Fn(&str) -> Option<T>,
-    fetch: impl FnOnce(&mut Option<Instant>) -> Res<String>,
+    fetch: impl FnOnce(&mut Net) -> Res<String>,
 ) -> Res<T> {
     let cached = || read_text(path, 8_000_000).and_then(|s| parse(&s));
     if !refresh {
@@ -180,7 +185,7 @@ fn cached_catalog<T>(
         "Invalid CSNADES.gg catalog",
         "Catálogo do CSNADES.gg inválido"
     ))?;
-    save(path, text.as_bytes())?;
+    write_atomic(path, text)?;
     Ok(parsed)
 }
 
@@ -270,15 +275,16 @@ fn parse_radars(html: &str) -> Option<Vec<Value>> {
 #[tauri::command]
 pub async fn nade_radars(map: String) -> Res<Vec<Value>> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !index(&sitemap(&folder()?, false)?).iter().any(|r| r.0 == map) {
+        let dir = folder()?;
+        if !index(&sitemap(&dir, false)?).iter().any(|r| r.0 == map) {
             return Err(tr!("Unknown map", "Mapa desconhecido").into());
         }
         cached_catalog(
-            &folder()?.join(format!("{map}-radar.json")),
+            &dir.join(format!("{map}-radar.json")),
             false,
             |s| serde_json::from_str::<Vec<Value>>(s).ok().filter(|r| !r.is_empty()),
             |net| {
-                let radars = parse_radars(&page(net, &format!("{SITE}{map}"), 0)?)
+                let radars = map_page(net, &dir, &map)?.0
                     .ok_or(tr!("This map has no radar on the site.", "Este mapa não tem radar no site."))?;
                 serde_json::to_string(&radars).map_err(err)
             },
@@ -306,31 +312,40 @@ fn parse_group(html: &str) -> Res<Vec<Value>> {
     .into())
 }
 
-fn group(map: &str, kind: &str, refresh: bool) -> Res<Vec<Value>> {
-    let path = folder()?.join(format!("{map}-{kind}.json"));
+/// The page of a map has its radars and its smokes: one request keeps both.
+fn map_page(net: &mut Net, dir: &Path, map: &str) -> Res<(Option<Vec<Value>>, Res<Vec<Value>>)> {
+    let html = page(net, &format!("{SITE}{map}"), 0)?;
+    keep_page(dir, map, &html)
+}
+
+fn keep_page(dir: &Path, map: &str, html: &str) -> Res<(Option<Vec<Value>>, Res<Vec<Value>>)> {
+    let (radars, smokes) = (parse_radars(html), parse_group(html));
+    let keep = |name: &str, list: &Vec<Value>| write_atomic(&dir.join(format!("{map}-{name}.json")), serde_json::to_vec(list).map_err(err)?);
+    if let Some(r) = &radars { keep("radar", r)? }
+    if let Some(s) = smokes.as_ref().ok().filter(|s| lineups(s)) { keep("smokes", s)? }
+    Ok((radars, smokes))
+}
+
+fn lineups(rows: &[Value]) -> bool {
+    !rows.is_empty() && rows.iter().all(|r| ["id", "slug"].iter().all(|&k| r[k].as_str().is_some_and(slug_ok)))
+}
+
+fn read_group(s: &str) -> Option<Vec<Value>> {
+    serde_json::from_str(s).ok().filter(|rows: &Vec<Value>| lineups(rows))
+}
+
+fn kept(dir: &Path, map: &str, kind: &str) -> Vec<Value> {
+    read_text(&dir.join(format!("{map}-{kind}.json")), 8_000_000).and_then(|s| read_group(&s)).unwrap_or_default()
+}
+
+fn group(dir: &Path, map: &str, kind: &str, refresh: bool) -> Res<Vec<Value>> {
+    let path = dir.join(format!("{map}-{kind}.json"));
     cached_catalog(
         &path,
         refresh,
-        |s| {
-            let rows: Vec<Value> = serde_json::from_str(s).ok()?;
-            if rows.is_empty()
-                || !rows.iter().all(|r| {
-                    ["id", "slug"]
-                        .iter()
-                        .all(|&k| r[k].as_str().is_some_and(slug_ok))
-                })
-            {
-                return None;
-            }
-            Some(rows)
-        },
+        read_group,
         |net| {
-            let url = if kind == "smokes" {
-                format!("{SITE}{map}")
-            } else {
-                format!("{SITE}{map}/{kind}")
-            };
-            let rows = parse_group(&page(net, &url, 0)?)?;
+            let rows = if kind == "smokes" { map_page(net, dir, map)?.1? } else { parse_group(&page(net, &format!("{SITE}{map}/{kind}"), 0)?)? };
             serde_json::to_string(&rows).map_err(err)
         },
     )
@@ -357,29 +372,49 @@ fn media_urls<'a>(row: &'a Value, quality: &str) -> Vec<&'a str> {
 }
 
 #[tauri::command]
-pub async fn nade_list(map: String, refresh: bool) -> Res<Vec<Value>> {
-    tauri::async_runtime::spawn_blocking(move || load_list(map, refresh))
+pub async fn nade_list(map: String, refresh: bool) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || load_list(&folder()?, &map, refresh).map(|(list, problem)| json!({"list":list, "problem":problem})))
         .await
         .map_err(err)?
 }
-fn load_list(map: String, refresh: bool) -> Res<Vec<Value>> {
-    let dir = folder()?;
-    let text = sitemap(&dir, false)?;
+
+/// What there is of a map and, if a part of it did not come, why: that part is the one from before, or left out.
+fn load_list(dir: &Path, map: &str, refresh: bool) -> Res<(Vec<Value>, Option<String>)> {
+    let mut problem = None;
+    let text = match sitemap(dir, refresh) {
+        Err(e) if refresh => { problem = Some(e); sitemap(dir, false)? }
+        text => text?,
+    };
+    // After the first failure nothing else is asked of the site.
+    let result = lineups_of(&text, map, |k| match if problem.is_none() { group(dir, map, k, refresh) } else { Err(String::new()) } {
+        Ok(rows) => rows,
+        Err(e) => {
+            problem.get_or_insert(e);
+            kept(dir, map, k)
+        }
+    })?;
+    match problem {
+        Some(e) if result.is_empty() => Err(e),
+        problem => Ok((result, problem)),
+    }
+}
+
+fn lineups_of(text: &str, map: &str, mut rows: impl FnMut(&str) -> Vec<Value>) -> Res<Vec<Value>> {
     let mut result = vec![];
     let mut groups = std::collections::HashSet::new();
-    for (m, k, s, online) in index(&text).into_iter().filter(|r| r.0 == map) {
+    for (m, k, s, online) in index(text).into_iter().filter(|r| r.0 == map) {
         let kind = k.trim_end_matches('s');
         if online {
             let (id, label) = s.split_once('-').unwrap_or((s, s));
             let id = format!("community_{id}");
             result.push(json!({
                 "id":id, "map":map, "name":label.replace('-', " "), "kind":kind,
-                "side":"unknown", "technique":"", "movement":"", "thumbnail":"",
+                "side":"unknown", "technique":"", "movement":"",
                 "videos":[],
                 "source":format!("{SITE}{m}/community/{k}/{s}")
             }));
         } else if groups.insert(k) {
-            for row in group(m, k, refresh)? {
+            for row in rows(k) {
                 let id = row["id"]
                     .as_str()
                     .ok_or(tr!("Missing ID", "Identificador ausente"))?;
@@ -403,9 +438,10 @@ fn load_list(map: String, refresh: bool) -> Res<Vec<Value>> {
                     "technique":row["technique"].as_str().unwrap_or(""),
                     "movement":row["movement"].as_str().unwrap_or(""),
                     "from":row["throwFrom"], "to":row["throwTo"],
+                    "targets":row["subNades"].as_array().map(|parts| parts.iter()
+                        .filter_map(|part| part.get("throwTo").filter(|p| p.is_object())).collect::<Vec<_>>()),
                     "from_name":row["titleFrom"], "to_name":row["titleTo"],
                     "source":format!("{SITE}{m}/{k}/{slug}"),
-                    "thumbnail":row["assets"]["thumbnail"],
                     "videos":media_urls(&row, "hq"), "light":media_urls(&row, "lq")
                 }));
             }
@@ -414,8 +450,9 @@ fn load_list(map: String, refresh: bool) -> Res<Vec<Value>> {
     Ok(result)
 }
 
-fn find(map: String, id: &str) -> Res<Value> {
-    load_list(map, false)?
+/// Of the list on screen, so only what is kept: a kind that did not come is not asked for again at each click.
+fn find(dir: &Path, map: &str, id: &str) -> Res<Value> {
+    lineups_of(&sitemap(dir, false)?, map, |k| kept(dir, map, k))?
         .into_iter()
         .find(|n| n["id"] == id)
         .ok_or_else(|| tr!("Unknown lineup", "Jogada desconhecida").into())
@@ -425,7 +462,7 @@ fn find(map: String, id: &str) -> Res<Value> {
 pub async fn nade_source(map: String, id: String) -> Res<()> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::win::browse(
-            find(map, &id)?["source"]
+            find(&folder()?, &map, &id)?["source"]
                 .as_str()
                 .ok_or(tr!("Unknown page", "Página desconhecida"))?,
         )
@@ -518,7 +555,7 @@ pub async fn nade_details(map: String, id: String, token: u32) -> Res<Value> {
             return Err(tr!("Invalid lineup", "Jogada inválida").into());
         }
         if id.starts_with("community_") {
-            let row = find(map, &id)?;
+            let row = find(&folder()?, &map, &id)?;
             let (map, tail) = row["source"]
                 .as_str()
                 .and_then(|s| s.strip_prefix(SITE))
@@ -533,7 +570,7 @@ pub async fn nade_details(map: String, id: String, token: u32) -> Res<Value> {
         if let Some(data) = cached_details(&info) {
             return Ok(data);
         }
-        let row = find(map, &id)?;
+        let row = find(&folder()?, &map, &id)?;
         let mut lock = network(token)?;
         if let Some(data) = cached_details(&info) {
             return Ok(data);
@@ -547,7 +584,7 @@ pub async fn nade_details(map: String, id: String, token: u32) -> Res<Value> {
         )?;
         let details = parse_details(&html)?;
         check(token)?;
-        save(&info, &serde_json::to_vec(&details).map_err(err)?)?;
+        write_atomic(&info, serde_json::to_vec(&details).map_err(err)?)?;
         Ok(details)
     })
     .await
@@ -619,16 +656,38 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_stops_the_requests_and_what_there_is_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, list) = (dir.path(), r#"{"nades":[{"id":"a1","slug":"to-a"}],"radars":[{"type":"game","image":{"url":"https://assets.csnades.gg/1/r.webp","width":2,"height":1}}]}"#);
+        keep_page(root, "test", &format!("self.__next_f.push([1,{}])", serde_json::to_string(list).unwrap())).unwrap().1.unwrap();
+        assert!(root.join("test-radar.json").is_file()); // the same page has both
+        let place = |tail: &str| format!("<loc>{SITE}test/{tail}</loc>");
+        fs::write(root.join("site.xml"), place("smokes/to-a") + &place("molotovs/to-b") + "</urlset>").unwrap();
+        let mut net = network(0).unwrap();
+        assert_eq!(find(root, "test", "a1").unwrap()["id"], "a1"); // with the network taken: it does not ask for the molotovs
+        net.refused = Some(Instant::now());
+        assert_eq!(request(&mut net, SITE, 1, 0).unwrap_err(), refusal());
+        drop(net);
+        for refresh in [false, true] {
+            let (list, problem) = load_list(root, "test", refresh).unwrap();
+            assert_eq!((list.len(), list[0]["id"].as_str(), problem), (1, Some("a1"), Some(refusal())));
+        }
+        fs::remove_file(root.join("test-smokes.json")).unwrap();
+        assert_eq!(load_list(root, "test", false).unwrap_err(), refusal());
+        network(0).unwrap().refused = None;
+    }
+
+    #[test]
     fn corrupt_details_and_failed_refresh_leave_media_independent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let info = root.join("detail_example.json");
-        save(&info, b"{").unwrap();
+        write_atomic(&info, "{").unwrap();
         assert!(cached_details(&info).is_none());
-        save(&info, br#"{"position":null,"flight":2.4}"#).unwrap();
+        write_atomic(&info, br#"{"position":null,"flight":2.4}"#).unwrap();
         assert_eq!(cached_details(&info).unwrap()["flight"], 2.4);
         let path = root.join("catalog.json");
-        save(&path, b"old").unwrap();
+        write_atomic(&path, b"old").unwrap();
         let parse = |s: &str| (s == "old").then_some(1);
         assert!(cached_catalog(&path, true, parse, |_| Err("connection lost".into())).is_err());
         assert!(cached_catalog(&path, true, parse, |_| Ok("broken".into())).is_err());
@@ -636,12 +695,11 @@ mod tests {
             cached_catalog(&path, false, parse, |_| panic!()).unwrap(),
             1
         );
-        save(&path, b"{").unwrap();
+        write_atomic(&path, b"{").unwrap();
         assert_eq!(
             cached_catalog(&path, false, parse, |_| Ok("old".into())).unwrap(),
             1
         );
-        assert!(save(&root.join("missing/file"), b"data").is_err());
     }
 
     #[test]

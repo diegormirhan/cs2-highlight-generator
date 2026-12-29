@@ -34,7 +34,6 @@ pub struct Settings {
     pub match_spectate_when_dead: bool,
     pub pre: f64,
     pub post: f64,
-    pub join_gap: f64,
     pub order: String, // "auto" | "match" | "best_last"; "custom", never saved, follows `rounds`
     #[serde(skip_serializing, default)]
     pub rounds: Vec<i32>, // of this video, as dragged on its page
@@ -94,7 +93,8 @@ pub struct Settings {
     pub language: String, // "auto" (as Windows) | "en" | "pt"
     pub theme: String, // "auto" (as Windows) | "light" | "dark"
     pub accent: String, // color of the app: a key of ACCENTS in ui.tsx
-    pub glass: bool, // Liquid Glass (glass.ts)
+    pub glass: bool, // components
+    pub glass_background: bool, // live desktop behind the window
     pub zoom: u32, // of the whole app, in percent: one of ZOOMS in ui.tsx
     pub youtube_privacy: String, // of the last video published: private | unlisted | public
     pub less_motion: bool, // no animations in the app
@@ -116,7 +116,6 @@ impl Default for Settings {
             match_spectate_when_dead: true,
             pre: 4.0,
             post: 2.0,
-            join_gap: 3.0,
             order: "auto".into(),
             rounds: vec![],
             chosen: Default::default(),
@@ -173,6 +172,7 @@ impl Default for Settings {
             theme: "auto".into(),
             accent: "orange".into(),
             glass: false,
+            glass_background: false,
             zoom: 100,
             youtube_privacy: "private".into(),
             less_motion: false,
@@ -197,6 +197,9 @@ impl Settings {
         let defaults = serde_json::to_value(Self::default()).unwrap();
         let mut all = defaults.clone();
         if let Ok(serde_json::Value::Object(data)) = serde_json::from_str(text) {
+            if !data.contains_key("glass_background") {
+                all["glass_background"] = (data.get("glass").and_then(|v| v.as_bool()) == Some(true)).into();
+            }
             if !data.contains_key("play_length") && data.get("uncut").is_some_and(|v| v == true) {
                 all["play_length"] = "uncut".into();
             }
@@ -227,6 +230,9 @@ impl Settings {
         }
         if !["light", "dark"].contains(&s.theme.as_str()) {
             s.theme = "auto".into();
+        }
+        if s.crossfade > 0.0 {
+            s.crossfade = Self::default().crossfade; // it was a length, and is on or off now
         }
         if !(80..=150).contains(&s.zoom) {
             s.zoom = 100; // so small or so large that the setting could not be reached again
@@ -277,6 +283,7 @@ pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> Res<()> {
     std::fs::create_dir_all(dir).map_err(err)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
     tmp.write_all(text.as_ref()).map_err(err)?;
+    tmp.as_file().sync_all().map_err(err)?;
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // Windows denies a file being put in the place of another twice at once
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     tmp.persist(path).map(drop).map_err(err)
@@ -299,6 +306,18 @@ pub fn skins_dll() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_glass() {
+        let mut s = super::Settings::parse(r#"{"glass":true}"#);
+        assert!(s.glass && s.glass_background);
+        for (design, background) in [(false, true), (true, false), (false, false)] {
+            s.glass = design;
+            s.glass_background = background;
+            let saved = super::Settings::parse(&serde_json::to_string(&s).unwrap());
+            assert_eq!((saved.glass, saved.glass_background), (design, background));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -320,6 +339,19 @@ mod tests {
         assert_eq!(data.len(), 65536);
         assert!(data.iter().all(|&b| b == data[0]));
         assert_eq!(std::fs::read_to_string(path.with_extension("tmp")).unwrap(), "another writer");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_previous_file_and_no_half_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous.json");
+        std::fs::write(&path, "original").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap(); // others may read it, not replace it
+        assert!(write_atomic(&path, "new").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
