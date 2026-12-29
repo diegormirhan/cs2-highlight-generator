@@ -125,6 +125,7 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
         .ok_or("No monitor")?;
     let win = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("CS2 Highlights • Overlay")
+        .inner_size(monitor.size().width as f64 / monitor.scale_factor(), monitor.size().height as f64 / monitor.scale_factor())
         .decorations(false)
         .shadow(false)
         .skip_taskbar(true)
@@ -134,6 +135,8 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
         .visible(false)
         .build()
         .map_err(err)?;
+    // Share the game GPU with a short-lived panel, without suspending it.
+    crate::optimize::memory_target(&app, "overlay", true);
     win.on_window_event(|event| {
         // Destroying the WebView may skip React cleanup.
         if matches!(event, tauri::WindowEvent::Destroyed) {

@@ -203,7 +203,14 @@ pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: 
     // headroom for 60 fps and previews. Sample on a clock, not every nth frame.
     let rate = if fps == 30 { 60 } else { fps * 3 };
     let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={rate}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'");
-    if direct && (a, b) == (w, h) { film } else { format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2") }
+    if (a, b) != (w, h) {
+        format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+    } else if direct {
+        film
+    } else {
+        // No borders: pass the downloaded surface on without a padding filter.
+        format!("{film},hwdownload,format=bgra")
+    }
 }
 
 impl Recorder {
@@ -221,6 +228,11 @@ impl Recorder {
         let mut a = args!["-hide_banner", "-loglevel", "error"];
         if !mute {
             a.extend(args!["-f", "s16le", "-ar", audio::RATE, "-ac", 2, "-thread_queue_size", 1024, "-i", "pipe:0"]);
+        }
+        // Capture, selection and timestamps run serially. Do not allocate a
+        // per-core filter pool for them. Leave CPU color conversion alone.
+        if encoder.ends_with("_amf") {
+            a.extend(args!["-filter_complex_threads", 1]);
         }
         a.extend(args!["-filter_complex", filter, "-map", "[v]"]);
         if !mute {
@@ -338,7 +350,9 @@ fn live_encoder(encoder: &str) -> Vec<String> {
     match encoder {
         "libx264" => args!["-preset", "ultrafast", "-pix_fmt", "yuv420p"],
         "hevc_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-header_insertion_mode", "idr"], // each piece starts alone
-        e if e.ends_with("_amf") => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak"],
+        // Real-time H.264 has no B frames or lookahead. Bound queued surfaces
+        // just as for replay export. The encoder probe uses these same options.
+        "h264_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-async_depth", 4],
         e if e.ends_with("_nvenc") => args!["-preset", "p2", "-rc", "vbr"],
         _ => vec![],
     }
@@ -871,6 +885,19 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_frame_capture_skips_padding_but_preserves_the_download_fallback() {
+        let filter = |size, direct| camera("hwnd=1", size, (1920, 1080), 30, "scale_aspect", direct);
+        let gpu = filter((2560, 1440), true);
+        assert!(!gpu.contains("hwdownload"));
+        assert_eq!(filter((2560, 1440), false), format!("{gpu},hwdownload,format=bgra"));
+        for direct in [true, false] {
+            let narrow = filter((1280, 960), direct);
+            assert!(narrow.contains("width=1440:height=1080"));
+            assert!(narrow.ends_with("hwdownload,format=bgra,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"));
+        }
+    }
 
     /// Films a window of ffplay (a flash and a beep every second), as it does CS2: OUT=<folder> cargo test --release real_clip -- --ignored --nocapture
     #[test]

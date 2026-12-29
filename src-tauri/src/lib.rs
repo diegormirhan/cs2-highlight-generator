@@ -917,9 +917,6 @@ pub fn main() {
         .manage(downloads::Downloads::default())
         .manage(youtube::Youtube::default())
         .on_window_event(|window, event| if window.label() == "main" {
-            if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) {
-                optimize::sync_visibility(window.app_handle());
-            }
             if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) { glass::follow() }
         })
         .setup(|app| {
