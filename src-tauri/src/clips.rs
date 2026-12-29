@@ -470,10 +470,17 @@ fn write(clip: &Clip, ffmpeg: &Path, dir: &Path, again: Option<u32>) -> Res<Path
     };
     if let Some(mbps) = again {
         let peak = format!("{}M", mbps * 3 / 2);
-        let done = join(
-            args!["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-extra_hw_frames", 24],
-            args!["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-bf", 0, "-b:v", format!("{mbps}M"), "-maxrate", peak, "-bufsize", peak],
-        );
+        // The AMF queue holds decoded D3D11 surfaces. Bound the in-flight work without
+        // reducing the decoder's reference pool, bitrate or quality preset.
+        let convert = |bounded: bool| {
+            let mut how = args!["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-bf", 0, "-b:v", format!("{mbps}M"), "-maxrate", peak, "-bufsize", peak];
+            if bounded { how.extend(args!["-async_depth", 4]); }
+            join(args!["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-extra_hw_frames", 24], how)
+        };
+        let mut done = convert(true);
+        if matches!(&done, Ok((false, why)) if why.contains("async_depth")) {
+            done = convert(false); // older custom FFmpeg
+        }
         if done.is_ok_and(|d| d.0) { return Ok(out) } // if not, better in HEVC than lost
     }
     let (ok, log) = join(vec![], vec![])?;
@@ -913,6 +920,26 @@ mod tests {
         assert_eq!(texts, ["already here", "one", "two"]); // none replaced, and all still clips
         assert!(a.path().join("notes.txt").exists() && saved(a.path()).is_empty());
         assert!(carry(&a.path().join("none.mp4"), &to.join("x.mp4")).is_err());
+    }
+
+    /// Requires AMF and D3D11. Fail if the fallback silently kept HEVC.
+    #[test]
+    #[ignore]
+    fn real_amf_conversion() {
+        let ff = Settings::default().ffmpeg_path().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ts = dir.path().join("input.ts");
+        let args = args!["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=3",
+            "-f", "lavfi", "-i", "sine=d=3", "-c:v", "hevc_amf", "-g", 60, "-bf", 0,
+            "-c:a", "aac", "-f", "mpegts", ts.display()];
+        assert!(post::run(&ff, &args, &AtomicBool::new(false)).unwrap().0);
+        let piece = Piece { n: 0, at: 0.0, data: Data::Ram(fs::read(ts).unwrap()) };
+        let clip = Clip { label: "test".into(), map: "Mirage".into(), when: Local::now(), pieces: [(0, Arc::new(piece))].into() };
+        let out = write(&clip, &ff, dir.path(), Some(20)).unwrap();
+        let (seconds, audio) = post::probe(&ff, &out).unwrap();
+        assert!(audio && (seconds - 3.0).abs() < 0.1);
+        let decode = command(&ff).args(args!["-v", "error", "-xerror", "-c:v", "h264", "-i", out.display(), "-f", "null", "-"]).output().unwrap();
+        assert!(decode.status.success(), "{}", String::from_utf8_lossy(&decode.stderr));
     }
 
     /// FFmpeg's own stream, cut and joined again, loses nothing.
