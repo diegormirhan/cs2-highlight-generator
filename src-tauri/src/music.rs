@@ -54,16 +54,17 @@ fn fft(x: &mut [(f64, f64); SIZE]) {
 }
 
 /// Power of each band, each 10 ms.
-fn bands(pcm: &[f64]) -> Vec<[f64; BANDS]> {
+fn bands<T: Copy + Sync>(pcm: &[T], sample: impl Fn(T) -> f64 + Sync) -> Vec<[f64; BANDS]> {
     let edge = |b: usize| (30.0 * (11000.0f64 / 30.0).powf(b as f64 / BANDS as f64) * SIZE as f64 / RATE as f64) as usize;
     // low bands are narrower than a bin: each has at least one of its own
     let mut edges = vec![1];
     for b in 1..=BANDS { edges.push(edge(b).max(edges[b - 1] + 1)) }
     let window: Vec<f64> = (0..SIZE).map(|i| 0.5 - 0.5 * (TAU * i as f64 / SIZE as f64).cos()).collect();
-    let work = |frames: std::ops::Range<usize>| -> Vec<[f64; BANDS]> {
+    let work = |start: usize, frames: &mut [[f64; BANDS]]| {
         // two real frames in one transform
-        frames.clone().step_by(2).flat_map(|f| {
-            let at = |f: usize, i: usize| pcm.get((f * HOP + i).wrapping_sub(SIZE / 2)).copied().unwrap_or(0.0) * window[i];
+        for (pair, dest) in frames.chunks_mut(2).enumerate() {
+            let f = start + pair * 2;
+            let at = |f: usize, i: usize| pcm.get((f * HOP + i).wrapping_sub(SIZE / 2)).copied().map_or(0.0, &sample) * window[i];
             let mut x = std::array::from_fn(|k| {
                 let i = k.reverse_bits() >> (usize::BITS - SIZE.ilog2());
                 (at(f, i), at(f + 1, i))
@@ -77,15 +78,20 @@ fn bands(pcm: &[f64]) -> Vec<[f64; BANDS]> {
                     out[1][b] += ((a.1 + c.1).powi(2) + (a.0 - c.0).powi(2)) / 4.0;
                 }
             }
-            out
-        }).take(frames.len()).collect()
+            dest.copy_from_slice(&out[..dest.len()]);
+        }
     };
     let total = pcm.len() / HOP;
     let part = (total / 8 + 2) & !1;
+    // Each worker fills its own part of the final matrix, with no temporary matrices to join.
+    let mut power = vec![[0.0; BANDS]; total];
     std::thread::scope(|s| {
-        let parts: Vec<_> = (0..total).step_by(part).map(|a| { let work = &work; s.spawn(move || work(a..(a + part).min(total))) }).collect();
-        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
-    })
+        for (i, frames) in power.chunks_mut(part).enumerate() {
+            let work = &work;
+            s.spawn(move || work(i * part, frames));
+        }
+    });
+    power
 }
 
 /// Beats per minute: the pace at which the hits repeat, the usual ones first when double and half fit as well.
@@ -173,16 +179,29 @@ impl Music {
         if pcm.len() < RATE * 2 * 5 {
             return Err(t!("Could not read the song {}. Choose another one.", "Não consegui ler a música {}. Escolha outra.", path.display()));
         }
-        let pcm: Vec<f64> = pcm.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]]) as f64 / 32768.0).collect();
-        Ok(Self::of(path, &pcm))
+        Ok(Self::from_s16le(path, &pcm))
     }
 
-    fn of(path: &Path, pcm: &[f64]) -> Self {
-        let power = bands(pcm);
+    fn from_s16le(path: &Path, pcm: &[u8]) -> Self {
+        // Decode directly from FFmpeg's buffer instead of keeping a second copy in f64.
+        Self::of(path, pcm.as_chunks::<2>().0, |x| i16::from_le_bytes(x) as f64 / 32768.0)
+    }
+
+    fn of<T: Copy + Sync>(path: &Path, pcm: &[T], sample: impl Fn(T) -> f64 + Sync) -> Self {
+        let power = bands(pcm, &sample);
         let n = power.len();
         let mut mean = [1e-9; BANDS];
         for p in &power { for b in 0..BANDS { mean[b] += p[b] / n as f64 } }
-        let heard: Vec<[f64; BANDS]> = power.iter().map(|p| std::array::from_fn(|b| (1.0 + 10.0 * p[b] / mean[b]).ln())).collect();
+        // Save the loudness first so the raw bands can be normalized in place.
+        let sum = {
+            let full: Vec<f64> = power.iter().map(|p| {
+                let l = p.iter().sum::<f64>();
+                (1e-5 + l * (1.0 + p[..BASS].iter().sum::<f64>() / (l + 1e-9))).ln()
+            }).collect();
+            levels(&full)
+        };
+        let mut heard = power;
+        for p in &mut heard { for b in 0..BANDS { p[b] = (1.0 + 10.0 * p[b] / mean[b]).ln() } }
         // Louder than 20 ms ago, in the band or the ones beside it: a voice that slides is no hit. The bass counts more.
         let flux: Vec<f64> = (0..n).map(|i| {
             let old = &heard[i.saturating_sub(2)];
@@ -204,9 +223,6 @@ impl Music {
             let sum = |v: &[usize]| v.iter().map(|i| kick(*i)).sum::<f64>();
             if sum(&between) > 1.15 * sum(&beat) { beat = between }
         }
-        let loud: Vec<f64> = power.iter().map(|p| p.iter().sum::<f64>()).collect();
-        let full: Vec<f64> = power.iter().zip(&loud).map(|(p, l)| (1e-5 + l * (1.0 + p[..BASS].iter().sum::<f64>() / (l + 1e-9))).ln()).collect();
-        let sum = levels(&full);
         let low = levels(&heard.iter().map(|h| h[..BASS].iter().sum::<f64>()).collect::<Vec<_>>());
 
         // A drop: everything, or the bass alone, comes back at once after two bars, one, or a short silence without it.
@@ -224,6 +240,7 @@ impl Music {
             let b = beat.get(i + 1).copied().unwrap_or(n).max(a + 1).min(n);
             std::array::from_fn(|k| heard[a.min(b - 1)..b].iter().map(|h| h[k]).sum::<f64>() / (b - a).max(1) as f64)
         }).collect();
+        drop(heard);
         for k in 0..BANDS {
             let m = look.iter().map(|l| l[k]).sum::<f64>() / look.len() as f64;
             let d = (look.iter().map(|l| (l[k] - m).powi(2)).sum::<f64>() / look.len() as f64).sqrt().max(1e-6);
@@ -262,7 +279,7 @@ impl Music {
         let mut me = Self {
             path: path.into(), gain: 0.0, bpm, length: pcm.len() as f64 / RATE as f64, sum, grid: vec![], hits: vec![], drops: vec![], main: None,
         };
-        let mut sorted: Vec<f64> = pcm.chunks(HOP).map(|c| c.iter().map(|x| x * x).sum::<f64>() / c.len() as f64).collect();
+        let mut sorted: Vec<f64> = pcm.chunks(HOP).map(|c| c.iter().copied().map(&sample).map(|x| x * x).sum::<f64>() / c.len() as f64).collect();
         sorted.sort_by(f64::total_cmp);
         let top = &sorted[sorted.len() / 2..];
         me.gain = (-17.0 - 10.0 * (1e-6 + top.iter().sum::<f64>() / top.len() as f64).log10()).clamp(-20.0, 12.0);
@@ -631,6 +648,25 @@ pub mod tests {
     use super::*;
 
     #[test]
+    fn packed_pcm_matches_expanded_samples() {
+        // Odd frame count, partial last hop and a trailing byte, as ignored by chunks_exact.
+        let samples: Vec<i16> = (0..RATE * 6 + HOP + 17).map(|i| {
+            if i % (RATE / 2) < 1000 { (i * 251) as i16 } else { 0 }
+        }).collect();
+        let mut bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        bytes.push(255);
+        let expanded: Vec<f64> = samples.iter().map(|&x| x as f64 / 32768.0).collect();
+        let path = Path::new("x");
+        let a = Music::of(path, &expanded, |x| x);
+        let b = Music::from_s16le(path, &bytes);
+        assert_eq!((a.length, a.gain, a.bpm, a.main), (b.length, b.gain, b.bpm, b.main));
+        assert_eq!(a.sum, b.sum);
+        assert_eq!(a.grid, b.grid);
+        assert_eq!(a.hits, b.hits);
+        assert_eq!(a.drops, b.drops);
+    }
+
+    #[test]
     fn transform_matches_a_single_frequency() {
         let mut x = std::array::from_fn(|k| {
             let i = k.reverse_bits() >> (usize::BITS - SIZE.ilog2());
@@ -651,7 +687,7 @@ pub mod tests {
 
     pub fn drums() -> Music { song(128.0, 120.0, 16).0 }
     pub fn short() -> Music { song(128.0, 40.0, 10).0 }
-    pub fn silent() -> Music { Music::of(Path::new("x"), &vec![0.0; RATE as usize * 200]) }
+    pub fn silent() -> Music { Music::of(Path::new("x"), &vec![0.0; RATE * 200], |x| x) }
 
     /// A song made here: drums at `bpm` with the first beat at 0.5 s, in bars of four, quiet from `drop` - 8 bars to it.
     fn song(bpm: f64, seconds: f64, drop_bar: usize) -> (Music, f64) {
@@ -671,7 +707,7 @@ pub mod tests {
             let snare = noise() * (-since * 25.0).exp() * if n % 2 == 1 { 0.4 } else { 0.0 };
             pad + if quiet { 0.0 } else { kick + hat + snare + 0.2 * (TAU * chord / 2.0 * t).sin() }
         }).collect();
-        (Music::of(Path::new("x"), &pcm), 0.5 + drop_bar as f64 * 4.0 * beat)
+        (Music::of(Path::new("x"), &pcm, |x| x), 0.5 + drop_bar as f64 * 4.0 * beat)
     }
 
     fn clip(kills: &[f64], slow: Option<f64>) -> Clip {

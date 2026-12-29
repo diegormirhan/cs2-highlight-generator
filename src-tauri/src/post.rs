@@ -433,12 +433,17 @@ pub(crate) fn ending(c: &Clip) -> (f64, f64) {
 /// The sound of a slow moment of `c`, read at the speed of its picture: it gets deep as that slows down, and comes back.
 /// Two channels of 48000 floats a second. Returns how many of each: counted from the same sample as the sound around it, or the joins would click.
 fn slow_sound(ffmpeg: &Path, c: &Clip, pieces: &[Piece], out: &Path) -> Res<usize> {
+    use std::io::{BufWriter, Write};
+
     let (first, last) = (samples(pieces[0].0), samples(pieces[pieces.len() - 1].1));
     let skip = first.saturating_sub(1); // the one before is used too
     let pcm = command(ffmpeg).args(args!["-v", "error", "-ss", format!("{:.3}", c.from), "-i", c.path.display(), "-vn",
         "-af", format!("{SOUND},atrim=start_sample={skip}:end_sample={}", last + 4), "-f", "f32le", "-"]).output().map_err(err)?.stdout;
-    let pcm: Vec<f32> = pcm.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
-    let at = |i: usize, side: usize| pcm.get((i * 2 + side).min(pcm.len().saturating_sub(2) + side)).copied().unwrap_or(0.0) as f64;
+    let (pcm, _) = pcm.as_chunks::<4>();
+    let at = |i: usize, side: usize| {
+        let index = (i * 2 + side).min(pcm.len().saturating_sub(2) + side);
+        pcm.get(index).copied().map(f32::from_le_bytes).unwrap_or(0.0) as f64
+    };
     let n = samples(pieces.iter().map(|p| stretched(p, p.1 - p.0)).sum());
     let pace = |t: f64| {
         let (start, end, from, to) = pieces.iter().find(|p| t < p.1).unwrap_or(&pieces[pieces.len() - 1]);
@@ -446,18 +451,19 @@ fn slow_sound(ffmpeg: &Path, c: &Clip, pieces: &[Piece], out: &Path) -> Res<usiz
         from + (to - from) * u * u * (3.0 - 2.0 * u)
     };
     let step = pieces.iter().map(|p| stretched(p, p.1 - p.0)).sum::<f64>() / n as f64;
-    let (mut sound, mut t) = (Vec::with_capacity(n * 8), first as f64 / 48000.0);
+    let mut sound = BufWriter::new(std::fs::File::create(out).map_err(err)?);
+    let mut t = first as f64 / 48000.0;
     for _ in 0..n {
         let i = (t * 48000.0 - skip as f64).max(0.0);
         let (n, f) = (i as usize, i.fract());
         for side in 0..2 {
             let [p, q, r, s] = [n.saturating_sub(1), n, n + 1, n + 2].map(|k| at(k, side));
             let v = q + f / 2.0 * (r - p + f * (2.0 * p - 5.0 * q + 4.0 * r - s + f * (3.0 * (q - r) + s - p)));
-            sound.extend((v as f32).to_le_bytes());
+            sound.write_all(&(v as f32).to_le_bytes()).map_err(err)?;
         }
         t += step / pace(t + step / pace(t) / 2.0);
     }
-    std::fs::write(out, sound).map_err(err)?;
+    sound.flush().map_err(err)?;
     Ok(n)
 }
 
