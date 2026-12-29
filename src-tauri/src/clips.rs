@@ -139,6 +139,30 @@ impl Cutter {
     }
 }
 
+/// Read MPEG-TS in batches, including packets split across pipe reads. Never wait
+/// for input under the lock. Publish under it so `all` cannot miss a completed piece.
+fn read_pieces(mut input: impl Read, cut: &Mutex<Cutter>, mut publish: impl FnMut(f64, Vec<u8>)) {
+    const PACKET: usize = 188;
+    let mut buffer = [0; PACKET * 336];
+    let mut tail = 0;
+    loop {
+        let n = match input.read(&mut buffer[tail..]) {
+            Ok(0) => break,
+            Ok(n) => n + tail,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        tail = n % PACKET;
+        let mut cutter = cut.lock().unwrap();
+        for packet in buffer[..n - tail].chunks_exact(PACKET) {
+            if let Some((at, bytes)) = cutter.feed(packet) {
+                publish(at, bytes);
+            }
+        }
+        buffer.copy_within(n - tail..n, 0);
+    }
+}
+
 /// What a recorder films, and how.
 pub(crate) struct Film {
     pub height: u32,
@@ -174,8 +198,11 @@ pub(crate) fn fitted((a, b): (i32, i32), w: u32, h: u32) -> (u32, u32) {
 /// `direct`: the pictures stay in the video card, if they need no bars.
 pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: u32, fit: &str, direct: bool) -> String {
     let (a, b) = if fit == "scale_aspect" { fitted(inside, w, h) } else { (w, h) };
-    // Asked for exactly `fps`, gfxcapture misses some of them (52 of 60 on a 75 Hz screen): it looks 3 times as often, and one of each 3 is kept.
-    let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'", fps * 3);
+    // WGC throttles before scaling. Leave headroom for refresh jitter, but don't
+    // scale three frames for each one saved by a 30 fps replay. Keep the original
+    // headroom for 60 fps and previews. Sample on a clock, not every nth frame.
+    let rate = if fps == 30 { 60 } else { fps * 3 };
+    let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={rate}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'");
     if direct && (a, b) == (w, h) { film } else { format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2") }
 }
 
@@ -234,14 +261,10 @@ impl Recorder {
         });
         let ring = Arc::new(Mutex::new(VecDeque::new()));
         let cutter = Arc::new(Mutex::new(Cutter::default()));
-        let (mut stdout, to, cut, full) = (std::io::BufReader::with_capacity(1 << 16, child.stdout.take().unwrap()), ring.clone(), cutter.clone(), problem.clone());
+        let (stdout, to, cut, full) = (child.stdout.take().unwrap(), ring.clone(), cutter.clone(), problem.clone());
         std::thread::spawn(move || {
-            let mut packet = [0; 188];
             NEXT.fetch_add(1, Relaxed); // not a continuation of an earlier recording
-            while stdout.read_exact(&mut packet).is_ok() {
-                let mut cutter = cut.lock().unwrap(); // held until the piece is in the ring: `all` misses none
-                let Some((at, mut bytes)) = cutter.feed(&packet) else { continue };
-                bytes.shrink_to_fit(); // it grew by doubling: up to half of it is empty
+            read_pieces(stdout, &cut, |at, mut bytes| {
                 let n = NEXT.fetch_add(1, Relaxed);
                 let file = o.disk.as_ref().map(|d| d.join(format!("{n}.ts")));
                 let data = match file {
@@ -249,9 +272,12 @@ impl Recorder {
                     Some(f) if o.only_disk => {
                         let _ = fs::remove_file(f); // half of it
                         *full.lock().unwrap() = tr!("Could not write to the disk. Check whether it is full.", "Não consegui gravar no disco. Veja se ele está cheio.").into();
-                        continue;
+                        return;
                     }
-                    _ => Data::Ram(bytes),
+                    _ => {
+                        bytes.shrink_to_fit(); // only RAM pieces retain spare capacity
+                        Data::Ram(bytes)
+                    }
                 };
                 let mut ring: std::sync::MutexGuard<VecDeque<Arc<Piece>>> = to.lock().unwrap();
                 ring.push_back(Arc::new(Piece { n, at: zero + at, data }));
@@ -259,7 +285,7 @@ impl Recorder {
                 while ring.get(1).is_some_and(|p| p.at < zero + at - o.keep) {
                     ring.pop_front();
                 }
-            }
+            });
         });
         Ok(Self { child, stop, ring, cutter, problem, started: zero, window, screen })
     }
@@ -952,12 +978,33 @@ mod tests {
             "-c:a", "aac", "-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", ts.display()];
         assert!(post::run(&ffmpeg, &a, &AtomicBool::new(false)).unwrap().0);
         let (mut cutter, mut pieces) = (Cutter::default(), Pieces::new());
-        for p in fs::read(&ts).unwrap().chunks(188) {
+        let stream = fs::read(&ts).unwrap();
+        for p in stream.chunks(188) {
             if let Some((at, bytes)) = cutter.feed(p) {
                 let n = pieces.len() as u64;
                 assert!((at - n as f64).abs() < 0.05, "{at}");
                 pieces.insert(n, Arc::new(Piece { n, at, data: Data::Ram(bytes) }));
             }
+        }
+        for size in [1, 187, 188, 4096, 65536] {
+            let cut = Mutex::new(Cutter::default());
+            let mut i = 0;
+            // Force short reads even when the caller has room for a whole batch.
+            struct Short<'a>(&'a [u8], usize);
+            impl Read for Short<'_> {
+                fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                    let n = b.len().min(self.1);
+                    self.0.read(&mut b[..n])
+                }
+            }
+            read_pieces(Short(&stream, size), &cut, |at, bytes| {
+                let p = &pieces[&i];
+                assert_eq!(at, p.at);
+                assert!(matches!(&p.data, Data::Ram(expected) if *expected == bytes));
+                i += 1;
+            });
+            assert_eq!(i as usize, pieces.len());
+            assert_eq!(cut.lock().unwrap().current, cutter.current);
         }
         assert_eq!(pieces.len(), 7); // the last second never ended
         pieces.retain(|n, _| ![3, 4].contains(n));
