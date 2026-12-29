@@ -97,14 +97,15 @@ function App({ first }: { first: Settings }) {
   }, [settings]);
 
   // Both windows share one settings writer, including its debounce after the overlay closes.
+  const [channel] = useState(() => new BroadcastChannel("recorder-options"));
   useEffect(() => {
-    const channel = new BroadcastChannel("recorder-options");
     channel.onmessage = ({data}) => {
       if (data === "read") channel.postMessage(now.current.settings);
       else change(data);
     };
     return () => channel.close();
-  }, []);
+  }, [channel]);
+  useEffect(() => { channel.postMessage(settings); }, [channel, settings]);
   useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.glass_background, settings.less_motion, settings.zoom]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => { // as in a browser

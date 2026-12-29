@@ -33,7 +33,8 @@ pub struct OptimizeOptions {
 
 static GAME: AtomicU32 = AtomicU32::new(0); // the CS2 the person opened; 0 = closed
 static NEW_MATCH: AtomicBool = AtomicBool::new(false);
-static WATCHED: AtomicBool = AtomicBool::new(false); // the tab is open
+static MAIN_WATCHED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_WATCHED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false); // the settings were saved
 
 /// Told by `clips::work`. Only takes note: the work is done on the thread of `run`.
@@ -46,8 +47,12 @@ pub fn new_match() {
     NEW_MATCH.store(true, Relaxed);
 }
 
-pub fn watch(on: bool) {
-    WATCHED.store(on, Relaxed);
+pub fn watch(label: &str, on: bool) {
+    match label {
+        "main" => MAIN_WATCHED.store(on, Relaxed),
+        "overlay" => OVERLAY_WATCHED.store(on, Relaxed),
+        _ => (),
+    }
 }
 
 /// The settings were saved: with CS2 open, what was turned on or off changes at once.
@@ -64,6 +69,8 @@ pub fn leave() {
 pub fn run(handle: AppHandle, log: fn(&str)) {
     std::thread::spawn(move || {
         let (mut was, mut wanted, mut sensors, mut peak, mut said, mut seen) = (0, false, None::<Sensors>, None::<Peak>, false, true);
+        let mut recover = true; // also after a crash during a match
+        let mut idle_card = None;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let now = GAME.load(Relaxed);
@@ -78,29 +85,36 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
                 let o = if now == 0 { OptimizeOptions::default() } else { Settings::load().optimize };
                 calm(o.calm_others);
                 if o.overclock && !wanted {
+                    recover = true;
                     log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
                 }
                 wanted = o.overclock;
             }
             was = now;
-            // Every second until it works: also after the app died in the middle of a match.
-            if !wanted {
+            // Retry failed restores, but stop checking the marker after success.
+            if !wanted && recover {
                 let done = overclock(false);
                 if let Some(e) = done.as_ref().err().filter(|_| !said) { log(e) }
-                said = done.is_err();
+                recover = done.is_err();
+                said = recover;
             }
             let shown = handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
             if std::mem::replace(&mut seen, shown) != shown { rest(&handle, !shown) }
-            if now == 0 && !(WATCHED.load(Relaxed) && shown) {
-                sensors = None;
+            let main = MAIN_WATCHED.load(Relaxed) && (shown || now != 0);
+            let overlay = OVERLAY_WATCHED.load(Relaxed);
+            if now == 0 && !main && !overlay {
+                // Drop PDH counters and timing history. Reuse the driver session on the next visit.
+                if let Some(old) = sensors.take() { idle_card = old.card; }
                 continue;
             }
-            let Some(mut load) = sensors.get_or_insert_with(Sensors::new).read() else { continue };
+            let Some(mut load) = sensors.get_or_insert_with(|| Sensors::new(idle_card.take())).read() else { continue };
             if now != 0 {
                 peak = Some(peak.take().unwrap_or_default().with(&load));
             }
+            if !main && !overlay { continue }
             load.peak = peak.clone();
-            let _ = handle.emit("load", load);
+            if main { let _ = handle.emit_to("main", "load", &load); }
+            if overlay { let _ = handle.emit_to("overlay", "load", &load); }
         }
     });
 }
@@ -221,7 +235,7 @@ fn overclock(on: bool) -> Res<()> {
     static TABLE: extern "system" fn(Object, Object) -> u8 = done;
     static LISTENER: &extern "system" fn(Object, Object) -> u8 = &TABLE;
     let ours = app_dir().join("overclock");
-    if on == ours.is_file() { return Ok(()) }
+    if on == ours.try_exists().map_err(err)? { return Ok(()) }
     let c = tuner().ok_or("Graphics card: no automatic overclock of AMD here.")?;
     unsafe {
         if !on {
@@ -479,11 +493,11 @@ struct Sensors {
 }
 
 impl Sensors {
-    fn new() -> Self {
+    fn new(previous: Option<Card>) -> Self {
         use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
         let key = |path: &str| RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path).ok();
         let cards = key(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
-        let card = nvidia().or_else(amd);
+        let card = previous.or_else(nvidia).or_else(amd);
         Self {
             times: None, counters: Counters::new(card.is_none()), card,
             mhz: key(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").and_then(|k| k.get_value("~MHz").ok()),
@@ -565,7 +579,8 @@ fn amd() -> Option<Card> {
         let all: Vec<(i32, bool)> = (0..n).filter_map(|a| read(a).filter(|s| s[BUSY][0] != 0).map(|s| (a, s[FAN][0] != 0))).collect();
         let card = all.iter().find(|a| a.1).or(all.first())?.0; // with two, the one with a fan is not the one inside the processor
         Some(Box::new(move || {
-            let sensor = |i: usize| read(card).filter(|s| s[i][0] != 0).map(|s| s[i][1] as f64);
+            let sample = read(card).or_else(|| read(card));
+            let sensor = |i: usize| sample.as_ref().filter(|s| s[i][0] != 0).map(|s| s[i][1] as f64);
             (sensor(BUSY).map(|v| v.clamp(0.0, 100.0)), sensor(EDGE).filter(|t| (1.0..130.0).contains(t)))
         }))
     }
@@ -695,7 +710,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_sensors() {
-        let mut sensors = Sensors::new();
+        let mut sensors = Sensors::new(None);
         assert!(sensors.read().is_none());
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));

@@ -1,5 +1,5 @@
 // What the PC is doing now, and the buttons that make it lighter before a match. The engine does the work (optimize.rs).
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { CircleCheck, ExternalLink, LoaderCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
@@ -9,6 +9,8 @@ import { Button, Confirm, Group, Row, spring, SwitchRow, useNotify, useTry } fro
 import { locale, tr } from "./i18n";
 
 const SECONDS = 60;
+// Settle early in each one-second sample so the dashboard can stop repainting.
+const LIVE_TRANSITION = 0.28;
 /** Counted as Windows counts it: 1 GB is 1024 MB. */
 function size(bytes: number) {
   const [n, unit] = bytes >= 2 ** 30 ? [bytes / 2 ** 30, "GB"] : bytes >= 2 ** 20 ? [bytes / 2 ** 20, "MB"] : [bytes / 2 ** 10, "KB"];
@@ -35,8 +37,8 @@ function Live({ title, ready, value, values, format, calm, hot, detail, peak, mi
   return (
     <section className="tile load" style={{ "--chart": value === null ? "var(--mute)" : heat(value, calm, hot) } as CSSProperties}>
       <h2>{title}{badge}</h2>
-      <Ring label={`${title}: ${value !== null ? [format(value), detail].filter(Boolean).join(", ") : ready ? none : tr("reading", "lendo")}`} parts={value === null ? [] : [{ share: Math.min(1, value / 100), color: "var(--chart)" }]}>
-        {value !== null ? <strong><Num value={value} format={format} /></strong> : ready ? <small>{none}</small> : <small>–</small>}
+      <Ring duration={LIVE_TRANSITION} label={`${title}: ${value !== null ? [format(value), detail].filter(Boolean).join(", ") : ready ? none : tr("reading", "lendo")}`} parts={value === null ? [] : [{ share: Math.min(1, value / 100), color: "var(--chart)" }]}>
+        {value !== null ? <strong><Num duration={LIVE_TRANSITION} value={Math.round(value)} format={format} /></strong> : ready ? <small>{none}</small> : <small>–</small>}
         {detail && <small>{detail}</small>}
       </Ring>
       <p>{value === null ? ready && missing : peak && <>{tr("Peak of the last match", "Pico da última partida")}<b>{peak}</b></>}</p>
@@ -69,9 +71,17 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
   const attempt = useTry(), notify = useNotify();
 
   useEffect(() => {
-    const on = listen<Load>("load", ({ payload }) => setPast((l) => [...l, payload].slice(-SECONDS)));
-    attempt(() => on.then(() => api.watchLoad(true)));
-    return () => { void on.then((off) => off()); attempt(() => api.watchLoad(false)); };
+    const on = getCurrentWebview().listen<Load>("load", ({ payload }) => setPast((l) => [...l, payload].slice(-SECONDS)));
+    let closed = false;
+    attempt(async () => {
+      await on;
+      if (!closed) await api.watchLoad(true);
+    });
+    return () => {
+      closed = true;
+      void on.then((off) => off(), () => {});
+      attempt(() => api.watchLoad(false));
+    };
   }, []);
 
   const lookBin = () => api.binSize().then(setBin);
@@ -125,7 +135,7 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
   );
 
   return (
-    <div className="page">
+    <div className="page optimization">
       <header className="page-head"><h1>{tr("Optimization", "Otimização")}</h1></header>
 
       <div className="loads">

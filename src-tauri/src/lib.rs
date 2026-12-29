@@ -871,8 +871,8 @@ fn drop_download(handle: AppHandle, id: u32) {
 
 /// Event "load" every second while the tab is open; it also comes while CS2 is.
 #[tauri::command]
-fn watch_load(on: bool) {
-    optimize::watch(on);
+fn watch_load(window: tauri::Window, on: bool) {
+    optimize::watch(window.label(), on);
 }
 
 #[tauri::command]

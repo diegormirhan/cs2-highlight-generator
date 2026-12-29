@@ -119,10 +119,8 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
     if !state.options.lock().unwrap().on {
         return Ok(());
     }
-    let pos = app.cursor_position().map_err(err)?;
-    let monitor = app
-        .monitor_from_point(pos.x, pos.y)
-        .map_err(err)?
+    let monitor = app.cursor_position().ok()
+        .and_then(|pos| app.monitor_from_point(pos.x, pos.y).ok().flatten())
         .or_else(|| app.primary_monitor().ok().flatten())
         .ok_or("No monitor")?;
     let win = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
@@ -136,6 +134,12 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
         .visible(false)
         .build()
         .map_err(err)?;
+    win.on_window_event(|event| {
+        // Destroying the WebView may skip React cleanup.
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            crate::optimize::watch("overlay", false);
+        }
+    });
     let place = || -> tauri::Result<()> {
         win.set_position(*monitor.position())?;
         win.set_size(*monitor.size())?;
