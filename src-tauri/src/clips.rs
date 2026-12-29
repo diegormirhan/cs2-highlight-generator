@@ -277,6 +277,13 @@ impl Recorder {
         self.cutter.lock().unwrap().last_picture
     }
 
+    /// Same start as `all`, without copying the unfinished piece just to measure the recording.
+    pub(crate) fn first_picture(&self) -> Option<f64> {
+        let cutter = self.cutter.lock().unwrap();
+        let ring = self.ring.lock().unwrap();
+        ring.front().map(|p| p.at).or_else(|| cutter.current.as_ref().map(|(at, _)| self.started + at))
+    }
+
     /// All there is, with the piece still being filmed: a window that stands still never ends it.
     pub(crate) fn all(&self) -> Vec<Arc<Piece>> {
         let cutter = self.cutter.lock().unwrap();
@@ -580,7 +587,13 @@ fn discord_thread(log: fn(&str)) -> std::sync::mpsc::Sender<Option<(String, serd
     std::thread::spawn(move || {
         let (mut link, mut want, mut shown, mut said) = (None::<Discord>, None, None, String::new());
         loop {
-            match wanted.recv_timeout(Duration::from_secs(4)) { // it refuses more than 5 changes in 20 s
+            // Only a failed update needs a timer to retry.
+            let next = if want == shown {
+                wanted.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                wanted.recv_timeout(Duration::from_secs(4))
+            };
+            match next {
                 Ok(w) => want = wanted.try_iter().last().unwrap_or(w),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -809,9 +822,11 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         status.problem = [&setup_problem, &key_problem, &sound].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default();
         status.state = if !o.on { "off" } else if pid.is_none() { "waiting" } else if wanted.is_none() { "idle" } else if filming { "recording" } else { "starting" };
         status.pending = game_now.ready.len();
-        status.live = game_now.live.clone();
-        let changed = std::mem::replace(&mut *shared.status.lock().unwrap(), status.clone()) != status;
-        if changed {
+        if status.live != game_now.live { status.live.clone_from(&game_now.live); }
+        let mut previous = shared.status.lock().unwrap();
+        if *previous != status {
+            previous.clone_from(&status);
+            drop(previous);
             let _ = handle.emit("clips", ());
         }
         if quit {
