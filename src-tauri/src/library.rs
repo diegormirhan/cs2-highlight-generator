@@ -357,7 +357,7 @@ pub fn relocate(from: &Path, to: &Path, tx: &mut crate::folders::Transfer) -> us
 
 fn follow(from: &Path, to: &Path) -> Res<()> {
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let there = |p: &str| Path::new(p).strip_prefix(from).ok().map(|p| to.join(p)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
+    let there = |p: &str| Path::new(p).strip_prefix(from).ok().filter(|p| to.join(p).is_file() && !from.join(p).exists()).map(|p| to.join(p).to_string_lossy().into_owned()); // one still in both places is another video
     let (mut moved, mut others): (Vec<Entry>, Vec<Entry>) = load()?.into_iter().partition(|e| there(&e.video).is_some());
     for e in &mut moved {
         (e.video, e.thumbnail) = (there(&e.video).unwrap(), there(&e.thumbnail).unwrap_or(std::mem::take(&mut e.thumbnail)));
@@ -478,6 +478,11 @@ mod tests {
         assert!(relocate(&out, &there, &mut bad) > 3 && bad.problems.is_empty());
         let all = sync(&there).unwrap();
         assert_eq!((all.len(), all.iter().filter(|e| e.title == "My title" && Path::new(&e.video).starts_with(&there) && Path::new(&e.thumbnail).starts_with(&there)).count()), (2, 1));
+        // the same match in both folders is two videos: each keeps its own texts
+        let [left, made] = [&out, &there].map(|d| touch(d.join("2025-01-02_1000_de_dust2").join("meus_highlights.mp4")));
+        store(&[(&left, "old"), (&made, "new")].map(|(video, title)| Entry { video: video.clone(), title: title.into(), ..Default::default() })).unwrap();
+        follow(Path::new(&left).parent().unwrap(), Path::new(&made).parent().unwrap()).unwrap();
+        assert_eq!(load().unwrap().into_iter().map(|e| (e.video, e.title)).collect::<Vec<_>>(), [(left, "old".into()), (made, "new".into())]);
         std::fs::write(file(), "{broken").unwrap();
         assert!(load().unwrap().is_empty()); // a damaged file never breaks the app
     }

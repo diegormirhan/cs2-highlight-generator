@@ -98,14 +98,18 @@ function App({ first }: { first: Settings }) {
 
   // Both windows share one settings writer, including its debounce after the overlay closes.
   const [channel] = useState(() => new BroadcastChannel("recorder-options"));
+  const echo = useRef(false); // what came from the overlay does not go back to it: late, it would undo a slider still moving
   useEffect(() => {
     channel.onmessage = ({data}) => {
       if (data === "read") channel.postMessage(now.current.settings);
-      else change(data);
+      else { echo.current = true; change(data); }
     };
     return () => channel.close();
   }, [channel]);
-  useEffect(() => { channel.postMessage(settings); }, [channel, settings]);
+  useEffect(() => {
+    if (!echo.current) channel.postMessage(settings);
+    echo.current = false;
+  }, [channel, settings]);
   useEffect(() => paint(settings), [settings.theme, settings.accent, settings.glass, settings.glass_background, settings.less_motion, settings.zoom]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => { // as in a browser
@@ -158,6 +162,7 @@ function App({ first }: { first: Settings }) {
       listen<[number, number]>("progress", ({ payload: [done, total] }) => setRun((r) => r && { ...r, done, total, first: r.first ?? { at: Date.now(), done } })),
       listen<Parameters<typeof finished>[0]>("finished", ({ payload }) => void finished(payload)),
       listen<Upload>("publish", ({ payload }) => { setUpload(payload.state ? payload : null); if (payload.id) refresh().catch(fail); }),
+      listen<Partial<Settings>>("folders", ({ payload }) => change(payload)),
       listen<Omit<Offer, "version">>("update", ({ payload }) => setOffer((o) => o && { ...o, ...payload })),
       win.onCloseRequested((e) => {
         e.preventDefault();

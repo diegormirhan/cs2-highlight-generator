@@ -3,6 +3,7 @@ use crate::config::{err, Res, Settings};
 use crate::{clips, library, replay, songs};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,11 @@ fn homes(s: &Settings) -> [(PathBuf, List); 4] {
         (replay::folder(s), |d| replay::list(d).into_iter().map(|r| r.path).collect()),
         (PathBuf::from(&s.download_dir), songs::all),
     ]
+}
+
+/// The part of the settings that says where things are, for the interface.
+pub fn chosen(s: &Settings) -> serde_json::Value {
+    serde_json::json!({ "output_dir": s.output_dir, "download_dir": s.download_dir, "clips": s.clips, "replay": s.replay })
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -70,6 +76,7 @@ pub struct Transfer<'a> {
     done: Size,
     report: Option<&'a mut dyn FnMut(Progress)>,
     last: Option<Instant>,
+    stop: Option<&'a AtomicBool>, // the app is closing: what did not move yet stays where it is, whole
 }
 
 impl Transfer<'_> {
@@ -92,8 +99,11 @@ impl Transfer<'_> {
     }
 
     pub fn take(&mut self, from: &Path, to: &Path) -> bool {
+        let stop = self.stop;
+        let go_on = || !stop.is_some_and(|s| s.load(Relaxed));
+        if !go_on() { return false }
         self.update(from, 0);
-        match move_file(from, to, |bytes| self.update(from, bytes)) {
+        match move_file(from, to, |bytes| { self.update(from, bytes); go_on() }) {
             Ok(bytes) => {
                 self.done.files += 1;
                 self.done.bytes += bytes;
@@ -107,7 +117,7 @@ impl Transfer<'_> {
     }
 }
 
-fn move_file(from: &Path, to: &Path, progress: impl FnMut(u64)) -> io::Result<u64> {
+fn move_file(from: &Path, to: &Path, progress: impl FnMut(u64) -> bool) -> io::Result<u64> {
     let bytes = from.metadata()?.len();
     if to.try_exists()? { return Err(io::ErrorKind::AlreadyExists.into()) }
     if fs::rename(from, to).is_ok() { return Ok(bytes) }
@@ -116,7 +126,8 @@ fn move_file(from: &Path, to: &Path, progress: impl FnMut(u64)) -> io::Result<u6
 
 // A unique temporary file lets us report large copies without exposing partial
 // videos or overwriting an existing .part file. Keep the source until sync.
-fn copy_then_remove(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> io::Result<u64> {
+// `progress` answers whether to go on; the temporary file leaves by itself.
+fn copy_then_remove(from: &Path, to: &Path, mut progress: impl FnMut(u64) -> bool) -> io::Result<u64> {
     let mut input = fs::File::open(from)?;
     let meta = input.metadata()?;
     let mut temp = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(Path::new(".")))?;
@@ -127,13 +138,19 @@ fn copy_then_remove(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> io
         if n == 0 { break }
         temp.write_all(&block[..n])?;
         copied += n as u64;
-        progress(copied);
+        if !progress(copied) { return Err(io::ErrorKind::Interrupted.into()) }
     }
     if copied != meta.len() { return Err(io::ErrorKind::InvalidData.into()) }
     if let Ok(time) = meta.modified() { temp.as_file().set_modified(time)? }
     temp.as_file().sync_all()?;
     drop(input);
-    drop(temp.persist_noclobber(to).map_err(|e| e.error)?);
+    let done = temp.persist_noclobber(to).map_err(|e| e.error)?;
+    if let Err(e) = done.sync_all() { // its new name too, before the source leaves
+        drop(done);
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    drop(done);
     if let Err(e) = fs::remove_file(from) {
         if matches!(from.try_exists(), Ok(true)) { let _ = fs::remove_file(to); }
         return Err(e);
@@ -154,8 +171,8 @@ pub fn prepare(old: &Settings, new: &Settings) -> Res<()> {
 }
 
 /// Report progress to this caller only, including default subfolders that follow the videos.
-pub fn bring(old: &Settings, new: &mut Settings, mut report: impl FnMut(Progress)) -> (usize, usize, Vec<String>) {
-    let mut tx = Transfer { total: size(old, new), report: Some(&mut report), ..Default::default() };
+pub fn bring(old: &Settings, new: &mut Settings, stop: &AtomicBool, mut report: impl FnMut(Progress)) -> (usize, usize, Vec<String>) {
+    let mut tx = Transfer { total: size(old, new), report: Some(&mut report), stop: Some(stop), ..Default::default() };
     for (n, ((from, list), (to, _))) in homes(old).into_iter().zip(homes(new)).enumerate() {
         if same(&from, &to) { continue }
         match n {
@@ -210,12 +227,13 @@ mod tests {
         fs::write(&from, &data).unwrap();
         fs::write(&partial, b"existing").unwrap();
         let mut samples = vec![];
-        copy_then_remove(&from, &to, |n| samples.push(n)).unwrap();
+        copy_then_remove(&from, &to, |n| { samples.push(n); true }).unwrap();
         assert!(samples.len() > 1 && samples.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(samples.last(), Some(&(data.len() as u64)));
         assert!(!from.exists() && fs::read(&to).unwrap() == data);
         fs::write(&from, b"other").unwrap();
-        assert!(copy_then_remove(&from, &to, |_| {}).is_err());
+        assert!(copy_then_remove(&from, &to, |_| true).is_err());
+        assert!(copy_then_remove(&from, &dir.path().join("stopped.mp4"), |_| false).is_err()); // and nothing is left of it: 3 files below
         assert_eq!(fs::read(&from).unwrap(), b"other");
         assert_eq!(fs::read(&partial).unwrap(), b"existing");
         assert!(fs::read(&to).unwrap() == data);

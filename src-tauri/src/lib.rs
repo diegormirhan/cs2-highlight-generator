@@ -475,16 +475,25 @@ fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings, pr
     if handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
         return Err(tr!("Wait for the recording, the downloads and the upload to finish before changing the folder.", "Espere a gravação, os downloads e o envio terminarem antes de trocar a pasta.").into());
     }
+    app.cancel.store(false, Relaxed);
     let old = Settings::load();
     let window = handle.get_window("main");
     let out = folders::prepare(&old, &settings).and_then(|_| settings.save()).and_then(|_| {
-        let (moved, stayed, problems) = folders::bring(&old, &mut settings, |update| {
+        // The main window writes the settings: it has to know the new folder now, or its next change would bring the old one back.
+        let _ = handle.emit("folders", folders::chosen(&settings));
+        let music = settings.music.clone();
+        let (moved, stayed, mut problems) = folders::bring(&old, &mut settings, &app.cancel, |update| {
             if let Some(w) = &window {
                 let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::Normal), progress: Some(update.percent) });
             }
             let _ = progress.send(update);
         });
-        settings.save()?;
+        if settings.music != music {
+            let _ = handle.emit("folders", json!({ "music": settings.music }));
+            // only the song: other settings may have changed meanwhile
+            if let Err(e) = (Settings { music: settings.music.clone(), ..Settings::load() }).save() { problems.push(e) }
+        }
+        if stayed > 0 { log(&format!("Folder change: {moved} files moved, {stayed} left in the old folder")) }
         Ok(json!({ "music": settings.music, "moved": moved, "stayed": stayed, "problem": problems.first() }))
     });
     if let Some(w) = window {
