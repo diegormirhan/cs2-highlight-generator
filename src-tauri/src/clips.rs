@@ -198,11 +198,8 @@ pub(crate) fn fitted((a, b): (i32, i32), w: u32, h: u32) -> (u32, u32) {
 /// `direct`: the pictures stay in the video card, if they need no bars.
 pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: u32, fit: &str, direct: bool) -> String {
     let (a, b) = if fit == "scale_aspect" { fitted(inside, w, h) } else { (w, h) };
-    // WGC throttles before scaling. Leave headroom for refresh jitter, but don't
-    // scale three frames for each one saved by a 30 fps replay. Keep the original
-    // headroom for 60 fps and previews. Sample on a clock, not every nth frame.
-    let rate = if fps == 30 { 60 } else { fps * 3 };
-    let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={rate}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'");
+    // Asked for exactly `fps`, gfxcapture misses some of them (52 of 60 on a 75 Hz screen): it looks 3 times as often, and one of each 3 is kept.
+    let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'", fps * 3);
     if (a, b) != (w, h) {
         format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
     } else if direct {
@@ -229,8 +226,8 @@ impl Recorder {
         if !mute {
             a.extend(args!["-f", "s16le", "-ar", audio::RATE, "-ac", 2, "-thread_queue_size", 1024, "-i", "pipe:0"]);
         }
-        // Capture, selection and timestamps run serially. Do not allocate a
-        // per-core filter pool for them. Leave CPU color conversion alone.
+        if direct { a.extend(on_card()) }
+        // Capture, selection and timestamps run one after the other: a pool of threads per core would stand idle.
         if encoder.ends_with("_amf") {
             a.extend(args!["-filter_complex_threads", 1]);
         }
@@ -240,7 +237,8 @@ impl Recorder {
         }
         let peak = format!("{}M", o.mbps * 3 / 2);
         // vfr: after a while minimized, the game must not come with thousands of repeated pictures to compress.
-        a.extend(args!["-fps_mode", "vfr", "-g", o.fps, "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))", "-bf", 0, "-c:v", encoder, "-b:v", format!("{}M", o.mbps), "-maxrate", peak, "-bufsize", peak]);
+        // The time base: without it each picture is stamped on the coarse grid of max_framerate, 11 ms at 30 fps.
+        a.extend(args!["-fps_mode", "vfr", "-enc_time_base:v", "1:90000", "-g", o.fps, "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))", "-bf", 0, "-c:v", encoder, "-b:v", format!("{}M", o.mbps), "-maxrate", peak, "-bufsize", peak]);
         a.extend(live_encoder(encoder));
         a.extend(args!["-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", "-flush_packets", 1, "pipe:1"]);
         const BELOW_NORMAL: u32 = 0x4000; // the game first
@@ -350,8 +348,7 @@ fn live_encoder(encoder: &str) -> Vec<String> {
     match encoder {
         "libx264" => args!["-preset", "ultrafast", "-pix_fmt", "yuv420p"],
         "hevc_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-header_insertion_mode", "idr"], // each piece starts alone
-        // Real-time H.264 has no B frames or lookahead. Bound queued surfaces
-        // just as for replay export. The encoder probe uses these same options.
+        // no B frames nor lookahead here: 4 pictures of the card waiting are enough
         "h264_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-async_depth", 4],
         e if e.ends_with("_nvenc") => args!["-preset", "p2", "-rc", "vbr"],
         _ => vec![],
@@ -361,20 +358,24 @@ fn live_encoder(encoder: &str) -> Vec<String> {
 /// How to compress: the encoder, and whether it takes the pictures straight from the video card, without the trip to the memory and back.
 pub(crate) type Way = (&'static str, bool);
 
+/// Pictures that the shaders of the card can read: newer AMD cards refuse the others in H.264 (error 18).
+fn on_card() -> Vec<String> {
+    args!["-init_hw_device", "d3d11va=card,SHADER=1", "-filter_hw_device", "card"]
+}
+
 /// The first of `direct` that takes the pictures from the card; then the first encoder of the card; the processor is the last choice.
-/// Newer AMD cards only take them in HEVC.
 pub(crate) fn pick_encoder(ffmpeg: &Path, direct: &[&'static str]) -> Way {
-    let works = |e: &str, input: &[&str]| {
+    let works = |e: &str, input: Vec<String>| {
         let mut a = args!["-loglevel", "error"];
-        a.extend(input.iter().map(|i| i.to_string()));
+        a.extend(input);
         a.extend(args!["-frames:v", 5, "-c:v", e]);
         a.extend(live_encoder(e));
         a.extend(args!["-f", "null", "-"]);
         post::run(ffmpeg, &a, &AtomicBool::new(false)).is_ok_and(|r| r.0)
     };
     // the picture of the screen is only to try the encoder: it goes nowhere
-    let card = direct.iter().find(|e| works(e, &["-filter_complex", "ddagrab=framerate=30:video_size=640x480"])).map(|e| (*e, true));
-    let memory = || ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(|e| works(e, &["-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra"])).unwrap_or("libx264");
+    let card = direct.iter().find(|e| works(e, [on_card(), args!["-filter_complex", "ddagrab=framerate=30:video_size=640x480"]].concat())).map(|e| (*e, true));
+    let memory = || ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(|e| works(e, args!["-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra"])).unwrap_or("libx264");
     card.unwrap_or_else(|| (memory(), false))
 }
 
