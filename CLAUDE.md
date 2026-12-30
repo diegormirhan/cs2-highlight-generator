@@ -242,8 +242,8 @@ A weapon picked up from another player keeps that player's skin.
 
 **Clips:** the Clips tab records your multikills while you play, only in Competitive and Premier. FFmpeg films the CS2 window
 with the encoder of the graphics card, and the last seconds stay in memory (or on the SSD), already compressed. `pick_encoder` first looks for an encoder that takes
-the pictures straight from the card, without the trip to the memory: a third of the processor and half of the memory. Newer AMD cards refuse that in H.264 (error 18) and take it in HEVC;
-then it films with 1.25 times the Mbps and the clip becomes H.264 when it is saved, with 1.5 times, to look the same. gfxcapture looks 3 times as often as the fps and one picture of each 3 is kept: asked for 60 it gives 52 to 57. The files are
+the pictures straight from the card, without the trip to the memory: a third of the processor and half of the memory. Newer AMD cards refuse that in H.264 (error 18) unless FFmpeg makes the pictures readable by their shaders (`on_card`, `SHADER=1`).
+If H.264 is refused anyway, it films in HEVC with 1.25 times the Mbps and the clip becomes H.264 when it is saved, with 1.5 times, to look the same. gfxcapture looks 3 times as often as the fps and one picture of each 3 is kept: asked for 60 it gives 52 to 57. Looking only twice as often did not give the game any fps. The files are
 written when the match ends, the game closes or the waiting clips pass 1 GB. The shortcut (F8) saves any play. A sound tells when a clip is kept
 (four options in the settings, made by `scripts/make_sounds.py`). The kills
 come from Game State Integration, Valve's official feature: the app only writes `gamestate_integration_cs2highlights.cfg` in the
@@ -316,6 +316,7 @@ Without it, the session of the YouTube account is lent for each download (`youtu
 
 **Changing a folder** (`folders.rs`, `useFolders`), of the videos, songs, clips or replays: after a warning with how many files, all that the app keeps in the old one goes along, and the list of videos and the chosen song follow.
 Only what is of the app: the folders of the matches by their name, clips and replays by theirs, and the MP3, MP4 and credits of the folder of songs. To another disk, each original leaves only after its copy is whole; nothing is written over.
+The main window learns the new folder before the first file moves (event `folders`), as it is the one that writes the settings. Quitting stops the copy, and what did not move stays in the old folder.
 Not while something is recorded or downloaded. Canceling the warning leaves the folder as it was.
 
 **Settings:** the Settings tab has only what is general (application, Discord, accounts, dependencies, programs). What belongs to one tab is in the **Settings** button at its top
@@ -325,14 +326,15 @@ Not while something is recorded or downloaded. Canceling the warning leaves the 
 The first cards show the use of CPU, GPU, RAM and VRAM, with the clock and the GB. The RAM button opens a short copy of the app as administrator (`--clean-ram`): it gives back the idle memory of the other programs and empties the standby list. The temporary folders keep what is in use, links, the app's own folders and what changed in the last 24 h. The power plan, Game Mode and GPU scheduling are only shown, with a button to the page of Windows that changes them.
 `clips.rs` tells when CS2 opens: the person's has a window on this desktop, the hidden one does not. The event `load` (every second, with the tab or CS2 open) has the use of CPU, GPU and RAM
 and the temperature of the GPU, from Windows and the driver's own library (ADL or NVML; without them, the Windows counters give only the use). There is no temperature of the CPU: Windows does not give it on most PCs.
-When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), and `overclock` starts AMD's own
+When CS2 opens, if turned on: `calm` puts the other programs of the person in the efficiency mode of Windows (not Discord, Steam, sound nor recorders: `needed`), looks again every 15 s for the ones opened later and gives each one back the priority it had, and `overclock` starts AMD's own
 automatic overclock of the graphics card by ADLX, which comes with the driver. Both are undone when CS2 closes. The overclock only starts on a card as from the factory, because undoing it is AMD's reset,
 and the file `overclock` in the data folder has it undone even if the app died. The hidden CS2 turns none of them on.
 Saving the settings with CS2 open changes both at once (`changed`). A card with a tuning that is not ours is `taken`: the row says it, and its switch stays off.
 The overclock of the processor is a row with the steps and a button that opens AMD Software (`amd_software`), shown only with a Ryzen and that program: AMD gives no API for it, it needs a restart and stays on outside CS2.
 Never write to the processor by the driver of Ryzen Master: it is not documented and can change the BIOS.
 **FPS in CS2** (`fps.rs`) only reads: the processor, the RAM modules (SMBIOS), the video settings of CS2 that cost fps (with what 9Erza measured) and, from the use of the GPU in the last match, whether the processor or the graphics card holds the fps.
-When CS2 opens, `cams::forget` drops the maps and tracks kept in memory; with the window minimized or hidden, WebView2 goes to its low memory level (`rest`).
+When CS2 opens, `cams::forget` drops the maps and tracks kept in memory; with the window minimized or hidden, WebView2 goes to its low memory level (`rest`)
+and is told that nobody sees it (`sync_visibility`): it does not find out by itself, and would go on drawing.
 Left out on purpose: priority of CS2, registry, services, shader cache and Prefetch.
 
 **Theme:** light, dark or as Windows (`theme`). Every color is a `light-dark()`, and `color-scheme` is in charge: the player is always
@@ -340,8 +342,8 @@ dark. The `target` of Vite has to be `chrome123` or newer; below that the colors
 **Appearance** (Settings, `paint` in `main.tsx`): `accent` is the color of the app, one of `ACCENTS` (`ui.tsx`), with what each one changes in `styles.css` by `data-accent`; every text keeps a contrast of 4.5 or more, so measure a new one.
 `less_motion` stops the animations of CSS and of Motion (`MotionGlobalConfig`).
 A window taller than wide (`orientation: portrait`, a monitor on its side) puts the sections in a narrow column, and in Nades the video and the list go under the map.
-`zoom` is the size of everything, in percent (`ZOOMS`), by the zoom of WebView2 itself; Ctrl +, Ctrl − and Ctrl 0 change the same setting. Under 940 x 620 the page is cut, so the smallest size of the window grows
-along (`make_room` in `lib.rs`). A place of the page that goes to the engine has to be in pixels of the screen: times `devicePixelRatio`, as in `Songs.tsx`.
+`zoom` is the size of everything, in percent (`ZOOMS`), by the zoom of WebView2 itself; Ctrl +, Ctrl − and Ctrl 0 change the same setting. The frame of the window is the one of Windows, and its
+smallest size is 600 x 420 with any zoom. A place of the page that goes to the engine has to be in pixels of the screen: times `devicePixelRatio`, as in `Songs.tsx`.
 The component finish (`glass`, `html.liquid` or `html.flat`) is independent of the live desktop background (`glass_background`, `html.desktop`). Both inherit the old preference on upgrade.
 The desktop background uses `glass.rs` and `glass.ts`. It fades in and out over Mica, which stays under it, in half a second (`FADE`), and the page along with it by a view transition (`melt`). Windows itself draws what is behind the window, as in Alt+Tab: the engine only says which windows are there and where, and a composition
 under the page shows each one live, with a light blur (`BLUR`) and a curve that holds back only what would hide the text (`curve`): what is bright on the dark theme, what is dark on the light one. With it and the tones of `styles.css`,
