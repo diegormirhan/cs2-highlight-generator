@@ -36,10 +36,16 @@ static NEW_MATCH: AtomicBool = AtomicBool::new(false);
 static MAIN_WATCHED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_WATCHED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false); // the settings were saved
+static LAST: Mutex<String> = Mutex::new(String::new());
 
 /// Told by `clips::work`. Only takes note: the work is done on the thread of `run`.
 pub fn game(pid: Option<u32>) {
     GAME.store(pid.unwrap_or(0), Relaxed);
+}
+
+/// How busy the PC was in the last second with CS2 open, for the log.
+pub fn last_load() -> String {
+    LAST.lock().unwrap().clone()
 }
 
 /// Another match began: its peaks start from zero.
@@ -113,6 +119,8 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             }
             let Some(mut load) = sensors.get_or_insert_with(|| Sensors::new(idle_card.take())).read() else { continue };
             if now != 0 {
+                let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                *LAST.lock().unwrap() = format!("CPU {:.0}%, GPU {}, RAM {:.1} of {:.1} GB", load.cpu, load.gpu.map_or("?".into(), |g| format!("{g:.0}%")), gb(load.ram_used), gb(load.ram_total));
                 peak = Some(peak.take().unwrap_or_default().with(&load));
             }
             if !main && !overlay { continue }

@@ -243,7 +243,8 @@ A weapon picked up from another player keeps that player's skin.
 **Clips:** the Clips tab records your multikills while you play, only in Competitive and Premier. FFmpeg films the CS2 window
 with the encoder of the graphics card, and the last seconds stay in memory (or on the SSD), already compressed. `pick_encoder` first looks for an encoder that takes
 the pictures straight from the card, without the trip to the memory: a third of the processor and half of the memory. Newer AMD cards refuse that in H.264 (error 18) unless FFmpeg makes the pictures readable by their shaders (`on_card`, `SHADER=1`).
-If H.264 is refused anyway, it films in HEVC with 1.25 times the Mbps and the clip becomes H.264 when it is saved, with 1.5 times, to look the same. gfxcapture looks 3 times as often as the fps and one picture of each 3 is kept: asked for 60 it gives 52 to 57. Looking only twice as often did not give the game any fps. The files are
+If H.264 is refused anyway, it films in HEVC with 1.25 times the Mbps and the clip becomes H.264 when it is saved, with 1.5 times, to look the same. gfxcapture looks 3 times as often as the fps and one picture of each 3 is kept: asked for 60 it gives 52 to 57. Looking only twice as often did not give the game any fps.
+The recorder runs at the normal priority: below it, a busy processor left 6 to 30 pictures of 175. If it stops by itself, the log has how busy the PC was, and what it had filmed still goes into the clips (`earlier`). The files are
 written when the match ends, the game closes or the waiting clips pass 1 GB. The shortcut (F8) saves any play. A sound tells when a clip is kept
 (four options in the settings, made by `scripts/make_sounds.py`). The kills
 come from Game State Integration, Valve's official feature: the app only writes `gamestate_integration_cs2highlights.cfg` in the
