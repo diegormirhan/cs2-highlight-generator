@@ -606,6 +606,13 @@ fieldset.thumb-tools { padding: 0; border: 0; min-width: 0; margin-inline: 0; }
 .short-round { display: flex; align-items: center; gap: 8px; }
 .short-round .moment { flex: 1; min-width: 0; text-align: left; }
 .site { flex: 1; display: grid; place-items: center; color: var(--text-2); }
+.alert.folder-move { width: min(390px, 92vw); grid-template-columns: minmax(0, 1fr); max-height: 90vh; overflow-y: auto; }
+.folder-move > svg, .move-count strong { color: var(--accent); }
+.move-summary { width: 100%; color: var(--text-2); font-size: 14px; overflow-wrap: anywhere; }
+.move-file { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.move-count { display: flex; justify-content: space-between; gap: 10px; margin-top: 14px; color: var(--text); font-variant-numeric: tabular-nums; }
+.move-summary .bar { height: 7px; margin: 8px 0; }
+.move-summary .bar > span { transition-duration: .1s; }
 .alert h2 { font-size: 16px; margin-top: 8px; }
 .alert p { color: var(--text-2); font-size: 13px; white-space: pre-line; }
 .alert-actions { display: grid; gap: 8px; width: 100%; margin-top: 14px; }

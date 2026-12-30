@@ -2,6 +2,8 @@
 use crate::config::{err, Res, Settings};
 use crate::{clips, library, replay, songs};
 use std::fs;
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
 type List = fn(&Path) -> Vec<PathBuf>;
@@ -20,13 +22,123 @@ fn same(a: &Path, b: &Path) -> bool {
     a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b)
 }
 
-fn files(path: &Path) -> usize {
-    if path.is_dir() { fs::read_dir(path).into_iter().flatten().flatten().map(|e| files(&e.path())).sum() } else { 1 }
+#[derive(Default)]
+struct Size {
+    files: usize,
+    bytes: u64,
 }
 
-/// How many files go along when `old` becomes `new`.
+impl Size {
+    fn add(&mut self, path: &Path) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                self.add(&entry.path());
+            }
+        } else {
+            self.files += 1;
+            self.bytes += path.metadata().map_or(0, |m| m.len());
+        }
+    }
+}
+
+fn size(old: &Settings, new: &Settings) -> Size {
+    let mut size = Size::default();
+    for ((from, list), (to, _)) in homes(old).into_iter().zip(homes(new)) {
+        if !same(&from, &to) {
+            for path in list(&from) { size.add(&path) }
+        }
+    }
+    size
+}
+
 pub fn count(old: &Settings, new: &Settings) -> usize {
-    homes(old).iter().zip(homes(new)).filter(|(a, b)| !same(&a.0, &b.0)).flat_map(|(a, _)| a.1(&a.0)).map(|p| files(&p)).sum()
+    size(old, new).files
+}
+
+#[derive(serde::Serialize)]
+pub struct Progress {
+    pub percent: u64,
+    pub moved: usize,
+    pub total: usize,
+    pub file: String,
+}
+
+#[derive(Default)]
+pub struct Transfer<'a> {
+    pub problems: Vec<String>,
+    total: Size,
+    done: Size,
+    report: Option<&'a mut dyn FnMut(Progress)>,
+    last: Option<Instant>,
+}
+
+impl Transfer<'_> {
+    fn update(&mut self, path: &Path, copying: u64) {
+        let Some(report) = &mut self.report else { return };
+        if self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) { return }
+        self.last = Some(Instant::now());
+        let (at, end) = if self.total.bytes > 0 {
+            (self.done.bytes + copying, self.total.bytes)
+        } else {
+            (self.done.files as u64, self.total.files.max(1) as u64)
+        };
+        // 100% belongs to the command result, after the file and settings are committed.
+        report(Progress {
+            percent: (at.saturating_mul(100) / end).min(99),
+            moved: self.done.files,
+            total: self.total.files,
+            file: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        });
+    }
+
+    pub fn take(&mut self, from: &Path, to: &Path) -> bool {
+        self.update(from, 0);
+        match move_file(from, to, |bytes| self.update(from, bytes)) {
+            Ok(bytes) => {
+                self.done.files += 1;
+                self.done.bytes += bytes;
+                true
+            }
+            Err(e) => {
+                self.problems.push(format!("{}: {e}", from.display()));
+                false
+            }
+        }
+    }
+}
+
+fn move_file(from: &Path, to: &Path, progress: impl FnMut(u64)) -> io::Result<u64> {
+    let bytes = from.metadata()?.len();
+    if to.try_exists()? { return Err(io::ErrorKind::AlreadyExists.into()) }
+    if fs::rename(from, to).is_ok() { return Ok(bytes) }
+    copy_then_remove(from, to, progress)
+}
+
+// A unique temporary file lets us report large copies without exposing partial
+// videos or overwriting an existing .part file. Keep the source until sync.
+fn copy_then_remove(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> io::Result<u64> {
+    let mut input = fs::File::open(from)?;
+    let meta = input.metadata()?;
+    let mut temp = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(Path::new(".")))?;
+    let mut block = vec![0; 1024 * 1024];
+    let mut copied = 0;
+    loop {
+        let n = input.read(&mut block)?;
+        if n == 0 { break }
+        temp.write_all(&block[..n])?;
+        copied += n as u64;
+        progress(copied);
+    }
+    if copied != meta.len() { return Err(io::ErrorKind::InvalidData.into()) }
+    if let Ok(time) = meta.modified() { temp.as_file().set_modified(time)? }
+    temp.as_file().sync_all()?;
+    drop(input);
+    drop(temp.persist_noclobber(to).map_err(|e| e.error)?);
+    if let Err(e) = fs::remove_file(from) {
+        if matches!(from.try_exists(), Ok(true)) { let _ = fs::remove_file(to); }
+        return Err(e);
+    }
+    Ok(copied)
 }
 
 /// Makes the folders of `new`, or tells why they do not work: nothing has moved yet.
@@ -41,35 +153,43 @@ pub fn prepare(old: &Settings, new: &Settings) -> Res<()> {
     Ok(())
 }
 
-/// Takes the files along, and the song of the settings with them. Returns how many moved; what did not is in `problems`.
-pub fn bring(old: &Settings, new: &mut Settings, problems: &mut Vec<String>) -> usize {
-    let mut moved = 0;
+/// Report progress to this caller only, including default subfolders that follow the videos.
+pub fn bring(old: &Settings, new: &mut Settings, mut report: impl FnMut(Progress)) -> (usize, usize, Vec<String>) {
+    let mut tx = Transfer { total: size(old, new), report: Some(&mut report), ..Default::default() };
     for (n, ((from, list), (to, _))) in homes(old).into_iter().zip(homes(new)).enumerate() {
         if same(&from, &to) { continue }
-        moved += match n {
-            0 => library::relocate(&from, &to, problems),
-            3 => songs::relocate(&from, &to, &mut new.music, problems),
-            _ => clips::relocate(list(&from), &to, problems),
+        match n {
+            0 => library::relocate(&from, &to, &mut tx),
+            3 => songs::relocate(&from, &to, &mut new.music, &mut tx),
+            _ => clips::relocate(list(&from), &to, &mut tx),
         };
         let _ = fs::remove_dir(&from); // only when nothing is left in it
     }
-    moved
+    (tx.done.files, tx.total.files.saturating_sub(tx.done.files), tx.problems)
 }
 
 /// Moves a folder and all in it, never over a file that is already there.
-pub fn carry(from: &Path, to: &Path, problems: &mut Vec<String>) -> usize {
-    let all = files(from);
-    if !to.exists() && fs::rename(from, to).is_ok() { return all }
-    if let Err(e) = fs::create_dir_all(to) { problems.push(e.to_string()); return 0 }
+pub fn carry(from: &Path, to: &Path, tx: &mut Transfer) -> usize {
+    if !to.exists() {
+        let mut all = Size::default();
+        all.add(from);
+        if fs::rename(from, to).is_ok() {
+            tx.done.files += all.files;
+            tx.done.bytes += all.bytes;
+            tx.update(from, 0);
+            return all.files;
+        }
+    }
+    if let Err(e) = fs::create_dir_all(to) { tx.problems.push(format!("{}: {e}", to.display())); return 0 }
     let mut moved = 0;
     for e in fs::read_dir(from).into_iter().flatten().flatten() {
         let (a, b) = (e.path(), to.join(e.file_name()));
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            moved += carry(&a, &b, problems);
+            moved += carry(&a, &b, tx);
         } else if b.exists() {
-            problems.push(t!("{} is already there", "{} já está lá", b.display()));
+            tx.problems.push(t!("{} is already there", "{} já está lá", b.display()));
         } else {
-            match clips::carry(&a, &b) { Ok(()) => moved += 1, Err(e) => problems.push(e.to_string()) }
+            moved += usize::from(tx.take(&a, &b));
         }
     }
     let _ = fs::remove_dir(from);
@@ -79,6 +199,45 @@ pub fn carry(from: &Path, to: &Path, problems: &mut Vec<String>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_copy_reports_bytes_and_does_not_overwrite_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("source.mp4");
+        let to = dir.path().join("video.mp4");
+        let partial = dir.path().join("video.part");
+        let data = vec![42; 3 * 1024 * 1024 + 23];
+        fs::write(&from, &data).unwrap();
+        fs::write(&partial, b"existing").unwrap();
+        let mut samples = vec![];
+        copy_then_remove(&from, &to, |n| samples.push(n)).unwrap();
+        assert!(samples.len() > 1 && samples.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(samples.last(), Some(&(data.len() as u64)));
+        assert!(!from.exists() && fs::read(&to).unwrap() == data);
+        fs::write(&from, b"other").unwrap();
+        assert!(copy_then_remove(&from, &to, |_| {}).is_err());
+        assert_eq!(fs::read(&from).unwrap(), b"other");
+        assert_eq!(fs::read(&partial).unwrap(), b"existing");
+        assert!(fs::read(&to).unwrap() == data);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn progress_counts_committed_files_and_in_flight_bytes() {
+        let mut events = vec![];
+        let mut send = |event| events.push(event);
+        let mut tx = Transfer {
+            report: Some(&mut send), total: Size { files: 2, bytes: 400 },
+            done: Size { files: 1, bytes: 100 }, ..Default::default()
+        };
+        let file = Path::new("replays/video.mp4");
+        tx.update(file, 100);
+        tx.last = None;
+        tx.update(file, 300);
+        assert_eq!((events[0].percent, events[0].moved, events[0].total), (50, 1, 2));
+        assert_eq!(events[0].file, "video.mp4");
+        assert_eq!(events[1].percent, 99);
+    }
 
     #[test]
     fn a_folder_takes_only_what_is_of_the_app() {
@@ -98,17 +257,18 @@ mod tests {
         assert!(prepare(&old, &Settings { output_dir: a.path().join(game).join("in").to_string_lossy().into(), ..old.clone() }).is_err());
         prepare(&old, &new).unwrap();
         // the videos by themselves: their list is of the test of library.rs
-        let mut bad = vec![];
+        let mut bad = Transfer::default();
         assert_eq!(library::matches(Path::new(&old.output_dir)).iter().map(|m| carry(m, &Path::new(&new.output_dir).join(m.file_name().unwrap()), &mut bad)).sum::<usize>(), 2);
         assert_eq!(songs::relocate(Path::new(&old.download_dir), Path::new(&new.download_dir), &mut new.music, &mut bad), 2);
         assert_eq!(clips::relocate(homes(&old)[1].1(&clips::folder(&old)), &clips::folder(&new), &mut bad), 1);
         assert_eq!(clips::relocate(homes(&old)[2].1(&replay::folder(&old)), &replay::folder(&new), &mut bad), 1);
-        assert!(bad.is_empty() && b.path().join(game).join("meu_pov/R01.mp4").is_file() && Path::new(&new.music) == b.path().join("Songs").join("a.mp3"), "{bad:?}");
+        assert_eq!(bad.done.files, 6);
+        assert!(bad.problems.is_empty() && b.path().join(game).join("meu_pov/R01.mp4").is_file() && Path::new(&new.music) == b.path().join("Songs").join("a.mp3"), "{:?}", bad.problems);
         assert!(count(&old, &new) == 0 && ["Videos/mine/holiday.mp4", "Videos/Clips/notes.txt", "Songs/list.pdf"].iter().all(|f| a.path().join(f).is_file()));
         // back, where one of the files is there again: it stays as it is, and the other one too
         fs::create_dir_all(a.path().join(game)).unwrap();
         fs::write(a.path().join(game).join("meus_highlights.mp4"), "mine").unwrap();
-        assert_eq!((carry(&b.path().join(game), &a.path().join(game), &mut bad), bad.len()), (1, 1));
+        assert_eq!((carry(&b.path().join(game), &a.path().join(game), &mut bad), bad.problems.len()), (1, 1));
         assert!(fs::read_to_string(a.path().join(game).join("meus_highlights.mp4")).unwrap() == "mine" && b.path().join(game).join("meus_highlights.mp4").is_file());
     }
 }

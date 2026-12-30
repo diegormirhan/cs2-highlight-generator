@@ -469,18 +469,27 @@ fn files_to_move(settings: Settings) -> usize {
     folders::count(&Settings::load(), &settings)
 }
 
-/// Saves the settings with other folders and takes the files along. An error: nothing changed.
+/// Validate before switching folders. Report any files left behind after the switch.
 #[tauri::command(async)]
-fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings) -> Res<Value> {
+fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings, progress: tauri::ipc::Channel<folders::Progress>) -> Res<Value> {
     if handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
         return Err(tr!("Wait for the recording, the downloads and the upload to finish before changing the folder.", "Espere a gravação, os downloads e o envio terminarem antes de trocar a pasta.").into());
     }
-    let (old, mut problems) = (Settings::load(), vec![]);
+    let old = Settings::load();
+    let window = handle.get_window("main");
     let out = folders::prepare(&old, &settings).and_then(|_| settings.save()).and_then(|_| {
-        let moved = folders::bring(&old, &mut settings, &mut problems);
+        let (moved, stayed, problems) = folders::bring(&old, &mut settings, |update| {
+            if let Some(w) = &window {
+                let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::Normal), progress: Some(update.percent) });
+            }
+            let _ = progress.send(update);
+        });
         settings.save()?;
-        Ok(json!({ "music": settings.music, "moved": moved, "stayed": problems.len(), "problem": problems.first() }))
+        Ok(json!({ "music": settings.music, "moved": moved, "stayed": stayed, "problem": problems.first() }))
     });
+    if let Some(w) = window {
+        let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::None), progress: None });
+    }
     app.busy.store(false, Relaxed);
     for list in ["clips", "replay"] { let _ = handle.emit(list, ()); }
     out

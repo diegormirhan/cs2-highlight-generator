@@ -554,31 +554,12 @@ pub fn saved(dir: &Path) -> Vec<Saved> {
 }
 
 /// Takes clips or replays to a folder, also on another disk, and returns how many. One with the same name there gets a number.
-pub fn relocate(files: Vec<PathBuf>, to: &Path, problems: &mut Vec<String>) -> usize {
+pub fn relocate(files: Vec<PathBuf>, to: &Path, tx: &mut crate::folders::Transfer) -> usize {
     files.iter().filter(|f| {
         let stem = f.file_stem().unwrap().to_string_lossy();
         let name = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).map_or(&*stem, |s| s.0);
-        carry(f, &free(to, name)).map_err(|e| problems.push(e.to_string())).is_ok()
+        tx.take(f, &free(to, name))
     }).count()
-}
-
-/// Moves a file. To another disk it is a copy, and the original leaves only after the copy is whole.
-pub fn carry(from: &Path, to: &Path) -> std::io::Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    let half = to.with_extension("part");
-    let copied = fs::copy(from, &half)
-        .and_then(|_| fs::OpenOptions::new().write(true).open(&half)?.sync_all())
-        .and_then(|_| fs::rename(&half, to))
-        .and_then(|_| fs::remove_file(from));
-    if copied.is_err() {
-        let _ = fs::remove_file(&half);
-        if from.exists() {
-            let _ = fs::remove_file(to);
-        }
-    }
-    copied
 }
 
 // ---------- the thread that runs it all ----------
@@ -964,15 +945,15 @@ mod tests {
             fs::write(a.path().join(f), text).unwrap();
         }
         fs::write(b.path().join(format!("{name}.mp4")), "already here").unwrap();
-        let (to, mut bad) = (b.path().join("new"), vec![]);
+        let (to, mut bad) = (b.path().join("new"), crate::folders::Transfer::default());
         fs::create_dir(&to).unwrap();
         let mut go = |from: &Path, to: &Path| relocate(saved(from).into_iter().map(|c| c.path).collect(), to, &mut bad);
-        assert_eq!((go(a.path(), &to), go(&to, b.path()), bad.len()), (2, 2, 0));
+        assert_eq!((go(a.path(), &to), go(&to, b.path()), bad.problems.len()), (2, 2, 0));
         let mut texts: Vec<String> = saved(b.path()).iter().map(|c| fs::read_to_string(&c.path).unwrap()).collect();
         texts.sort();
         assert_eq!(texts, ["already here", "one", "two"]); // none replaced, and all still clips
         assert!(a.path().join("notes.txt").exists() && saved(a.path()).is_empty());
-        assert!(carry(&a.path().join("none.mp4"), &to.join("x.mp4")).is_err());
+        assert!(!bad.take(&a.path().join("none.mp4"), &to.join("x.mp4")));
     }
 
     /// Requires AMF and D3D11. Fail if the fallback silently kept HEVC.

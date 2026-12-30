@@ -21,14 +21,14 @@ fn folder() -> PathBuf {
 
 /// They were in `musicas`, a folder of the app, up to version 2.6.0: brings them, and the song of the settings, along.
 pub fn bring() -> Res<()> {
-    let (old, mut s, mut problems) = (app_dir().join("musicas"), Settings::load(), vec![]);
+    let (old, mut s, mut tx) = (app_dir().join("musicas"), Settings::load(), crate::folders::Transfer::default());
     if !old.is_dir() { return Ok(()) }
     let (to, before) = (folder(), s.music.clone());
     std::fs::create_dir_all(&to).map_err(err)?;
-    relocate(&old, &to, &mut s.music, &mut problems);
+    relocate(&old, &to, &mut s.music, &mut tx);
     let _ = std::fs::remove_dir(old); // only when nothing is left in it
     if s.music != before { s.save()? }
-    problems.pop().map_or(Ok(()), Err)
+    tx.problems.pop().map_or(Ok(()), Err)
 }
 
 /// The songs and videos of a folder, with the credits of NCS.
@@ -39,14 +39,14 @@ pub fn all(dir: &Path) -> Vec<PathBuf> {
 
 /// Takes them to another folder, each with its credit, and returns how many files. One with the same name there gets a number.
 /// `chosen`: the song of the settings, which may be one of them.
-pub fn relocate(from: &Path, to: &Path, chosen: &mut String, problems: &mut Vec<String>) -> usize {
+pub fn relocate(from: &Path, to: &Path, chosen: &mut String, tx: &mut crate::folders::Transfer) -> usize {
     let mut moved = 0;
     for song in all(from).into_iter().filter(|p| p.extension().is_some_and(|e| e != "txt")) {
         let (stem, ext) = (song.file_stem().unwrap_or_default().to_string_lossy(), song.extension().unwrap_or_default().to_string_lossy());
         let names = std::iter::once(stem.to_string()).chain((2..).map(|n| format!("{stem} ({n})")));
         let new = names.map(|n| to.join(format!("{n}.{ext}"))).find(|p| !p.exists() && !p.with_extension("txt").exists()).unwrap();
         let credit = song.with_extension("txt");
-        let mut take = |a: &Path, b: &Path| crate::clips::carry(a, b).map(|_| moved += 1).map_err(|e| problems.push(e.to_string())).is_ok();
+        let mut take = |a: &Path, b: &Path| { let ok = tx.take(a, b); moved += usize::from(ok); ok };
         if asked(&credit).is_some() && !take(&credit, &new.with_extension("txt")) { continue }
         if take(&song, &new) && Path::new(chosen.as_str()) == song { *chosen = new.to_string_lossy().into() }
     }
@@ -198,8 +198,8 @@ mod tests {
         std::fs::create_dir_all(&to).unwrap();
         for (f, text) in [("a.mp3", "a"), ("a.txt", "Song: a\nMusic provided by NoCopyrightSounds"), ("b.mp3", "old")] { std::fs::write(from.join(f), text).unwrap() }
         for (f, text) in [("b.mp3", "mine"), ("lyrics.txt", "la la")] { std::fs::write(to.join(f), text).unwrap() }
-        let (mut chosen, mut bad) = (from.join("a.mp3").to_string_lossy().into_owned(), vec![]);
-        assert_eq!((relocate(&from, &to, &mut chosen, &mut bad), Path::new(&chosen), bad.len()), (3, &*to.join("a.mp3"), 0));
+        let (mut chosen, mut bad) = (from.join("a.mp3").to_string_lossy().into_owned(), crate::folders::Transfer::default());
+        assert_eq!((relocate(&from, &to, &mut chosen, &mut bad), Path::new(&chosen), bad.problems.len()), (3, &*to.join("a.mp3"), 0));
         assert!(credit(&chosen).ends_with("NoCopyrightSounds") && credit(&to.join("lyrics.mp3").to_string_lossy()) == "Song: lyrics");
         let read = |f: &str| std::fs::read_to_string(to.join(f)).unwrap();
         assert_eq!((read("b.mp3").as_str(), read("b (2).mp3").as_str(), all(&from).len(), all(&to).len()), ("mine", "old", 0, 4));

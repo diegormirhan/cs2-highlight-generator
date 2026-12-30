@@ -136,6 +136,9 @@ export type ThumbSource = {
   frames: { frame: string | null; scene: [string, string] | null; portrait: [string, string] | null };
 };
 
+export type MoveProgress = { percent: number; moved: number; total: number; file: string };
+export type MoveResult = { music: string; moved: number; stayed: number; problem: string | null };
+
 export const api = {
   settings: () => invoke<Settings>("settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
@@ -160,7 +163,11 @@ export const api = {
   addStats: (path: string) => invoke<void>("add_stats", { path }),
   clips: () => invoke<ClipData>("clips"),
   filesToMove: (settings: Settings) => invoke<number>("files_to_move", { settings }),
-  changeFolders: (settings: Settings) => invoke<{ music: string; moved: number; stayed: number; problem: string | null }>("change_folders", { settings }),
+  changeFolders: (settings: Settings, update: (value: MoveProgress) => void) => {
+    const progress = new Channel<MoveProgress>();
+    progress.onmessage = update;
+    return invoke<MoveResult>("change_folders", { settings, progress });
+  },
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
   replayState: (statusOnly = false) => invoke<ReplayData>("replay_state", { statusOnly }),
   replayWindows: () => invoke<AppWindow[]>("replay_windows"),
