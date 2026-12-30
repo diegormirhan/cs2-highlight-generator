@@ -6,15 +6,16 @@ import { tr } from "./i18n";
 import { Notify } from "./ui";
 import "./styles.css";
 import { Dock, options, toggle, tools, type Options, type Tool } from "./Dock";
-import { Nades } from "./Nades";
 
+const Nades = lazy(() => import("./Nades").then(m => ({default: m.Nades})));
+const Optimize = lazy(() => import("./Optimize").then(m => ({default: m.Optimize})));
 const Strategies = lazy(() => import("./Strategies"));
 const Stats = lazy(() => import("./Stats").then(m => ({default: m.Stats})));
 const Replay = lazy(() => import("./Replay").then(m => ({default: m.Replay})));
 const ClipSettings = lazy(() => import("./SettingsPage").then(m => ({default: m.ClipSettings})));
 const loading = <p>{tr("Loading…", "Carregando…")}</p>;
 
-function Recorder({ replay }: { replay: boolean }) {
+function SettingsPanel({ page }: { page: "clips" | "replay" | "optimize" }) {
   const [settings, set] = useState<Settings>();
   const [channel] = useState(() => new BroadcastChannel("recorder-options"));
   useEffect(() => {
@@ -27,7 +28,8 @@ function Recorder({ replay }: { replay: boolean }) {
     set(s => ({ ...s!, ...patch }));
     channel.postMessage(patch);
   };
-  return replay ? <Replay settings={settings} change={change} /> : <ClipSettings settings={settings} change={change} />;
+  if (page === "optimize") return <Optimize settings={settings} change={change} />;
+  return page === "replay" ? <Replay settings={settings} change={change} /> : <ClipSettings settings={settings} change={change} />;
 }
 
 function Overlay({ initial }: { initial: Options }) {
@@ -43,18 +45,19 @@ function Overlay({ initial }: { initial: Options }) {
     return () => window.removeEventListener("keydown", escape);
   }, []);
   const nades = ["maps","nades","favorites","exec"].includes(page);
+  const panel = page === "notes" ? "" : page === "clips" || page === "replay" ? " ov-wide ov-recorder" : " ov-wide";
   return <Notify.Provider value={n => say(typeof n === "string" ? n : n.text)}>
     <main className="ov" style={{backgroundColor:`rgb(4 7 12 / ${initial.dim}%)`}} onClick={e => { if (e.target === e.currentTarget) void close(); }}>
-      {page !== "bar" && <section className={"ov-panel" + (page === "notes" ? "" : nades || page === "strategies" || page === "stats" ? " ov-wide" : " ov-wide ov-recorder")}>
+      {page !== "bar" && <section className={"ov-panel" + panel}>
         <header><h2>{tools.find(([id]) => id === page)?.[1]}</h2><small>{keyName(initial.key)}</small>
           <button aria-label={tr("Close panel","Fechar painel")} onClick={() => set("bar")}><X size={17} /></button>
         </header>
-        {nades && <Nades key={page} mode={page} />}
         {page === "notes" && <textarea autoFocus spellCheck={false} aria-label={tr("Notes","Notas")} placeholder={tr("Write a note…", "Escreva uma nota…")} defaultValue={localStorage.getItem("ov-notes") ?? ""} maxLength={8000} onChange={e => localStorage.setItem("ov-notes", e.target.value)} />}
         <Suspense fallback={loading}>
+          {nades && <Nades key={page} mode={page} />}
           {page === "strategies" && <Strategies />}
           {page === "stats" && <Stats />}
-          {(page === "clips" || page === "replay") && <Recorder replay={page === "replay"} />}
+          {(page === "clips" || page === "replay" || page === "optimize") && <SettingsPanel page={page} />}
         </Suspense>
       </section>}
       {message && <button className="ov-note" onClick={() => say("")}>{message}</button>}

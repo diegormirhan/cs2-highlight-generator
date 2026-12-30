@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Waypoints, Bomb, ChartNoAxesColumn, History, Layers, Map, Scissors, Star, StickyNote, X } from "lucide-react";
+import { Waypoints, Gauge, Bomb, ChartNoAxesColumn, History, Layers, Map, Scissors, Star, StickyNote, X } from "lucide-react";
 import { tr } from "./i18n";
 import "./overlay.css";
 
@@ -13,6 +13,7 @@ export const tools = [
   ["stats", "Stats", ChartNoAxesColumn],
   ["clips", "Clips", Scissors],
   ["replay", "Replay Buffer", History],
+  ["optimize", tr("Optimization", "Otimização"), Gauge],
 ] as const;
 export type Tool = typeof tools[number][0];
 export type Options = { on: boolean; key: string; page: Tool | "bar"; hidden: Tool[]; dim: number };

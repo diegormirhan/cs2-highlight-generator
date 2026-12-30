@@ -1,14 +1,17 @@
 // What the PC is doing now, and the buttons that make it lighter before a match. The engine does the work (optimize.rs).
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { CircleCheck, ExternalLink, LoaderCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { api, type Fps, type Load, type OptimizeOptions, type Settings, type WindowsStatus } from "./api";
+import { api, watchShown, type Fps, type Load, type OptimizeOptions, type Settings, type WindowsStatus } from "./api";
 import { Num, Ring, Spark } from "./charts";
 import { Button, Confirm, Group, Row, spring, SwitchRow, useNotify, useTry } from "./ui";
 import { locale, tr } from "./i18n";
 
 const SECONDS = 60;
+// In-game, render the actual reading once. Tweening every sample keeps the
+// transparent, monitor-sized WebView compositing between sensor updates.
+const LIVE_TRANSITION = getCurrentWebview().label === "overlay" ? 0 : 0.28;
 /** Counted as Windows counts it: 1 GB is 1024 MB. */
 function size(bytes: number) {
   const [n, unit] = bytes >= 2 ** 30 ? [bytes / 2 ** 30, "GB"] : bytes >= 2 ** 20 ? [bytes / 2 ** 20, "MB"] : [bytes / 2 ** 10, "KB"];
@@ -35,8 +38,8 @@ function Live({ title, ready, value, values, format, calm, hot, detail, peak, mi
   return (
     <section className="tile load" style={{ "--chart": value === null ? "var(--mute)" : heat(value, calm, hot) } as CSSProperties}>
       <h2>{title}{badge}</h2>
-      <Ring label={`${title}: ${value !== null ? [format(value), detail].filter(Boolean).join(", ") : ready ? none : tr("reading", "lendo")}`} parts={value === null ? [] : [{ share: Math.min(1, value / 100), color: "var(--chart)" }]}>
-        {value !== null ? <strong><Num value={value} format={format} /></strong> : ready ? <small>{none}</small> : <small>–</small>}
+      <Ring duration={LIVE_TRANSITION} label={`${title}: ${value !== null ? [format(value), detail].filter(Boolean).join(", ") : ready ? none : tr("reading", "lendo")}`} parts={value === null ? [] : [{ share: Math.min(1, value / 100), color: "var(--chart)" }]}>
+        {value !== null ? <strong>{LIVE_TRANSITION ? <Num duration={LIVE_TRANSITION} value={Math.round(value)} format={format} /> : format(value)}</strong> : ready ? <small>{none}</small> : <small>–</small>}
         {detail && <small>{detail}</small>}
       </Ring>
       <p>{value === null ? ready && missing : peak && <>{tr("Peak of the last match", "Pico da última partida")}<b>{peak}</b></>}</p>
@@ -69,9 +72,28 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
   const attempt = useTry(), notify = useNotify();
 
   useEffect(() => {
-    const on = listen<Load>("load", ({ payload }) => setPast((l) => [...l, payload].slice(-SECONDS)));
-    attempt(() => on.then(() => api.watchLoad(true)));
-    return () => { void on.then((off) => off()); attempt(() => api.watchLoad(false)); };
+    // A minimized dashboard still collects the last minute without rendering it.
+    let history: Load[] = [];
+    let shown = false;
+    const stop = watchShown((visible) => {
+      shown = visible;
+      if (shown) setPast(history);
+    });
+    const on = getCurrentWebview().listen<Load>("load", ({ payload }) => {
+      history = [...history, payload].slice(-SECONDS);
+      if (shown) setPast(history);
+    });
+    let closed = false;
+    attempt(async () => {
+      await on;
+      if (!closed) await api.watchLoad(true);
+    });
+    return () => {
+      closed = true;
+      stop();
+      void on.then((off) => off(), () => {});
+      attempt(() => api.watchLoad(false));
+    };
   }, []);
 
   const lookBin = () => api.binSize().then(setBin);
@@ -125,7 +147,7 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
   );
 
   return (
-    <div className="page">
+    <div className="page optimization">
       <header className="page-head"><h1>{tr("Optimization", "Otimização")}</h1></header>
 
       <div className="loads">
@@ -167,7 +189,7 @@ export function Optimize({ settings, change }: { settings: Settings; change: (s:
         </div>
         <div>
           {fps && <Group title={tr("FPS in CS2", "FPS no CS2")} note={tr("The app only reads. The video costs are the ones 9Erza measured on a Ryzen 7 7800X3D with an RX 9070 XT.", "O app só lê. Os custos de vídeo são os que o 9Erza mediu num Ryzen 7 7800X3D com uma RX 9070 XT.")}>
-            <Row label={tr("What holds the fps", "Quem segura o fps")} hint={!waiting ? tr("Play a match with the app open to find out", "Jogue uma partida com o app aberto para descobrir") : waiting === "cpu" ? tr(`In the last match the graphics card was at ${percent(peak!.gpu_mean)}: lower graphics change little`, `Na última partida a placa de vídeo ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos muda pouco`) : tr(`In the last match it was at ${percent(peak!.gpu_mean)}: lower graphics or resolution help`, `Na última partida ela ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos ou a resolução ajuda`)}>
+            <Row label={tr("What holds the fps", "Quem segura o fps")} hint={!waiting ? tr("Play a match with the app open to find out", "Jogue uma partida com o app aberto para descobrir") : waiting === "cpu" ? tr(`In the last match the graphics card was at ${percent(peak!.gpu_mean)}: lower graphics change little. A limit of fps (fps_max or V-Sync) looks the same`, `Na última partida a placa de vídeo ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos muda pouco. Um limite de fps (fps_max ou V-Sync) dá o mesmo resultado`) : tr(`In the last match it was at ${percent(peak!.gpu_mean)}: lower graphics or resolution help`, `Na última partida ela ficou em ${percent(peak!.gpu_mean)}: baixar os gráficos ou a resolução ajuda`)}>
               <span className="has">{!waiting ? "–" : waiting === "cpu" ? tr("The processor", "O processador") : tr("The graphics card", "A placa de vídeo")}</span>
             </Row>
             <Row label={tr("Processor", "Processador")} hint={fps.cpu.includes("X3D") ? tr("X3D: the kind that gives CS2 the most fps", "X3D: o tipo que mais dá fps no CS2") : tr("In CS2 the cache weighs more than the clock: an X3D model is what raises the fps the most", "No CS2 o cache pesa mais que o clock: um modelo X3D é o que mais aumenta o fps")}>

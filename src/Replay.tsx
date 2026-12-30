@@ -1,7 +1,6 @@
 // Replay Buffer: films the window of one app while it is on and saves the last minutes when asked.
 import { listen } from "@tauri-apps/api/event";
-import { Dialog } from "radix-ui";
-import { Eye, FolderOpen, Play, Power, Save, Trash2, X } from "lucide-react";
+import { Eye, EyeOff, FolderOpen, Play, Power, Save, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, keyName, type AppWindow, type Entry, mmss, type Replay as File, type ReplayData, type ReplayOptions, type Settings, when } from "./api";
 import { Cover, type PlayFn } from "./Player";
@@ -61,6 +60,7 @@ function Preview({ exe, minimized }: { exe: string; minimized: boolean }) {
 
 export function Replay({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play?: PlayFn }) {
   const [data, setData] = useState<ReplayData | null>(null);
+  const [preview, setPreview] = useState(false);
   const [windows, setWindows] = useState<AppWindow[]>([]);
   const attempt = useTry(), notify = useNotify();
   const o = settings.replay;
@@ -139,22 +139,22 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
           load();
           notify(tr("Replay saved.", "Replay salvo."));
         })}>{status?.saving ? tr("Saving…", "Salvando…") : tr("Save replay", "Salvar replay")}</Button>}
-        <Dialog.Root>
-          <Dialog.Trigger asChild><Button icon={<Eye size={15} aria-hidden />}>{tr("Preview", "Prévia")}</Button></Dialog.Trigger>
-          <Dialog.Portal>
-            <Dialog.Overlay className="scrim" />
-            <Dialog.Content className="sheet preview-sheet" aria-describedby={undefined}>
-              <header><Dialog.Title>{tr("Preview", "Prévia")} · {app}</Dialog.Title><Dialog.Close asChild><Button look="plain" aria-label={tr("Close", "Fechar")} icon={<X size={18} />} /></Dialog.Close></header>
-              <Preview exe={chosen} minimized={!!apps.get(chosen.toLowerCase())?.minimized} />
-            </Dialog.Content>
-          </Dialog.Portal>
-        </Dialog.Root>
+        <Button aria-expanded={preview} aria-controls={preview ? "replay-preview" : undefined} onClick={() => setPreview(!preview)}
+          icon={preview ? <EyeOff size={15} aria-hidden /> : <Eye size={15} aria-hidden />}>
+          {preview ? tr("Hide preview", "Ocultar prévia") : tr("Preview", "Prévia")}
+        </Button>
         <Button look={o.on ? undefined : "primary"} icon={<Power size={15} />} onClick={() => set({ on: !o.on })}>{o.on ? tr("Turn off", "Desativar") : tr("Turn on", "Ativar")}</Button>
       </section>
 
       <Group>
         <Row label="App" hint={tr("Only its window is recorded, never the whole screen", "Só a janela dele é gravada, nunca a tela inteira")}><Select label={tr("App to record", "App a gravar")} value={chosen} set={(v) => set({ app: v })} options={options} /></Row>
       </Group>
+
+      {preview && (
+        <section id="replay-preview" className="group replay-preview" aria-label={tr(`Preview of ${app}`, `Prévia de ${app}`)}>
+          <Preview key={chosen} exe={chosen} minimized={!!apps.get(chosen.toLowerCase())?.minimized} />
+        </section>
+      )}
 
       {!play ? controls : <section className="group">
         <h2>{tr("Saved replays", "Replays salvos")}</h2>

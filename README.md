@@ -166,6 +166,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
 The build creates the `dist` folder with the app, ready to open, and the installer.
+The first build downloads [FFmpeg Essentials 8.1.2](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.2),
+checks the archive and executable against pinned SHA-256 hashes and caches the executable in the Cargo target folder.
+To build offline or bundle a different edition, pass `-Ffmpeg C:\path\ffmpeg.exe` to the build script.
 
 <details>
 <summary><strong>How the project is organized</strong></summary>

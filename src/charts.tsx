@@ -11,20 +11,20 @@ function useSeen<T extends Element>() {
 }
 
 /** A number that runs to its new value when a filter changes it. */
-export function Num({ value, format }: { value: number; format: (n: number) => string }) {
+export function Num({ value, format, duration = 0.7 }: { duration?: number; value: number; format: (n: number) => string }) {
   const still = useReducedMotion();
   const [shown, setShown] = useState(still ? value : 0);
   const at = useRef(shown);
   useEffect(() => {
     if (still) return setShown(value);
-    const run = animate(at.current, value, { duration: 0.7, ease, onUpdate: (v) => { at.current = v; setShown(v); } });
+    const run = animate(at.current, value, { duration, ease, onUpdate: (v) => { at.current = v; setShown(v); } });
     return () => run.stop();
-  }, [value, still]);
+  }, [value, still, duration]);
   return <>{format(shown)}</>;
 }
 
 /** Parts of a whole around a figure. */
-export function Ring({ parts, label, children }: { parts: { share: number; color: string }[]; label: string; children: ReactNode }) {
+export function Ring({ parts, label, children, duration = 0.8 }: { duration?: number; parts: { share: number; color: string }[]; label: string; children: ReactNode }) {
   const gap = parts.filter((p) => p.share > 0).length > 1 ? 0.012 : 0;
   let from = 0;
   return (
@@ -34,9 +34,13 @@ export function Ring({ parts, label, children }: { parts: { share: number; color
         {parts.map((p, i) => {
           const start = from;
           from += p.share;
+          if (duration === 0) return p.share > 0 && (
+            <circle key={i} cx="60" cy="60" r="53" stroke={p.color} pathLength={1} transform="rotate(-90 60 60)"
+              strokeDasharray={`${Math.max(0.002, p.share - gap)} 1`} strokeDashoffset={-start} />
+          );
           return p.share > 0 && (
             <motion.circle key={i} cx="60" cy="60" r="53" stroke={p.color} pathLength={1} transform="rotate(-90 60 60)" initial={{ strokeDasharray: "0 1", strokeDashoffset: -start }}
-              animate={{ strokeDasharray: `${Math.max(0.002, p.share - gap)} 1`, strokeDashoffset: -start }} transition={{ duration: 0.8, ease }} />
+              animate={{ strokeDasharray: `${Math.max(0.002, p.share - gap)} 1`, strokeDashoffset: -start }} transition={{ duration, ease }} />
           );
         })}
       </svg>

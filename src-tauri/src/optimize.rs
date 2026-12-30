@@ -33,12 +33,19 @@ pub struct OptimizeOptions {
 
 static GAME: AtomicU32 = AtomicU32::new(0); // the CS2 the person opened; 0 = closed
 static NEW_MATCH: AtomicBool = AtomicBool::new(false);
-static WATCHED: AtomicBool = AtomicBool::new(false); // the tab is open
+static MAIN_WATCHED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_WATCHED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false); // the settings were saved
+static LAST: Mutex<String> = Mutex::new(String::new());
 
 /// Told by `clips::work`. Only takes note: the work is done on the thread of `run`.
 pub fn game(pid: Option<u32>) {
     GAME.store(pid.unwrap_or(0), Relaxed);
+}
+
+/// How busy the PC was in the last second with CS2 open, for the log.
+pub fn last_load() -> String {
+    LAST.lock().unwrap().clone()
 }
 
 /// Another match began: its peaks start from zero.
@@ -46,8 +53,12 @@ pub fn new_match() {
     NEW_MATCH.store(true, Relaxed);
 }
 
-pub fn watch(on: bool) {
-    WATCHED.store(on, Relaxed);
+pub fn watch(label: &str, on: bool) {
+    match label {
+        "main" => MAIN_WATCHED.store(on, Relaxed),
+        "overlay" => OVERLAY_WATCHED.store(on, Relaxed),
+        _ => (),
+    }
 }
 
 /// The settings were saved: with CS2 open, what was turned on or off changes at once.
@@ -64,8 +75,12 @@ pub fn leave() {
 pub fn run(handle: AppHandle, log: fn(&str)) {
     std::thread::spawn(move || {
         let (mut was, mut wanted, mut sensors, mut peak, mut said, mut seen) = (0, false, None::<Sensors>, None::<Peak>, false, true);
+        let mut recover = true; // also after a crash during a match
+        let mut idle_card = None;
+        let (mut calming, mut second) = (false, 0u32);
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            second = second.wrapping_add(1);
             let now = GAME.load(Relaxed);
             if NEW_MATCH.swap(false, Relaxed) {
                 peak = None;
@@ -76,31 +91,56 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             }
             if CHANGED.swap(false, Relaxed) | (now != was) {
                 let o = if now == 0 { OptimizeOptions::default() } else { Settings::load().optimize };
-                calm(o.calm_others);
+                calming = o.calm_others;
+                calm(calming);
                 if o.overclock && !wanted {
+                    recover = true;
                     log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
                 }
                 wanted = o.overclock;
             }
             was = now;
-            // Every second until it works: also after the app died in the middle of a match.
-            if !wanted {
+            if calming && second % 15 == 0 { calm(true) } // the ones opened during the match
+            // Retry failed restores, but stop checking the marker after success.
+            if !wanted && recover {
                 let done = overclock(false);
                 if let Some(e) = done.as_ref().err().filter(|_| !said) { log(e) }
-                said = done.is_err();
+                recover = done.is_err();
+                said = recover;
             }
             let shown = handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
             if std::mem::replace(&mut seen, shown) != shown { rest(&handle, !shown) }
-            if now == 0 && !(WATCHED.load(Relaxed) && shown) {
-                sensors = None;
+            let main = MAIN_WATCHED.load(Relaxed) && (shown || now != 0);
+            let overlay = OVERLAY_WATCHED.load(Relaxed);
+            if now == 0 && !main && !overlay {
+                // Drop PDH counters and timing history. Reuse the driver session on the next visit.
+                if let Some(old) = sensors.take() { idle_card = old.card; }
                 continue;
             }
-            let Some(mut load) = sensors.get_or_insert_with(Sensors::new).read() else { continue };
+            let Some(mut load) = sensors.get_or_insert_with(|| Sensors::new(idle_card.take())).read() else { continue };
             if now != 0 {
+                let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                *LAST.lock().unwrap() = format!("CPU {:.0}%, GPU {}, RAM {:.1} of {:.1} GB", load.cpu, load.gpu.map_or("?".into(), |g| format!("{g:.0}%")), gb(load.ram_used), gb(load.ram_total));
                 peak = Some(peak.take().unwrap_or_default().with(&load));
             }
+            if !main && !overlay { continue }
             load.peak = peak.clone();
-            let _ = handle.emit("load", load);
+            if main { let _ = handle.emit_to("main", "load", &load); }
+            if overlay { let _ = handle.emit_to("overlay", "load", &load); }
+        }
+    });
+}
+
+/// WebView2 is not told when its window is minimized or hidden: the app has to say it, or the page goes on drawing.
+/// Looked up on the thread of the window, so that a late minimize never hides a page already back.
+pub fn sync_visibility(handle: &AppHandle) {
+    let Some(view) = handle.get_webview("main") else { return };
+    let Ok(hwnd) = view.window().hwnd() else { return };
+    let parent = hwnd.0 as isize;
+    let _ = view.with_webview(move |w| unsafe {
+        let (shown, mut visible) = (win::showing(parent), Default::default());
+        if w.controller().IsVisible(&mut visible).is_ok() && visible.as_bool() != shown {
+            let _ = w.controller().SetIsVisible(shown);
         }
     });
 }
@@ -108,6 +148,8 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
 /// Nobody sees the window: its page goes on working, and gives back the memory it can.
 fn rest(handle: &AppHandle, on: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    sync_visibility(handle); // also when it goes to the tray
+    let _ = handle.emit_to("main", "window-shown", !on);
     let Some(w) = handle.get_webview("main") else { return };
     let _ = w.with_webview(move |w| {
         let page = unsafe { w.controller().CoreWebView2() }.and_then(|p| p.cast::<ICoreWebView2_19>());
@@ -118,9 +160,11 @@ fn rest(handle: &AppHandle, on: bool) {
 
 // ---------- the other programs ----------
 
-/// The ones slowed down: id, when it started (Windows gives the id to another later).
+/// The ones slowed down: id, when it started (Windows gives the id to another later) and the priority it had.
 // shortcut: if the app dies in the middle of a match they stay slowed down until each one is reopened
-static CALM: Mutex<Vec<(u32, u64)>> = Mutex::new(vec![]);
+static CALM: Mutex<Vec<Slowed>> = Mutex::new(vec![]);
+
+type Slowed = (u32, u64, PROCESS_CREATION_FLAGS);
 
 /// Voice, sound, recording, the game's own programs and what draws the screen: never slowed down.
 fn needed(exe: &str) -> bool {
@@ -134,27 +178,41 @@ fn needed(exe: &str) -> bool {
 fn calm(on: bool) {
     let mut list = CALM.lock().unwrap_or_else(|e| e.into_inner());
     if on {
-        list.extend(win::processes().into_iter().filter(|(pid, exe)| *pid != std::process::id() && !needed(exe)).filter_map(|p| slow(p.0, None)));
+        // one already in the list stays as the person may have left it since
+        let new: Vec<_> = win::processes().into_iter().filter(|(pid, exe)| *pid != std::process::id() && !needed(exe)).filter_map(|p| slow(p.0, &list)).collect();
+        list.extend(new);
     } else {
-        for (pid, born) in list.drain(..) { slow(pid, Some(born)); }
+        for one in list.drain(..) { wake(one); }
     }
 }
 
-/// Slows a program down or, with when it was `born`, brings it back. None: not one of the person's, or not at the normal priority.
-fn slow(pid: u32, born: Option<u64>) -> Option<(u32, u64)> {
+/// Slows a program down. None: not one of the person's, already in the `list`, or not at the normal priority nor the one above it.
+fn slow(pid: u32, list: &[Slowed]) -> Option<Slowed> {
+    pace(pid, |born, now| {
+        let ours = list.iter().any(|s| (s.0, s.1) == (pid, born));
+        (!ours && [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS].contains(&now)).then_some((BELOW_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED))
+    })
+}
+
+/// Gives it back the priority it had, if it is still the same program and nobody changed it.
+fn wake((pid, born, had): Slowed) -> Option<Slowed> {
+    pace(pid, |b, now| (b == born && now == BELOW_NORMAL_PRIORITY_CLASS).then_some((had, 0)))
+}
+
+/// `choose`: from when the program started and its priority, the new priority and whether it saves energy.
+fn pace(pid: u32, choose: impl Fn(u64, PROCESS_CREATION_FLAGS) -> Option<(PROCESS_CREATION_FLAGS, u32)>) -> Option<Slowed> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid).ok()?;
         let act = || {
             let mut t = [FILETIME::default(); 4];
             let [a, b, c, d] = &mut t;
             GetProcessTimes(p, a, b, c, d).ok()?;
-            let now = u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime);
-            let (from, to, state) = if born.is_some() { (BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, 0) } else { (NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED) };
-            if born.is_some_and(|b| b != now) || GetPriorityClass(p) != from.0 { return None }
+            let (born, had) = (u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime), PROCESS_CREATION_FLAGS(GetPriorityClass(p)));
+            let (to, state) = choose(born, had)?;
             let eco = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: state, StateMask: state };
             SetPriorityClass(p, to).ok()?;
             let _ = SetProcessInformation(p, ProcessPowerThrottling, (&eco as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of_val(&eco) as u32);
-            Some((pid, now))
+            Some((pid, born, had))
         };
         let out = act();
         let _ = CloseHandle(p);
@@ -221,7 +279,7 @@ fn overclock(on: bool) -> Res<()> {
     static TABLE: extern "system" fn(Object, Object) -> u8 = done;
     static LISTENER: &extern "system" fn(Object, Object) -> u8 = &TABLE;
     let ours = app_dir().join("overclock");
-    if on == ours.is_file() { return Ok(()) }
+    if on == ours.try_exists().map_err(err)? { return Ok(()) }
     let c = tuner().ok_or("Graphics card: no automatic overclock of AMD here.")?;
     unsafe {
         if !on {
@@ -460,8 +518,9 @@ pub struct Peak { cpu: f64, gpu: Option<f64>, ram_used: u64, vram_used: Option<f
 impl Peak {
     fn with(self, l: &Load) -> Self {
         let top = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).reduce(f64::max);
-        let seconds = self.seconds + 1.0;
-        Self { seconds, gpu_mean: self.gpu_mean + (l.gpu.unwrap_or(0.0) - self.gpu_mean) / seconds, vram_used: top(self.vram_used, l.vram_used), cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
+        // only the seconds in which the card answered count: a missing reading is not a card at rest
+        let (seconds, gpu_mean) = l.gpu.map_or((self.seconds, self.gpu_mean), |g| (self.seconds + 1.0, self.gpu_mean + (g - self.gpu_mean) / (self.seconds + 1.0)));
+        Self { seconds, gpu_mean, vram_used: top(self.vram_used, l.vram_used), cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
     }
 }
 
@@ -479,11 +538,11 @@ struct Sensors {
 }
 
 impl Sensors {
-    fn new() -> Self {
+    fn new(previous: Option<Card>) -> Self {
         use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
         let key = |path: &str| RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path).ok();
         let cards = key(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
-        let card = nvidia().or_else(amd);
+        let card = previous.or_else(nvidia).or_else(amd);
         Self {
             times: None, counters: Counters::new(card.is_none()), card,
             mhz: key(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").and_then(|k| k.get_value("~MHz").ok()),
@@ -565,7 +624,8 @@ fn amd() -> Option<Card> {
         let all: Vec<(i32, bool)> = (0..n).filter_map(|a| read(a).filter(|s| s[BUSY][0] != 0).map(|s| (a, s[FAN][0] != 0))).collect();
         let card = all.iter().find(|a| a.1).or(all.first())?.0; // with two, the one with a fan is not the one inside the processor
         Some(Box::new(move || {
-            let sensor = |i: usize| read(card).filter(|s| s[i][0] != 0).map(|s| s[i][1] as f64);
+            let sample = read(card).or_else(|| read(card));
+            let sensor = |i: usize| sample.as_ref().filter(|s| s[i][0] != 0).map(|s| s[i][1] as f64);
             (sensor(BUSY).map(|v| v.clamp(0.0, 100.0)), sensor(EDGE).filter(|t| (1.0..130.0).contains(t)))
         }))
     }
@@ -663,15 +723,18 @@ mod tests {
     fn a_program_slows_down_and_comes_back() {
         use std::os::windows::process::CommandExt;
         // A build running below normal would otherwise pass that priority to its child.
-        let mut p = std::process::Command::new("ping").creation_flags(NORMAL_PRIORITY_CLASS.0)
-            .args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let class = || unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap(); let c = GetPriorityClass(h); let _ = CloseHandle(h); c };
-        let (pid, born) = slow(p.id(), None).unwrap();
-        assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS.0);
-        assert!(slow(pid, Some(born + 1)).is_none()); // another program with the same id
-        slow(pid, Some(born)).unwrap();
-        assert_eq!(class(), NORMAL_PRIORITY_CLASS.0);
-        let _ = (p.kill(), p.wait());
+        for had in [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS] {
+            let mut p = std::process::Command::new("ping").creation_flags(had.0)
+                .args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let class = || unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap(); let c = GetPriorityClass(h); let _ = CloseHandle(h); c };
+            let one = slow(p.id(), &[]).unwrap();
+            assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+            assert!(wake((one.0, one.1 + 1, one.2)).is_none()); // another program with the same id
+            wake(one).unwrap();
+            assert_eq!(class(), had.0);
+            assert!(slow(p.id(), &[one]).is_none()); // the next look leaves it as it is now
+            let _ = (p.kill(), p.wait());
+        }
         assert!(needed("cs2.exe") && needed("Discord.exe") && needed("steamwebhelper.exe") && !needed("chrome.exe"));
     }
 
@@ -687,15 +750,15 @@ mod tests {
     fn numbers_of_the_sensors() {
         let part = |n: &str, v: f64| (n.to_string(), v);
         assert_eq!(busiest(vec![part("pid_1_luid_a_eng_0", 30.0), part("pid_2_luid_a_eng_0", 25.0), part("pid_1_luid_a_eng_1", 40.0)]), Some(55.0));
-        let p = Peak::default().with(&Load { cpu: 50.0, gpu: Some(90.0), ..Default::default() }).with(&Load { cpu: 20.0, gpu: None, ram_used: 5, ..Default::default() });
-        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp, p.gpu_mean), (50.0, Some(90.0), 5, None, 45.0));
+        let p = Peak::default().with(&Load { cpu: 50.0, gpu: Some(90.0), ..Default::default() }).with(&Load { cpu: 20.0, gpu: None, ram_used: 5, ..Default::default() }).with(&Load { gpu: Some(70.0), ..Default::default() });
+        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp, p.gpu_mean, p.seconds), (50.0, Some(90.0), 5, None, 80.0, 2.0));
     }
 
     /// Only reads what this PC says: cargo test real_sensors -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_sensors() {
-        let mut sensors = Sensors::new();
+        let mut sensors = Sensors::new(None);
         assert!(sensors.read().is_none());
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));

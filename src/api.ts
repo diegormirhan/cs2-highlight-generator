@@ -1,5 +1,29 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { locale, tr } from "./i18n";
+
+// WebView2 can keep reporting document.hidden = false after Windows minimizes
+// the host. Use the native visibility changes already sampled by optimize.rs.
+export function watchShown(change: (shown: boolean) => void) {
+  const win = getCurrentWindow();
+  if (win.label !== "main") {
+    change(true);
+    return () => {};
+  }
+  let closed = false, received = false;
+  const on = win.listen<boolean>("window-shown", ({ payload }) => {
+    received = true;
+    if (!closed) change(payload);
+  });
+  void on.then(async () => {
+    const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()]);
+    if (!closed && !received) change(visible && !minimized);
+  }).catch(() => { if (!closed && !received) change(true); });
+  return () => {
+    closed = true;
+    void on.then((off) => off(), () => {});
+  };
+}
 
 export const keyName = (key: string) => key.replace(/Key|Digit/, "").replaceAll("+", " + ");
 
@@ -112,6 +136,9 @@ export type ThumbSource = {
   frames: { frame: string | null; scene: [string, string] | null; portrait: [string, string] | null };
 };
 
+export type MoveProgress = { percent: number; moved: number; total: number; file: string };
+export type MoveResult = { music: string; moved: number; stayed: number; problem: string | null };
+
 export const api = {
   settings: () => invoke<Settings>("settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
@@ -136,7 +163,11 @@ export const api = {
   addStats: (path: string) => invoke<void>("add_stats", { path }),
   clips: () => invoke<ClipData>("clips"),
   filesToMove: (settings: Settings) => invoke<number>("files_to_move", { settings }),
-  changeFolders: (settings: Settings) => invoke<{ music: string; moved: number; stayed: number; problem: string | null }>("change_folders", { settings }),
+  changeFolders: (settings: Settings, update: (value: MoveProgress) => void) => {
+    const progress = new Channel<MoveProgress>();
+    progress.onmessage = update;
+    return invoke<MoveResult>("change_folders", { settings, progress });
+  },
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
   replayState: (statusOnly = false) => invoke<ReplayData>("replay_state", { statusOnly }),
   replayWindows: () => invoke<AppWindow[]>("replay_windows"),

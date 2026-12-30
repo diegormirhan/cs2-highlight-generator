@@ -139,6 +139,30 @@ impl Cutter {
     }
 }
 
+/// Read MPEG-TS in batches, including packets split across pipe reads. Never wait
+/// for input under the lock. Publish under it so `all` cannot miss a completed piece.
+fn read_pieces(mut input: impl Read, cut: &Mutex<Cutter>, mut publish: impl FnMut(f64, Vec<u8>)) {
+    const PACKET: usize = 188;
+    let mut buffer = [0; PACKET * 336];
+    let mut tail = 0;
+    loop {
+        let n = match input.read(&mut buffer[tail..]) {
+            Ok(0) => break,
+            Ok(n) => n + tail,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        tail = n % PACKET;
+        let mut cutter = cut.lock().unwrap();
+        for packet in buffer[..n - tail].chunks_exact(PACKET) {
+            if let Some((at, bytes)) = cutter.feed(packet) {
+                publish(at, bytes);
+            }
+        }
+        buffer.copy_within(n - tail..n, 0);
+    }
+}
+
 /// What a recorder films, and how.
 pub(crate) struct Film {
     pub height: u32,
@@ -176,7 +200,14 @@ pub(crate) fn camera(source: &str, inside: (i32, i32), (w, h): (u32, u32), fps: 
     let (a, b) = if fit == "scale_aspect" { fitted(inside, w, h) } else { (w, h) };
     // Asked for exactly `fps`, gfxcapture misses some of them (52 of 60 on a 75 Hz screen): it looks 3 times as often, and one of each 3 is kept.
     let film = format!("gfxcapture={source}:capture_cursor=0:max_framerate={}:width={a}:height={b}:resize_mode={fit},select='if(gte(t,ld(0)-0.003),st(0,max(ld(0)+1/{fps},t))*0+1)'", fps * 3);
-    if direct && (a, b) == (w, h) { film } else { format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2") }
+    if (a, b) != (w, h) {
+        format!("{film},hwdownload,format=bgra,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+    } else if direct {
+        film
+    } else {
+        // No borders: pass the downloaded surface on without a padding filter.
+        format!("{film},hwdownload,format=bgra")
+    }
 }
 
 impl Recorder {
@@ -195,20 +226,28 @@ impl Recorder {
         if !mute {
             a.extend(args!["-f", "s16le", "-ar", audio::RATE, "-ac", 2, "-thread_queue_size", 1024, "-i", "pipe:0"]);
         }
+        if direct { a.extend(on_card()) }
+        // Capture, selection and timestamps run one after the other: a pool of threads per core would stand idle.
+        if encoder.ends_with("_amf") {
+            a.extend(args!["-filter_complex_threads", 1]);
+        }
         a.extend(args!["-filter_complex", filter, "-map", "[v]"]);
         if !mute {
             a.extend(args!["-map", "0:a", "-c:a", "aac", "-b:a", "192k"]);
         }
         let peak = format!("{}M", o.mbps * 3 / 2);
         // vfr: after a while minimized, the game must not come with thousands of repeated pictures to compress.
-        a.extend(args!["-fps_mode", "vfr", "-g", o.fps, "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))", "-bf", 0, "-c:v", encoder, "-b:v", format!("{}M", o.mbps), "-maxrate", peak, "-bufsize", peak]);
+        // The time base: without it each picture is stamped on the coarse grid of max_framerate, 11 ms at 30 fps.
+        a.extend(args!["-fps_mode", "vfr", "-enc_time_base:v", "1:90000", "-g", o.fps, "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))", "-bf", 0, "-c:v", encoder, "-b:v", format!("{}M", o.mbps), "-maxrate", peak, "-bufsize", peak]);
         a.extend(live_encoder(encoder));
         a.extend(args!["-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", "-flush_packets", 1, "pipe:1"]);
-        const BELOW_NORMAL: u32 = 0x4000; // the game first
+        // Below normal, a busy processor leaves it without pictures, and gfxcapture gives up after 1 s. Only without a card to
+        // compress is it heavy enough for the game to come first.
         const NO_WINDOW: u32 = 0x0800_0000;
+        let priority = if encoder == "libx264" { 0x4000 } else { 0x20 };
         let mut child = command(ffmpeg)
             .args(&a)
-            .creation_flags(BELOW_NORMAL | NO_WINDOW)
+            .creation_flags(priority | NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -234,14 +273,10 @@ impl Recorder {
         });
         let ring = Arc::new(Mutex::new(VecDeque::new()));
         let cutter = Arc::new(Mutex::new(Cutter::default()));
-        let (mut stdout, to, cut, full) = (std::io::BufReader::with_capacity(1 << 16, child.stdout.take().unwrap()), ring.clone(), cutter.clone(), problem.clone());
+        let (stdout, to, cut, full) = (child.stdout.take().unwrap(), ring.clone(), cutter.clone(), problem.clone());
         std::thread::spawn(move || {
-            let mut packet = [0; 188];
             NEXT.fetch_add(1, Relaxed); // not a continuation of an earlier recording
-            while stdout.read_exact(&mut packet).is_ok() {
-                let mut cutter = cut.lock().unwrap(); // held until the piece is in the ring: `all` misses none
-                let Some((at, mut bytes)) = cutter.feed(&packet) else { continue };
-                bytes.shrink_to_fit(); // it grew by doubling: up to half of it is empty
+            read_pieces(stdout, &cut, |at, mut bytes| {
                 let n = NEXT.fetch_add(1, Relaxed);
                 let file = o.disk.as_ref().map(|d| d.join(format!("{n}.ts")));
                 let data = match file {
@@ -249,9 +284,12 @@ impl Recorder {
                     Some(f) if o.only_disk => {
                         let _ = fs::remove_file(f); // half of it
                         *full.lock().unwrap() = tr!("Could not write to the disk. Check whether it is full.", "Não consegui gravar no disco. Veja se ele está cheio.").into();
-                        continue;
+                        return;
                     }
-                    _ => Data::Ram(bytes),
+                    _ => {
+                        bytes.shrink_to_fit(); // only RAM pieces retain spare capacity
+                        Data::Ram(bytes)
+                    }
                 };
                 let mut ring: std::sync::MutexGuard<VecDeque<Arc<Piece>>> = to.lock().unwrap();
                 ring.push_back(Arc::new(Piece { n, at: zero + at, data }));
@@ -259,7 +297,7 @@ impl Recorder {
                 while ring.get(1).is_some_and(|p| p.at < zero + at - o.keep) {
                     ring.pop_front();
                 }
-            }
+            });
         });
         Ok(Self { child, stop, ring, cutter, problem, started: zero, window, screen })
     }
@@ -277,6 +315,13 @@ impl Recorder {
         self.cutter.lock().unwrap().last_picture
     }
 
+    /// Same start as `all`, without copying the unfinished piece just to measure the recording.
+    pub(crate) fn first_picture(&self) -> Option<f64> {
+        let cutter = self.cutter.lock().unwrap();
+        let ring = self.ring.lock().unwrap();
+        ring.front().map(|p| p.at).or_else(|| cutter.current.as_ref().map(|(at, _)| self.started + at))
+    }
+
     /// All there is, with the piece still being filmed: a window that stands still never ends it.
     pub(crate) fn all(&self) -> Vec<Arc<Piece>> {
         let cutter = self.cutter.lock().unwrap();
@@ -289,8 +334,12 @@ impl Recorder {
 
     /// The pieces that show the moments from `from` to `to`.
     fn take(&self, from: f64, to: f64) -> Pieces {
-        self.ring.lock().unwrap().iter().filter(|p| p.at + 1.0 > from && p.at < to).map(|p| (p.n, p.clone())).collect()
+        between(self.ring.lock().unwrap().iter(), from, to)
     }
+}
+
+fn between<'a>(pieces: impl Iterator<Item = &'a Arc<Piece>>, from: f64, to: f64) -> Pieces {
+    pieces.filter(|p| p.at + 1.0 > from && p.at < to).map(|p| (p.n, p.clone())).collect()
 }
 
 impl Drop for Recorder {
@@ -305,7 +354,8 @@ fn live_encoder(encoder: &str) -> Vec<String> {
     match encoder {
         "libx264" => args!["-preset", "ultrafast", "-pix_fmt", "yuv420p"],
         "hevc_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-header_insertion_mode", "idr"], // each piece starts alone
-        e if e.ends_with("_amf") => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak"],
+        // no B frames nor lookahead here: 4 pictures of the card waiting are enough
+        "h264_amf" => args!["-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak", "-async_depth", 4],
         e if e.ends_with("_nvenc") => args!["-preset", "p2", "-rc", "vbr"],
         _ => vec![],
     }
@@ -314,20 +364,24 @@ fn live_encoder(encoder: &str) -> Vec<String> {
 /// How to compress: the encoder, and whether it takes the pictures straight from the video card, without the trip to the memory and back.
 pub(crate) type Way = (&'static str, bool);
 
+/// Pictures that the shaders of the card can read: newer AMD cards refuse the others in H.264 (error 18).
+fn on_card() -> Vec<String> {
+    args!["-init_hw_device", "d3d11va=card,SHADER=1", "-filter_hw_device", "card"]
+}
+
 /// The first of `direct` that takes the pictures from the card; then the first encoder of the card; the processor is the last choice.
-/// Newer AMD cards only take them in HEVC.
 pub(crate) fn pick_encoder(ffmpeg: &Path, direct: &[&'static str]) -> Way {
-    let works = |e: &str, input: &[&str]| {
+    let works = |e: &str, input: Vec<String>| {
         let mut a = args!["-loglevel", "error"];
-        a.extend(input.iter().map(|i| i.to_string()));
+        a.extend(input);
         a.extend(args!["-frames:v", 5, "-c:v", e]);
         a.extend(live_encoder(e));
         a.extend(args!["-f", "null", "-"]);
         post::run(ffmpeg, &a, &AtomicBool::new(false)).is_ok_and(|r| r.0)
     };
     // the picture of the screen is only to try the encoder: it goes nowhere
-    let card = direct.iter().find(|e| works(e, &["-filter_complex", "ddagrab=framerate=30:video_size=640x480"])).map(|e| (*e, true));
-    let memory = || ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(|e| works(e, &["-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra"])).unwrap_or("libx264");
+    let card = direct.iter().find(|e| works(e, [on_card(), args!["-filter_complex", "ddagrab=framerate=30:video_size=640x480"]].concat())).map(|e| (*e, true));
+    let memory = || ["h264_amf", "h264_nvenc", "h264_qsv"].into_iter().find(|e| works(e, args!["-f", "lavfi", "-i", "color=black:s=1280x720:r=30,format=bgra"])).unwrap_or("libx264");
     card.unwrap_or_else(|| (memory(), false))
 }
 
@@ -463,10 +517,17 @@ fn write(clip: &Clip, ffmpeg: &Path, dir: &Path, again: Option<u32>) -> Res<Path
     };
     if let Some(mbps) = again {
         let peak = format!("{}M", mbps * 3 / 2);
-        let done = join(
-            args!["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-extra_hw_frames", 24],
-            args!["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-bf", 0, "-b:v", format!("{mbps}M"), "-maxrate", peak, "-bufsize", peak],
-        );
+        // The AMF queue holds decoded D3D11 surfaces. Bound the in-flight work without
+        // reducing the decoder's reference pool, bitrate or quality preset.
+        let convert = |bounded: bool| {
+            let mut how = args!["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-bf", 0, "-b:v", format!("{mbps}M"), "-maxrate", peak, "-bufsize", peak];
+            if bounded { how.extend(args!["-async_depth", 4]); }
+            join(args!["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-extra_hw_frames", 24], how)
+        };
+        let mut done = convert(true);
+        if matches!(&done, Ok((false, why)) if why.contains("async_depth")) {
+            done = convert(false); // older custom FFmpeg
+        }
         if done.is_ok_and(|d| d.0) { return Ok(out) } // if not, better in HEVC than lost
     }
     let (ok, log) = join(vec![], vec![])?;
@@ -500,31 +561,12 @@ pub fn saved(dir: &Path) -> Vec<Saved> {
 }
 
 /// Takes clips or replays to a folder, also on another disk, and returns how many. One with the same name there gets a number.
-pub fn relocate(files: Vec<PathBuf>, to: &Path, problems: &mut Vec<String>) -> usize {
+pub fn relocate(files: Vec<PathBuf>, to: &Path, tx: &mut crate::folders::Transfer) -> usize {
     files.iter().filter(|f| {
         let stem = f.file_stem().unwrap().to_string_lossy();
         let name = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).map_or(&*stem, |s| s.0);
-        carry(f, &free(to, name)).map_err(|e| problems.push(e.to_string())).is_ok()
+        tx.take(f, &free(to, name))
     }).count()
-}
-
-/// Moves a file. To another disk it is a copy, and the original leaves only after the copy is whole.
-pub fn carry(from: &Path, to: &Path) -> std::io::Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    let half = to.with_extension("part");
-    let copied = fs::copy(from, &half)
-        .and_then(|_| fs::OpenOptions::new().write(true).open(&half)?.sync_all())
-        .and_then(|_| fs::rename(&half, to))
-        .and_then(|_| fs::remove_file(from));
-    if copied.is_err() {
-        let _ = fs::remove_file(&half);
-        if from.exists() {
-            let _ = fs::remove_file(to);
-        }
-    }
-    copied
 }
 
 // ---------- the thread that runs it all ----------
@@ -580,7 +622,13 @@ fn discord_thread(log: fn(&str)) -> std::sync::mpsc::Sender<Option<(String, serd
     std::thread::spawn(move || {
         let (mut link, mut want, mut shown, mut said) = (None::<Discord>, None, None, String::new());
         loop {
-            match wanted.recv_timeout(Duration::from_secs(4)) { // it refuses more than 5 changes in 20 s
+            // Only a failed update needs a timer to retry.
+            let next = if want == shown {
+                wanted.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                wanted.recv_timeout(Duration::from_secs(4))
+            };
+            match next {
                 Ok(w) => want = wanted.try_iter().last().unwrap_or(w),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -632,6 +680,7 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
     let mut game_now = Match::default();
     let (mut s, mut checked, mut pid, mut tried, mut since) = (Settings::load(), -100.0, None::<u32>, -100.0, 0);
     let (mut recorder, mut made_with, mut encoder, mut blind) = (None::<Recorder>, None, None::<Way>, false);
+    let mut earlier = Vec::<Arc<Piece>>::new(); // filmed before the recording stopped by itself and started again
     let (mut key, mut key_problem, mut manual, mut installed) = (String::new(), String::new(), Vec::<f64>::new(), None::<bool>);
     let mut own = None::<u32>; // the CS2 the person opened
     let mut moved = false; // the game changed windows: films the new one
@@ -672,7 +721,11 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
             moved = recorder.as_ref().zip(pid.and_then(win::window_of)).is_some_and(|(r, w)| r.window != w);
         }
         let o = &s.clips;
-        let film = |from: f64, to: f64| recorder.as_ref().map(|r: &Recorder| r.take(from, to)).unwrap_or_default();
+        let film = |from: f64, to: f64| {
+            let mut pieces = between(earlier.iter(), from, to);
+            pieces.extend(recorder.as_ref().map(|r: &Recorder| r.take(from, to)).unwrap_or_default());
+            pieces
+        };
 
         // The match.
         let held = game_now.ready.len();
@@ -722,8 +775,11 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         }
         let died = recorder.as_mut().is_some_and(|r| r.child.try_wait().is_ok_and(|e| e.is_some()));
         if died {
-            log(&format!("Clip recording stopped: {}", recorder.as_ref().unwrap().problem.lock().unwrap().trim()));
-            if !recorder.as_ref().unwrap().filming() { encoder = s.ffmpeg_path().ok().map(|f| pick_encoder(&f, &[])) }
+            log(&format!("Clip recording stopped ({}): {}", optimize::last_load(), recorder.as_ref().unwrap().problem.lock().unwrap().trim()));
+            if !recorder.as_ref().unwrap().filming() {
+                encoder = s.ffmpeg_path().ok().map(|f| pick_encoder(&f, &[]));
+                earlier.clear(); // another encoder: the two do not go in one file
+            }
         }
         // No picture although the game is in front: films the whole monitor instead.
         let black = recorder.as_ref().is_some_and(|r| !r.screen && now - r.started > 10.0 && !r.filming() && win::in_front(r.window));
@@ -732,9 +788,13 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         }
         blind = (blind || black) && wanted.is_some();
         let recipe = (o.recording(), s.stretched);
-        if wanted.is_none() || died || black || std::mem::take(&mut moved) || made_with.as_ref().is_some_and(|m| *m != recipe) {
-            (recorder, made_with) = (None, None);
+        let other = wanted.is_none() || made_with.as_ref().is_some_and(|m| *m != recipe);
+        let keep = o.length.max(o.before + o.after) + 10.0;
+        if other || died || black || std::mem::take(&mut moved) {
+            if let Some(r) = recorder.take() { earlier.extend(r.ring.lock().unwrap().iter().cloned()) }
+            made_with = None;
         }
+        earlier.retain(|p| !other && p.at > now - keep);
         if let Some(p) = wanted.filter(|_| recorder.is_none() && now - tried > 3.0) {
             tried = now;
             if let Some(window) = win::window_of(p) {
@@ -743,7 +803,7 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
                     let film = Film {
                         height: o.height, fps: o.fps, mbps: if e.0 == "hevc_amf" { o.mbps * 5 / 4 } else { o.mbps }, fit: if s.stretched { "scale" } else { "scale_aspect" },
                         sound: match o.sound.as_str() { "none" => None, "all" => Some(Source::AllBut(std::process::id())), _ => Some(Source::Program(p)) },
-                        keep: o.length.max(o.before + o.after) + 10.0, disk: o.disk.then(waiting), only_disk: false,
+                        keep, disk: o.disk.then(waiting), only_disk: false,
                     };
                     Recorder::start(&f, film, e, window, blind)
                 });
@@ -809,9 +869,11 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         status.problem = [&setup_problem, &key_problem, &sound].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default();
         status.state = if !o.on { "off" } else if pid.is_none() { "waiting" } else if wanted.is_none() { "idle" } else if filming { "recording" } else { "starting" };
         status.pending = game_now.ready.len();
-        status.live = game_now.live.clone();
-        let changed = std::mem::replace(&mut *shared.status.lock().unwrap(), status.clone()) != status;
-        if changed {
+        if status.live != game_now.live { status.live.clone_from(&game_now.live); }
+        let mut previous = shared.status.lock().unwrap();
+        if *previous != status {
+            previous.clone_from(&status);
+            drop(previous);
             let _ = handle.emit("clips", ());
         }
         if quit {
@@ -824,7 +886,20 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
 mod tests {
     use super::*;
 
-    /// Films a window of ffplay (a flash and a beep every second), as it does CS2: OUT=<folder> cargo test --release real_clip -- --ignored --nocapture
+    #[test]
+    fn full_frame_capture_skips_padding_but_preserves_the_download_fallback() {
+        let filter = |size, direct| camera("hwnd=1", size, (1920, 1080), 30, "scale_aspect", direct);
+        let gpu = filter((2560, 1440), true);
+        assert!(!gpu.contains("hwdownload"));
+        assert_eq!(filter((2560, 1440), false), format!("{gpu},hwdownload,format=bgra"));
+        for direct in [true, false] {
+            let narrow = filter((1280, 960), direct);
+            assert!(narrow.contains("width=1440:height=1080"));
+            assert!(narrow.ends_with("hwdownload,format=bgra,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"));
+        }
+    }
+
+    /// Films a window of ffplay (a flash and a beep every second), as it does CS2, and FFmpeg dies halfway: OUT=<folder> cargo test --release real_clip -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_clip() {
@@ -832,11 +907,18 @@ mod tests {
         let source = "color=black:s=640x480:r=60[b];color=white:s=640x480:r=60[w];[b][w]overlay=enable='lt(mod(t,1),0.1)'[out0];sine=f=1000:r=48000,volume='if(lt(mod(t,1),0.1),1,0)':eval=frame,asetnsamples=480[out1]";
         let mut window = command(&crate::tools::program("ffmpeg", "ffplay.exe").unwrap()).args(["-loglevel", "error", "-volume", "12", "-f", "lavfi", "-i", source]).spawn().unwrap();
         let w = (0..50).find_map(|_| { std::thread::sleep(Duration::from_millis(200)); win::windows().into_iter().find(|w| w.pid == window.id()) }).expect("no window");
-        let film = Film { height: 1080, fps: 60, mbps: 20, fit: "scale", sound: Some(Source::Program(w.pid)), keep: 30.0, disk: None, only_disk: false };
+        let film = || Film { height: 1080, fps: 60, mbps: 20, fit: "scale", sound: Some(Source::Program(w.pid)), keep: 30.0, disk: None, only_disk: false };
         let way = pick_encoder(&ff, &["h264_amf", "h264_nvenc", "hevc_amf"]);
-        let r = Recorder::start(&ff, film, way, w.window, false).unwrap();
-        std::thread::sleep(Duration::from_secs(14));
-        let (pieces, problem) = (r.ring.lock().unwrap().iter().skip(3).map(|p| (p.n, p.clone())).collect(), r.problem.lock().unwrap().clone());
+        let mut r = Recorder::start(&ff, film(), way, w.window, false).unwrap();
+        std::thread::sleep(Duration::from_secs(7));
+        let _ = r.child.kill();
+        let earlier: Vec<_> = r.ring.lock().unwrap().iter().skip(3).cloned().collect();
+        let r = Recorder::start(&ff, film(), way, w.window, false).unwrap();
+        std::thread::sleep(Duration::from_secs(8));
+        let problem = r.problem.lock().unwrap().clone();
+        let (mut pieces, after) = (between(earlier.iter(), 0.0, clock()), r.take(0.0, clock()));
+        assert!(pieces.len() > 2 && after.len() > 4 && pieces.keys().max() < after.keys().min());
+        pieces.extend(after);
         drop(r);
         let _ = window.kill();
         let made = write(&Clip { label: "4K".into(), map: "Test".into(), when: Local::now(), pieces }, &ff, &PathBuf::from(std::env::var("OUT").unwrap()), (way.0 == "hevc_amf").then_some(30));
@@ -889,15 +971,35 @@ mod tests {
             fs::write(a.path().join(f), text).unwrap();
         }
         fs::write(b.path().join(format!("{name}.mp4")), "already here").unwrap();
-        let (to, mut bad) = (b.path().join("new"), vec![]);
+        let (to, mut bad) = (b.path().join("new"), crate::folders::Transfer::default());
         fs::create_dir(&to).unwrap();
         let mut go = |from: &Path, to: &Path| relocate(saved(from).into_iter().map(|c| c.path).collect(), to, &mut bad);
-        assert_eq!((go(a.path(), &to), go(&to, b.path()), bad.len()), (2, 2, 0));
+        assert_eq!((go(a.path(), &to), go(&to, b.path()), bad.problems.len()), (2, 2, 0));
         let mut texts: Vec<String> = saved(b.path()).iter().map(|c| fs::read_to_string(&c.path).unwrap()).collect();
         texts.sort();
         assert_eq!(texts, ["already here", "one", "two"]); // none replaced, and all still clips
         assert!(a.path().join("notes.txt").exists() && saved(a.path()).is_empty());
-        assert!(carry(&a.path().join("none.mp4"), &to.join("x.mp4")).is_err());
+        assert!(!bad.take(&a.path().join("none.mp4"), &to.join("x.mp4")));
+    }
+
+    /// Requires AMF and D3D11. Fail if the fallback silently kept HEVC.
+    #[test]
+    #[ignore]
+    fn real_amf_conversion() {
+        let ff = Settings::default().ffmpeg_path().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ts = dir.path().join("input.ts");
+        let args = args!["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=3",
+            "-f", "lavfi", "-i", "sine=d=3", "-c:v", "hevc_amf", "-g", 60, "-bf", 0,
+            "-c:a", "aac", "-f", "mpegts", ts.display()];
+        assert!(post::run(&ff, &args, &AtomicBool::new(false)).unwrap().0);
+        let piece = Piece { n: 0, at: 0.0, data: Data::Ram(fs::read(ts).unwrap()) };
+        let clip = Clip { label: "test".into(), map: "Mirage".into(), when: Local::now(), pieces: [(0, Arc::new(piece))].into() };
+        let out = write(&clip, &ff, dir.path(), Some(20)).unwrap();
+        let (seconds, audio) = post::probe(&ff, &out).unwrap();
+        assert!(audio && (seconds - 3.0).abs() < 0.1);
+        let decode = command(&ff).args(args!["-v", "error", "-xerror", "-c:v", "h264", "-i", out.display(), "-f", "null", "-"]).output().unwrap();
+        assert!(decode.status.success(), "{}", String::from_utf8_lossy(&decode.stderr));
     }
 
     /// FFmpeg's own stream, cut and joined again, loses nothing.
@@ -910,12 +1012,33 @@ mod tests {
             "-c:a", "aac", "-f", "mpegts", "-muxdelay", 0, "-muxpreload", 0, "-mpegts_flags", "+pat_pmt_at_frames", ts.display()];
         assert!(post::run(&ffmpeg, &a, &AtomicBool::new(false)).unwrap().0);
         let (mut cutter, mut pieces) = (Cutter::default(), Pieces::new());
-        for p in fs::read(&ts).unwrap().chunks(188) {
+        let stream = fs::read(&ts).unwrap();
+        for p in stream.chunks(188) {
             if let Some((at, bytes)) = cutter.feed(p) {
                 let n = pieces.len() as u64;
                 assert!((at - n as f64).abs() < 0.05, "{at}");
                 pieces.insert(n, Arc::new(Piece { n, at, data: Data::Ram(bytes) }));
             }
+        }
+        for size in [1, 187, 188, 4096, 65536] {
+            let cut = Mutex::new(Cutter::default());
+            let mut i = 0;
+            // Force short reads even when the caller has room for a whole batch.
+            struct Short<'a>(&'a [u8], usize);
+            impl Read for Short<'_> {
+                fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                    let n = b.len().min(self.1);
+                    self.0.read(&mut b[..n])
+                }
+            }
+            read_pieces(Short(&stream, size), &cut, |at, bytes| {
+                let p = &pieces[&i];
+                assert_eq!(at, p.at);
+                assert!(matches!(&p.data, Data::Ram(expected) if *expected == bytes));
+                i += 1;
+            });
+            assert_eq!(i as usize, pieces.len());
+            assert_eq!(cut.lock().unwrap().current, cutter.current);
         }
         assert_eq!(pieces.len(), 7); // the last second never ended
         pieces.retain(|n, _| ![3, 4].contains(n));

@@ -187,9 +187,13 @@ impl Live {
         Ok(Self { recorder, shape: shape(w.window, o.height), minimized_since: w.minimized.then(clock), ears, warning })
     }
 
+    fn until(&self, end: f64) -> f64 {
+        self.minimized_since.map_or(end, |since| end.min(self.recorder.last_picture().unwrap_or(since).max(since)))
+    }
+
     /// What there is up to `end`.
     fn take(&self, end: f64) -> Take {
-        let end = self.minimized_since.map_or(end, |since| end.min(self.recorder.last_picture().unwrap_or(since).max(since)));
+        let end = self.until(end);
         let pieces = self.recorder.all();
         let from = pieces.first().map_or(end, |p| p.at);
         Take { pieces, sounds: self.ears.iter().map(|e| e.chunks.lock().unwrap().iter().cloned().collect()).collect(), from, end }
@@ -219,33 +223,23 @@ struct Take {
     end: f64,
 }
 
-/// Of the takes (from, end), oldest first, what makes the last `seconds` that were filmed: (which one, from where).
-fn last(spans: &[(f64, f64)], mut seconds: f64) -> Vec<(usize, f64)> {
-    let mut out = vec![];
-    for (i, (from, end)) in spans.iter().enumerate().rev() {
-        if seconds > 0.0 && end > from {
-            out.push((i, from.max(end - seconds)));
-            seconds -= end - from;
+/// Leaves only the last `seconds` of the takes. The first piece kept is the one on screen at that moment.
+fn trim(mut takes: Vec<Take>, mut seconds: f64) -> Vec<Take> {
+    takes.retain(|t| t.end > t.from);
+    let mut start = takes.len();
+    while start > 0 && seconds > 0.0 {
+        start -= 1;
+        let t = &mut takes[start];
+        let duration = t.end - t.from;
+        t.from = t.from.max(t.end - seconds);
+        seconds -= duration;
+        t.pieces.drain(..t.pieces.iter().rposition(|p| p.at <= t.from).unwrap_or(0));
+        for s in &mut t.sounds {
+            s.retain(|c| c.at + (CHUNK / FRAME / RATE) as f64 > t.from);
         }
     }
-    out.reverse();
-    out
-}
-
-/// Leaves only the last `seconds` of the takes. The first piece kept is the one on screen at that moment.
-fn trim(takes: Vec<Take>, seconds: f64) -> Vec<Take> {
-    let spans: Vec<_> = takes.iter().map(|t| (t.from, t.end)).collect();
-    let chosen = last(&spans, seconds);
-    let cut = |(i, from): (usize, f64)| {
-        let mut t = takes[i].clone();
-        t.from = from;
-        t.pieces.drain(..t.pieces.iter().rposition(|p| p.at <= from).unwrap_or(0));
-        for s in &mut t.sounds {
-            s.retain(|c| c.at + (CHUNK / FRAME / RATE) as f64 > from);
-        }
-        t
-    };
-    chosen.into_iter().map(cut).collect()
+    takes.drain(..start);
+    takes
 }
 
 /// Puts the takes in one .mp4, without compressing the picture again.
@@ -567,7 +561,10 @@ fn work(handle: &AppHandle, log: fn(&str)) {
             }
         }
         if slow && !buffer.takes.is_empty() {
-            let filmed = buffer.live.as_ref().map_or(0.0, |l| { let t = l.take(now); t.end - t.from });
+            let filmed = buffer.live.as_ref().map_or(0.0, |l| {
+                let end = l.until(now);
+                end - l.recorder.first_picture().unwrap_or(end)
+            });
             buffer.takes = trim(std::mem::take(&mut buffer.takes), o.seconds() - filmed);
         }
 
@@ -610,7 +607,10 @@ fn work(handle: &AppHandle, log: fn(&str)) {
         let failed = shared.failed.lock().unwrap().clone();
         let problem = [&failed, &trouble, &key_problem, &warning, still].into_iter().find(|p| !p.is_empty()).map(|p| p.to_string()).unwrap_or_default();
         let status = Status { state, problem: if o.on { problem } else { String::new() }, saving: shared.saving.load(Relaxed), ready };
-        if std::mem::replace(&mut *shared.status.lock().unwrap(), status.clone()) != status {
+        let mut previous = shared.status.lock().unwrap();
+        if *previous != status {
+            *previous = status;
+            drop(previous);
             let _ = handle.emit("replay", ());
         }
     }
@@ -677,10 +677,27 @@ mod tests {
     #[test]
     fn the_last_minutes_come_from_the_last_takes() {
         let spans = [(0.0, 100.0), (150.0, 150.0), (200.0, 260.0), (400.0, 430.0)];
-        assert_eq!(last(&spans, 20.0), [(3, 410.0)]);
-        assert_eq!(last(&spans, 100.0), [(0, 90.0), (2, 200.0), (3, 400.0)]); // time without the window does not count
-        assert_eq!(last(&spans, 999.0).len(), 3);
-        assert!(last(&spans, -5.0).is_empty() && last(&[], 60.0).is_empty());
+        let last = |seconds| {
+            let takes = spans.map(|(from, end)| Take { from, end, pieces: vec![], sounds: vec![] });
+            trim(takes.into(), seconds).into_iter().map(|t| (t.from, t.end)).collect::<Vec<_>>()
+        };
+        assert_eq!(last(20.0), [(410.0, 430.0)]);
+        assert_eq!(last(100.0), [(90.0, 100.0), (200.0, 260.0), (400.0, 430.0)]); // time without the window does not count
+        assert_eq!(last(999.0).len(), 3);
+        assert!(last(-5.0).is_empty() && trim(vec![], 60.0).is_empty());
+    }
+
+    #[test]
+    fn trimming_reuses_the_piece_list_and_keeps_the_picture_at_the_cut() {
+        let pieces: Vec<_> = [0.0, 1.0, 3.0].map(|at| Arc::new(Piece::of(at, vec![]))).into();
+        let storage = pieces.as_ptr();
+        let take = Take { from: 0.0, end: 4.0, pieces, sounds: vec![] };
+        let kept = trim(vec![take], 2.0);
+        assert_eq!(kept[0].pieces.as_ptr(), storage);
+        assert_eq!(kept[0].from, 2.0);
+        assert_eq!(kept[0].pieces.iter().map(|p| p.at).collect::<Vec<_>>(), [1.0, 3.0]);
+        let kept = trim(kept, 1.0);
+        assert_eq!(kept[0].pieces[0].at, 3.0);
     }
 
     #[test]

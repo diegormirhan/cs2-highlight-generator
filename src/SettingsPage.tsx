@@ -1,9 +1,10 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
-import { CircleAlert, CircleCheck, Volume2 } from "lucide-react";
-import { type Accounts, api, type ClipOptions, keyName, type Settings, type Tool } from "./api";
-import { ACCENTS, Button, Confirm, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry, ZOOMS } from "./ui";
+import { AlertDialog } from "radix-ui";
+import { CircleAlert, CircleCheck, FolderOpen, Volume2 } from "lucide-react";
+import { type Accounts, api, type ClipOptions, keyName, type MoveProgress, type MoveResult, type Settings, type Tool } from "./api";
+import { ACCENTS, Button, Group, PathRow, Row, Segmented, Select, Slider, Stepper, SwitchRow, useNotify, useTry, ZOOMS } from "./ui";
 import { tr } from "./i18n";
 import { Look } from "./Look";
 import { ClutchTitle } from "./ClutchTitle";
@@ -133,27 +134,79 @@ function ToolsGroup() {
 
 type Props = { settings: Settings; change: (s: Partial<Settings>) => void };
 
-/** Changes a folder. What the app keeps in the old one goes along, after a warning. */
+type FolderMove =
+  | { step: "confirm"; to: Partial<Settings>; count: number }
+  | { step: "moving"; progress: MoveProgress }
+  | { step: "done"; result: MoveResult }
+  | { step: "error"; error: string };
+
+function MoveDialog({ state, start, close }: { state: FolderMove; start: () => void; close: () => void }) {
+  const busy = state.step === "moving";
+  const result = state.step === "done" ? state.result : null;
+  const partial = result && (result.problem || result.stayed > 0);
+  const title = state.step === "confirm"
+    ? state.count === 1 ? tr("Move 1 file to the new folder?", "Mover 1 arquivo para a nova pasta?") : tr(`Move ${state.count} files to the new folder?`, `Mover ${state.count} arquivos para a nova pasta?`)
+    : busy ? tr("Moving files…", "Movendo arquivos…")
+    : state.step === "error" ? tr("Could not finish the move", "Não foi possível concluir a transferência")
+    : partial ? tr("Check the transfer", "Confira a transferência") : tr("Transfer complete", "Transferência concluída");
+  const percent = busy ? state.progress.percent : result && !partial ? 100 : null;
+  const Icon = state.step === "error" || partial ? CircleAlert : result ? CircleCheck : FolderOpen;
+  return <AlertDialog.Root open onOpenChange={open => { if (!open && !busy) close(); }}>
+    <AlertDialog.Portal>
+      <AlertDialog.Overlay className="scrim" />
+      <AlertDialog.Content className="alert folder-move" onEscapeKeyDown={e => { if (busy) e.preventDefault(); }}>
+        <Icon size={32} aria-hidden />
+        <AlertDialog.Title aria-live="polite">{title}</AlertDialog.Title>
+        <AlertDialog.Description asChild>
+          <div className="move-summary">
+            {state.step === "confirm" && tr("The app will move its files to the new folder and save new files there.", "O app vai mover os arquivos para a nova pasta e salvar os próximos arquivos lá.")}
+            {busy && <span className="move-file" dir="auto" title={state.progress.file}>{state.progress.file || tr("Preparing…", "Preparando…")}</span>}
+            {state.step === "error" && state.error}
+            {partial && <>{tr(`Moved ${result.moved}. Left in the old folder: ${result.stayed}.`, `Movidos: ${result.moved}. Na pasta antiga: ${result.stayed}.`)}
+              {result.problem && <p>{result.problem}</p>}</>}
+            {percent !== null && <>
+              <div className="move-count">
+                {busy ? tr(`${state.progress.moved} of ${state.progress.total} files moved`, `${state.progress.moved} de ${state.progress.total} arquivos movidos`)
+                  : result?.moved === 1 ? tr("1 file moved", "1 arquivo movido") : tr(`${result?.moved} files moved`, `${result?.moved} arquivos movidos`)}
+                <strong>{percent}%</strong>
+              </div>
+              <div className="bar" role="progressbar" aria-label={tr("File transfer", "Transferência de arquivos")} aria-valuenow={percent}>
+                <span style={{ width: `${percent}%` }} />
+              </div>
+            </>}
+          </div>
+        </AlertDialog.Description>
+        {!busy && <div className="alert-actions">
+          {state.step === "confirm" && <Button look="primary" onClick={start}>{tr("Change and move", "Trocar e mover")}</Button>}
+          <AlertDialog.Cancel asChild><Button>{state.step === "confirm" ? tr("Cancel", "Cancelar") : tr("Close", "Fechar")}</Button></AlertDialog.Cancel>
+        </div>}
+      </AlertDialog.Content>
+    </AlertDialog.Portal>
+  </AlertDialog.Root>;
+}
+
 export function useFolders({ settings: s, change }: Props) {
-  const attempt = useTry(), notify = useNotify();
-  const [next, setNext] = useState<{ to: Partial<Settings>; count: number } | null>(null);
-  const [asking, setAsking] = useState(false);
+  const attempt = useTry();
+  const [state, setState] = useState<FolderMove | null>(null);
   const setFolder = (to: Partial<Settings>) => attempt(async () => {
     const count = await api.filesToMove({ ...s, ...to });
     if (!count) return change(to);
-    setNext({ to, count });
-    setAsking(true);
+    setState({ step: "confirm", to, count });
   });
-  const move = () => attempt(async () => {
-    notify(tr("Moving the files…", "Movendo os arquivos…"));
-    const { music, moved, stayed, problem } = await api.changeFolders({ ...s, ...next!.to });
-    change({ ...next!.to, music });
-    notify(problem ? { text: tr(`${moved} files moved, but ${stayed} stayed in the old folder: ${problem}`, `${moved} arquivos movidos, mas ${stayed} ficaram na pasta antiga: ${problem}`), kind: "error" }
-      : moved === 1 ? tr("1 file moved.", "1 arquivo movido.") : tr(`${moved} files moved.`, `${moved} arquivos movidos.`));
-  });
-  const ask = <Confirm open={asking} close={() => setAsking(false)} look="primary" title={next?.count === 1 ? tr("Move 1 file to the new folder?", "Mover 1 arquivo para a nova pasta?") : tr(`Move ${next?.count} files to the new folder?`, `Mover ${next?.count} arquivos para a nova pasta?`)}
-        text={tr("All that the app saved in the old folder goes to the new one, and the next files too. To another disk, it may take a few minutes.", "Tudo o que o app salvou na pasta antiga vai para a nova, e os próximos arquivos também. Para outro disco, pode levar alguns minutos.")} action={tr("Change and move", "Trocar e mover")} cancel={tr("Cancel", "Cancelar")} run={move} />;
-  return { setFolder, ask };
+  const move = async () => {
+    if (state?.step !== "confirm") return;
+    const { to, count } = state;
+    setState({ step: "moving", progress: { moved: 0, total: count, percent: 0, file: "" } });
+    try {
+      const result = await api.changeFolders({ ...s, ...to }, progress =>
+        setState(current => current?.step === "moving" ? { step: "moving", progress } : current));
+      change({ ...to, music: result.music });
+      setState({ step: "done", result });
+    } catch (e) {
+      setState({ step: "error", error: String(e) });
+    }
+  };
+  return { setFolder, ask: state && <MoveDialog state={state} start={move} close={() => setState(null)} /> };
 }
 
 /** Settings of the Clips tab. */

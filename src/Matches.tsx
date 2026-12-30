@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { ChartNoAxesColumn, Check, ChevronRight, Film, FolderOpen, RotateCw, Search, Star } from "lucide-react";
 import { type ComponentProps, Fragment, lazy, Suspense, useEffect, useRef, useState } from "react";
-import { api, type Demo, mmss, type Settings, type Summary, time, when } from "./api";
+import { api, watchShown, type Demo, mmss, type Settings, type Summary, time, when } from "./api";
 import { Ring } from "./Run";
 import { VideoSettings } from "./SettingsPage";
 import { Button, Day, Options, Segmented, useNotify, useTry } from "./ui";
@@ -11,6 +11,8 @@ import { tr } from "./i18n";
 const MatchReport = lazy(() => import("./MatchReport").then(m => ({ default: m.MatchReport })));
 export const Report = (p: ComponentProps<typeof MatchReport>) => <Suspense fallback={<div className="empty" role="status">{tr("Loading…","Carregando…")}</div>}><MatchReport {...p} /></Suspense>;
 const summaries = new Map<string, Summary | "bad">(); // each takes ~1 s: kept while the app is open
+// The initial list and Steam refresh can request the same demo concurrently.
+const pending = new Map<string, Promise<Summary | "bad">>();
 const downloads = new Map<string, number>(); // percent of each one going on, kept when the user looks at another page
 type Tab = "ready" | "favorites" | "history";
 let lastTab: Tab = "ready"; // kept when the user looks at another page
@@ -71,18 +73,29 @@ export function Matches({ choose, settings, change }: { choose: (d: Demo[], s?: 
     return () => void on.then((off) => off());
   }, []);
 
+  // Finish an in-flight summary, then leave the remaining demos for when the
+  // user comes back. Recording and downloads run independently.
+  const [visible, setVisible] = useState(false);
+  useEffect(() => watchShown(setVisible), []);
   useEffect(() => {
+    if (!visible) return;
     let live = true;
     (async () => {
       for (const d of demos ?? []) {
         if (!live) return;
         if (!d.ready || summaries.has(d.path)) continue;
-        summaries.set(d.path, await api.summary(d.path).catch(() => "bad" as const));
+        let request = pending.get(d.path);
+        if (!request) {
+          request = api.summary(d.path).catch(() => "bad" as const);
+          pending.set(d.path, request);
+        }
+        summaries.set(d.path, await request);
+        pending.delete(d.path);
         if (live) redraw((n) => n + 1);
       }
     })();
     return () => { live = false; };
-  }, [demos]);
+  }, [demos, visible]);
 
   const download = (d: Demo) => attempt(async () => {
     if (downloads.has(d.path)) return;

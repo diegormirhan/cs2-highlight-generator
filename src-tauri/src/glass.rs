@@ -48,6 +48,7 @@ struct Glass {
     leaving: bool,
     root: IDCompositionVisual2,  // cut to the size of the window, with the effects
     scene: IDCompositionVisual2, // the screen, that stays still while the window moves over it
+    sources: Vec<Behind>,        // screen rectangles, including other monitors, ready for a move
     windows: Vec<Live>,          // from the bottom one, which is the desktop with its icons
 }
 
@@ -81,6 +82,16 @@ fn behind(app: HWND) -> Vec<Behind> {
     found.2
 }
 
+/// Keep every layer under transparent windows and the pixels the blur samples just outside the client.
+fn in_view(sources: &[Behind], client: RECT) -> impl Iterator<Item = Behind> + Clone + '_ {
+    const EDGE: i32 = (3.0 * BLUR) as i32;
+    sources.iter().copied().filter(move |(_, r)| {
+        client.left < client.right && client.top < client.bottom
+            && r.left < client.right + EDGE && r.right > client.left - EDGE
+            && r.top < client.bottom + EDGE && r.bottom > client.top - EDGE
+    })
+}
+
 fn thumbnail(bounds: RECT, desktop: bool) -> DWM_THUMBNAIL_PROPERTIES {
     let size = RECT { left: 0, top: 0, right: bounds.right - bounds.left, bottom: bounds.bottom - bounds.top };
     // DWM may default to the primary monitor for a desktop spanning several displays.
@@ -109,8 +120,9 @@ impl Glass {
         root.SetEffect(&vivid)?;
         top.AddVisual(&root, false, None)?;
         on.SetRoot(&top)?;
-        let mut glass = Glass { app, live: std::mem::transmute::<unsafe extern "system" fn() -> isize, LiveWindow>(live), composer, _on: on, tone, top, leaving: false, root, scene, windows: vec![] };
+        let mut glass = Glass { app, live: std::mem::transmute::<unsafe extern "system" fn() -> isize, LiveWindow>(live), composer, _on: on, tone, top, leaving: false, root, scene, sources: vec![], windows: vec![] };
         glass.color(dark)?;
+        glass.place()?;
         glass.show(vec![(FindWindowW(w!("Progman"), None)?.0 as isize, RECT { left: 0, top: 0, right: 64, bottom: 64 })])?; // fails here if this Windows is another
         Ok(glass)
     }
@@ -162,18 +174,28 @@ impl Glass {
             }
             self.windows.push(live);
         }
-        self.follow()
+        self.composer.Commit()
     }
 
     /// Keeps the picture where it is on the screen, whatever the window does over it.
-    unsafe fn follow(&self) -> Result<()> {
+    unsafe fn place(&self) -> Result<RECT> {
         let (mut r, mut at) = (RECT::default(), POINT::default());
         GetClientRect(self.app, &mut r)?;
-        let _ = ClientToScreen(self.app, &mut at);
+        ClientToScreen(self.app, &mut at).ok()?;
         self.root.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: r.right as f32, bottom: r.bottom as f32 })?;
         self.scene.SetOffsetX2(-at.x as f32)?;
         self.scene.SetOffsetY2(-at.y as f32)?;
-        self.composer.Commit()
+        Ok(RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom })
+    }
+
+    /// Recheck the cached rectangles on the move itself, without waiting for the next window scan.
+    unsafe fn follow(&mut self) -> Result<()> {
+        let client = self.place()?;
+        let visible = in_view(&self.sources, client);
+        if visible.clone().eq(self.windows.iter().map(|l| l.window)) {
+            return self.composer.Commit();
+        }
+        self.show(visible.collect())
     }
 }
 
@@ -217,7 +239,10 @@ pub fn set(handle: AppHandle, app: HWND, on: bool, dark: bool) -> bool {
             let now = behind(HWND(app as *mut c_void));
             if last.as_ref() != Some(&now) {
                 last = Some(now.clone());
-                let _ = handle.run_on_main_thread(move || GLASS.with_borrow_mut(|g| if let Some(g) = g { let _ = unsafe { g.show(now) }; }));
+                let _ = handle.run_on_main_thread(move || GLASS.with_borrow_mut(|g| if let Some(g) = g {
+                    g.sources = now;
+                    let _ = unsafe { g.follow() };
+                }));
             }
             std::thread::sleep(Duration::from_millis(50)); // only for a window that opens, closes or moves behind: what is in them is always live
         }
@@ -230,7 +255,8 @@ pub fn follow() {
     GLASS.with(|g| {
         let Ok(mut g) = g.try_borrow_mut() else { return }; // it is being changed, and ends by following too
         if let Some(g) = g.as_mut() {
-            let _ = unsafe { if g.windows.is_empty() { g.show(behind(g.app)) } else { g.follow() } };
+            if g.sources.is_empty() { g.sources = behind(g.app) }
+            let _ = unsafe { g.follow() };
         }
     });
 }
@@ -238,6 +264,28 @@ pub fn follow() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_and_resizing_reselects_all_layers_in_order_from_the_same_scan() {
+        let desktop = (1, RECT { left: -1080, top: -1111, right: 2560, bottom: 1449 });
+        let left = (2, RECT { left: -1080, top: -900, right: 0, bottom: 500 });
+        let right = (3, RECT { left: 0, top: 0, right: 2560, bottom: 1440 });
+        let overlay = (4, left.1);
+        let sources = [desktop, left, right, overlay];
+        let client = RECT { left: -800, top: -500, right: -200, bottom: 300 };
+        assert!(in_view(&sources, client).eq([desktop, left, overlay]));
+        assert!(in_view(&sources, RECT { right: 400, ..client }).eq(sources));
+        assert!(in_view(&sources, RECT { left: 100, top: 100, right: 600, bottom: 500 }).eq([desktop, right]));
+        assert!(in_view(&sources, RECT::default()).next().is_none());
+    }
+
+    #[test]
+    fn blur_samples_windows_just_outside_the_client() {
+        let client = RECT { left: 0, top: 0, right: 400, bottom: 300 };
+        let near = (1, RECT { left: 417, right: 600, ..client });
+        let far = (2, RECT { top: 318, bottom: 500, ..client });
+        assert!(in_view(&[near, far], client).eq([near]));
+    }
 
     #[test]
     fn desktop_spans_the_portrait_display_above_and_left_of_the_primary() {
@@ -264,9 +312,22 @@ mod tests {
     fn real_glass() {
         unsafe {
             let app = CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 400, 300, None, None, None, None).unwrap();
-            let made = Glass::open(app, true).and_then(|mut g| { g.fade(false)?; g.fade(true)?; Ok(g.windows.len()) });
+            let made = Glass::open(app, true).and_then(|mut g| {
+                g.fade(false)?;
+                // Use the 64 x 64 desktop probe at the origin as a fixed source. No new scan between moves.
+                g.sources = g.windows.iter().map(|l| l.window).collect();
+                let first = g.windows.len();
+                let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+                SetWindowPos(app, None, 400, 300, 400, 300, flags)?;
+                g.follow()?;
+                let away = g.windows.len();
+                SetWindowPos(app, None, 0, 0, 500, 400, flags)?;
+                g.follow()?;
+                g.fade(true)?;
+                Ok((first, away, g.windows.len()))
+            });
             let _ = DestroyWindow(app);
-            assert_eq!(made, Ok(1));
+            assert_eq!(made, Ok((1, 0, 1)));
         }
     }
 }
