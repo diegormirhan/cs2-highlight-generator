@@ -71,8 +71,10 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
         let (mut was, mut wanted, mut sensors, mut peak, mut said, mut seen) = (0, false, None::<Sensors>, None::<Peak>, false, true);
         let mut recover = true; // also after a crash during a match
         let mut idle_card = None;
+        let (mut calming, mut second) = (false, 0u32);
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            second = second.wrapping_add(1);
             let now = GAME.load(Relaxed);
             if NEW_MATCH.swap(false, Relaxed) {
                 peak = None;
@@ -83,7 +85,8 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             }
             if CHANGED.swap(false, Relaxed) | (now != was) {
                 let o = if now == 0 { OptimizeOptions::default() } else { Settings::load().optimize };
-                calm(o.calm_others);
+                calming = o.calm_others;
+                calm(calming);
                 if o.overclock && !wanted {
                     recover = true;
                     log(&overclock(true).map_or_else(|e| e, |_| "Graphics card: AMD's automatic overclock started.".into()));
@@ -91,6 +94,7 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
                 wanted = o.overclock;
             }
             was = now;
+            if calming && second % 15 == 0 { calm(true) } // the ones opened during the match
             // Retry failed restores, but stop checking the marker after success.
             if !wanted && recover {
                 let done = overclock(false);
@@ -119,15 +123,26 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
     });
 }
 
-/// Nobody sees the window: its page goes on working, and gives back the memory it can.
-fn rest(handle: &AppHandle, on: bool) {
-    let _ = handle.emit_to("main", "window-shown", !on);
-    memory_target(handle, "main", on);
+/// WebView2 is not told when its window is minimized or hidden: the app has to say it, or the page goes on drawing.
+/// Looked up on the thread of the window, so that a late minimize never hides a page already back.
+pub fn sync_visibility(handle: &AppHandle) {
+    let Some(view) = handle.get_webview("main") else { return };
+    let Ok(hwnd) = view.window().hwnd() else { return };
+    let parent = hwnd.0 as isize;
+    let _ = view.with_webview(move |w| unsafe {
+        let (shown, mut visible) = (win::showing(parent), Default::default());
+        if w.controller().IsVisible(&mut visible).is_ok() && visible.as_bool() != shown {
+            let _ = w.controller().SetIsVisible(shown);
+        }
+    });
 }
 
-pub(crate) fn memory_target(handle: &AppHandle, label: &str, on: bool) {
+/// Nobody sees the window: its page goes on working, and gives back the memory it can.
+fn rest(handle: &AppHandle, on: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
-    let Some(w) = handle.get_webview(label) else { return };
+    sync_visibility(handle); // also when it goes to the tray
+    let _ = handle.emit_to("main", "window-shown", !on);
+    let Some(w) = handle.get_webview("main") else { return };
     let _ = w.with_webview(move |w| {
         let page = unsafe { w.controller().CoreWebView2() }.and_then(|p| p.cast::<ICoreWebView2_19>());
         let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
@@ -137,9 +152,11 @@ pub(crate) fn memory_target(handle: &AppHandle, label: &str, on: bool) {
 
 // ---------- the other programs ----------
 
-/// The ones slowed down: id, when it started (Windows gives the id to another later).
+/// The ones slowed down: id, when it started (Windows gives the id to another later) and the priority it had.
 // shortcut: if the app dies in the middle of a match they stay slowed down until each one is reopened
-static CALM: Mutex<Vec<(u32, u64)>> = Mutex::new(vec![]);
+static CALM: Mutex<Vec<Slowed>> = Mutex::new(vec![]);
+
+type Slowed = (u32, u64, PROCESS_CREATION_FLAGS);
 
 /// Voice, sound, recording, the game's own programs and what draws the screen: never slowed down.
 fn needed(exe: &str) -> bool {
@@ -153,27 +170,41 @@ fn needed(exe: &str) -> bool {
 fn calm(on: bool) {
     let mut list = CALM.lock().unwrap_or_else(|e| e.into_inner());
     if on {
-        list.extend(win::processes().into_iter().filter(|(pid, exe)| *pid != std::process::id() && !needed(exe)).filter_map(|p| slow(p.0, None)));
+        // one already in the list stays as the person may have left it since
+        let new: Vec<_> = win::processes().into_iter().filter(|(pid, exe)| *pid != std::process::id() && !needed(exe)).filter_map(|p| slow(p.0, &list)).collect();
+        list.extend(new);
     } else {
-        for (pid, born) in list.drain(..) { slow(pid, Some(born)); }
+        for one in list.drain(..) { wake(one); }
     }
 }
 
-/// Slows a program down or, with when it was `born`, brings it back. None: not one of the person's, or not at the normal priority.
-fn slow(pid: u32, born: Option<u64>) -> Option<(u32, u64)> {
+/// Slows a program down. None: not one of the person's, already in the `list`, or not at the normal priority nor the one above it.
+fn slow(pid: u32, list: &[Slowed]) -> Option<Slowed> {
+    pace(pid, |born, now| {
+        let ours = list.iter().any(|s| (s.0, s.1) == (pid, born));
+        (!ours && [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS].contains(&now)).then_some((BELOW_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED))
+    })
+}
+
+/// Gives it back the priority it had, if it is still the same program and nobody changed it.
+fn wake((pid, born, had): Slowed) -> Option<Slowed> {
+    pace(pid, |b, now| (b == born && now == BELOW_NORMAL_PRIORITY_CLASS).then_some((had, 0)))
+}
+
+/// `choose`: from when the program started and its priority, the new priority and whether it saves energy.
+fn pace(pid: u32, choose: impl Fn(u64, PROCESS_CREATION_FLAGS) -> Option<(PROCESS_CREATION_FLAGS, u32)>) -> Option<Slowed> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid).ok()?;
         let act = || {
             let mut t = [FILETIME::default(); 4];
             let [a, b, c, d] = &mut t;
             GetProcessTimes(p, a, b, c, d).ok()?;
-            let now = u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime);
-            let (from, to, state) = if born.is_some() { (BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, 0) } else { (NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED) };
-            if born.is_some_and(|b| b != now) || GetPriorityClass(p) != from.0 { return None }
+            let (born, had) = (u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime), PROCESS_CREATION_FLAGS(GetPriorityClass(p)));
+            let (to, state) = choose(born, had)?;
             let eco = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: state, StateMask: state };
             SetPriorityClass(p, to).ok()?;
             let _ = SetProcessInformation(p, ProcessPowerThrottling, (&eco as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of_val(&eco) as u32);
-            Some((pid, now))
+            Some((pid, born, had))
         };
         let out = act();
         let _ = CloseHandle(p);
@@ -479,8 +510,9 @@ pub struct Peak { cpu: f64, gpu: Option<f64>, ram_used: u64, vram_used: Option<f
 impl Peak {
     fn with(self, l: &Load) -> Self {
         let top = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).reduce(f64::max);
-        let seconds = self.seconds + 1.0;
-        Self { seconds, gpu_mean: self.gpu_mean + (l.gpu.unwrap_or(0.0) - self.gpu_mean) / seconds, vram_used: top(self.vram_used, l.vram_used), cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
+        // only the seconds in which the card answered count: a missing reading is not a card at rest
+        let (seconds, gpu_mean) = l.gpu.map_or((self.seconds, self.gpu_mean), |g| (self.seconds + 1.0, self.gpu_mean + (g - self.gpu_mean) / (self.seconds + 1.0)));
+        Self { seconds, gpu_mean, vram_used: top(self.vram_used, l.vram_used), cpu: self.cpu.max(l.cpu), gpu: top(self.gpu, l.gpu), ram_used: self.ram_used.max(l.ram_used), gpu_temp: top(self.gpu_temp, l.gpu_temp) }
     }
 }
 
@@ -683,15 +715,18 @@ mod tests {
     fn a_program_slows_down_and_comes_back() {
         use std::os::windows::process::CommandExt;
         // A build running below normal would otherwise pass that priority to its child.
-        let mut p = std::process::Command::new("ping").creation_flags(NORMAL_PRIORITY_CLASS.0)
-            .args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let class = || unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap(); let c = GetPriorityClass(h); let _ = CloseHandle(h); c };
-        let (pid, born) = slow(p.id(), None).unwrap();
-        assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS.0);
-        assert!(slow(pid, Some(born + 1)).is_none()); // another program with the same id
-        slow(pid, Some(born)).unwrap();
-        assert_eq!(class(), NORMAL_PRIORITY_CLASS.0);
-        let _ = (p.kill(), p.wait());
+        for had in [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS] {
+            let mut p = std::process::Command::new("ping").creation_flags(had.0)
+                .args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let class = || unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap(); let c = GetPriorityClass(h); let _ = CloseHandle(h); c };
+            let one = slow(p.id(), &[]).unwrap();
+            assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+            assert!(wake((one.0, one.1 + 1, one.2)).is_none()); // another program with the same id
+            wake(one).unwrap();
+            assert_eq!(class(), had.0);
+            assert!(slow(p.id(), &[one]).is_none()); // the next look leaves it as it is now
+            let _ = (p.kill(), p.wait());
+        }
         assert!(needed("cs2.exe") && needed("Discord.exe") && needed("steamwebhelper.exe") && !needed("chrome.exe"));
     }
 
@@ -707,8 +742,8 @@ mod tests {
     fn numbers_of_the_sensors() {
         let part = |n: &str, v: f64| (n.to_string(), v);
         assert_eq!(busiest(vec![part("pid_1_luid_a_eng_0", 30.0), part("pid_2_luid_a_eng_0", 25.0), part("pid_1_luid_a_eng_1", 40.0)]), Some(55.0));
-        let p = Peak::default().with(&Load { cpu: 50.0, gpu: Some(90.0), ..Default::default() }).with(&Load { cpu: 20.0, gpu: None, ram_used: 5, ..Default::default() });
-        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp, p.gpu_mean), (50.0, Some(90.0), 5, None, 45.0));
+        let p = Peak::default().with(&Load { cpu: 50.0, gpu: Some(90.0), ..Default::default() }).with(&Load { cpu: 20.0, gpu: None, ram_used: 5, ..Default::default() }).with(&Load { gpu: Some(70.0), ..Default::default() });
+        assert_eq!((p.cpu, p.gpu, p.ram_used, p.gpu_temp, p.gpu_mean, p.seconds), (50.0, Some(90.0), 5, None, 80.0, 2.0));
     }
 
     /// Only reads what this PC says: cargo test real_sensors -- --ignored --nocapture
