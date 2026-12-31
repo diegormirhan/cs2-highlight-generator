@@ -89,6 +89,7 @@ pub struct Settings {
     pub cs2_dir: String,  // empty = auto-detect
     pub clips: crate::clips::Options,
     pub replay: crate::replay::ReplayOptions,
+    pub record: crate::replay::ReplayOptions, // `on` and `minutes` are not used: it goes from Start to Stop
     pub optimize: crate::optimize::OptimizeOptions,
     pub language: String, // "auto" (as Windows) | "en" | "pt"
     pub theme: String, // "auto" (as Windows) | "light" | "dark"
@@ -167,6 +168,7 @@ impl Default for Settings {
             cs2_dir: String::new(),
             clips: Default::default(),
             replay: Default::default(),
+            record: crate::replay::ReplayOptions { key: String::new(), ..Default::default() },
             optimize: Default::default(),
             language: "auto".into(),
             theme: "auto".into(),
@@ -372,7 +374,7 @@ mod tests {
         let older = Settings::parse(r#"{"death_screens": 4, "camera_paths": 1}"#);
         assert_eq!((older.death_screens, older.camera_paths, older.orbits, older.splits, older.bars), (4, 1, 0, 0, false));
         assert_eq!(s.record_size(), (1440, 1080));
-        // a file from before Replay Buffer, and one with only some of its options
+        // a file from before Replay, and one with only some of its options
         assert!(s.replay == Default::default() && !s.replay.on);
         let s = Settings::parse(r#"{"fps": 30, "replay": {"on": true, "minutes": 15}}"#);
         assert_eq!((s.fps, s.replay.on, s.replay.minutes, s.replay.app.as_str()), (30, true, 15, "Discord.exe"));

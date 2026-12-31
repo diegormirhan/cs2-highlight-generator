@@ -18,17 +18,20 @@ const CHIMES: [string, string][] = [["marimba", "Marimba"], ["cristal", tr("Crys
 const keep = (options: [string, string][], value: string) => (options.some((o) => o[0] === value) ? options : [...options, [value, value] as [string, string]]);
 
 /** Takes the next keys pressed as the shortcut. */
-export function ShortcutButton({ value, set }: { value: string; set: (v: string) => void }) {
+/** `optional`: Backspace leaves no shortcut. */
+export function ShortcutButton({ value, set, optional }: { value: string; set: (v: string) => void; optional?: boolean }) {
+  const name = value ? keyName(value) : tr("None", "Nenhum");
   const [listening, setListening] = useState(false);
   return (
-    <Button data-listening={listening || undefined} aria-label={tr(`Shortcut: ${keyName(value)}. Click to change`, `Atalho: ${keyName(value)}. Clique para trocar`)} onClick={() => setListening(true)} onBlur={() => setListening(false)} onKeyDown={(e) => {
+    <Button data-listening={listening || undefined} aria-label={tr(`Shortcut: ${name}. Click to change`, `Atalho: ${name}. Clique para trocar`)} onClick={() => setListening(true)} onBlur={() => setListening(false)} onKeyDown={(e) => {
       if (!listening) return;
       e.preventDefault();
       if (/^(Control|Shift|Alt|Meta)/.test(e.code)) return;
       setListening(false);
       if (e.code === "Escape") return;
+      if (optional && e.code === "Backspace") return set("");
       set([e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.code].filter(Boolean).join("+"));
-    }}>{listening ? tr("Press the key…", "Aperte a tecla…") : keyName(value)}</Button>
+    }}>{listening ? tr("Press the key…", "Aperte a tecla…") : name}</Button>
   );
 }
 
@@ -319,7 +322,7 @@ export function SettingsPage({ settings: s, change, recording, lookForUpdate }: 
   return (
     <div className="page settings-page">
       <header className="page-head"><h1>{tr("Settings", "Ajustes")}</h1></header>
-      <p className="note">{tr("What belongs to one tab is in the Settings button at its top: matches, videos, clips, Replay Buffer and music.", "O que é de uma aba só fica no botão Ajustes no topo dela: partidas, vídeos, clipes, Replay Buffer e músicas.")}</p>
+      <p className="note">{tr("What belongs to one tab is in the Settings button at its top: matches, videos, clips, Replay, Record and music.", "O que é de uma aba só fica no botão Ajustes no topo dela: partidas, vídeos, clipes, Replay, Gravar e músicas.")}</p>
       <Group title={tr("Appearance", "Aparência")}>
         <Row label={tr("Theme", "Tema")} hint={s.theme === "auto" ? tr("Follows the Windows theme", "Segue o tema do Windows") : undefined}>
           <Segmented label={tr("Theme", "Tema")} value={s.theme} set={(theme) => change({ theme })} options={[["auto", tr("Automatic", "Automático")], ["light", tr("Light", "Claro")], ["dark", tr("Dark", "Escuro")]]} />

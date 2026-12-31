@@ -77,11 +77,15 @@ Automatic clips capture multikills in Competitive and Premier. Press **F8** to s
 
 ### Save the last few minutes
 
-Select an app window in Replay Buffer and choose how far back to keep. Press **F9** to save what just happened, optionally with your microphone.
+Select an app window in Replay and choose how far back to keep. Press **F9** to save what just happened, optionally with your microphone.
 
-[![Replay Buffer with a window selected and previously saved replays](assets/readme/replay.webp)](assets/readme/replay.mp4)
+[![Replay with a window selected and previously saved replays](assets/readme/replay.webp)](assets/readme/replay.mp4)
 
 [Watch the video](assets/readme/replay.mp4)
+
+### Record a window
+
+In **Record**, choose an app window, start, and stop when you are done. The whole recording is saved, with the sound of the app and, if you want, your microphone.
 
 ### Track your progress
 

@@ -6,7 +6,7 @@ Read this before touching the code. `README.md` is the front page for people; th
 
 A free, local Windows app that turns CS2 matches into videos. It reads the demo (`.dem`), chooses the best plays,
 opens CS2 hidden, records, edits to the beat of the music and gives back the video, Shorts, thumbnails and texts for YouTube.
-It also records clips while the person plays, keeps the last minutes of the window of another app (Replay Buffer) and shows the statistics of the account.
+It also records clips while the person plays, keeps the last minutes of the window of another app (Replay), records a window from start to stop (Record) and shows the statistics of the account.
 
 **Tauri 2** (Rust) with **React**, **Motion** and **Radix UI**.
 
@@ -85,7 +85,7 @@ src-tauri/src/         engine
 src-tauri/vendor/      Rust core of demoparser (MIT)
 ```
 
-Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay Buffer tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `coach.rs` (match tips and the Analysis card in Stats), `report.rs` (page of a match), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
+Other modules: `fps.rs` (what holds back the fps of CS2), `clips.rs` and `live.rs` (clips during the game), `replay.rs` (Replay tab), `record.rs` (Record tab), `stats.rs`, `history.rs` and `rating.rs` (Stats tab), `coach.rs` (match tips and the Analysis card in Stats), `report.rs` (page of a match), `accounts.rs` (sign-ins), `youtube.rs` (publishes on YouTube),
 `discord.rs` and `presence.rs` (status), `optimize.rs` (Optimization tab), `update.rs` (update of the app), `audio.rs` (beats of the music).
 
 ## Data of who uses it
@@ -100,7 +100,8 @@ Everything is in `%APPDATA%\CS2HighlightGenerator`, created the first time the a
 | `efeitos_usados.json` | The effects of the last videos and Shorts, for the next one to differ. |
 | `youtube_keys`, `youtube_account` | The keys of the person's project in Google Cloud and the sign-in that publishes on YouTube, encrypted by Windows for this user of this PC. |
 | `clips\`, `app.log` | Clips still to be saved and the log. |
-| `replay\` | The last minutes of the Replay Buffer. Emptied when the app opens and when the buffer is turned off. |
+| `replay\` | The last minutes of the Replay tab. Emptied when the app opens and when the buffer is turned off. |
+| `recording\` | What the Record tab films, until it is saved. Emptied when the app opens. |
 | `capas\` | A small frame of each Short and clip, for the lists. Never put a `<video>` in a list: it opens each whole file and freezes the app. |
 
 `.env` is only for developers (`STEAMID` and `DEMO`, for the tests with real demos, and `CLIENT_ID` and `SECRET_KEY`, for `real_google`). The build creates it from `.env.example`.
@@ -251,12 +252,17 @@ come from Game State Integration, Valve's official feature: the app only writes 
 game's `cfg` folder and does not touch its process. After turning it on, reopen CS2 once. Closing the window
 leaves the app by the clock (to end it, use **Quit** on its icon) or ends it, as set in **Settings > Application**.
 
-**Replay Buffer** (`replay.rs`): while on (off by default, and it stays as left), films the window of the chosen app, Discord at first, whenever it is open and
+**Replay** (`replay.rs`): while on (off by default, and it stays as left), films the window of the chosen app, Discord at first, whenever it is open and
 not minimized; never the screen. The picture is always 16:9, with the window in the middle (`clips::camera`; resized, it starts again to stay there). **Preview** films it apart, in small JPEGs, only while open. The recorder is the one of the clips (`Film` says what changes), with the
 pieces on the disk, and always in H.264: a long replay would take minutes to convert. The sound goes apart, as 10 s files of PCM, because a window that stands still gives no pictures to FFmpeg, which would then hold the sound too;
 the app's sound and the microphone are mixed only when saving. The button or the shortcut (F9) writes the last minutes filmed (1 to 120; the time without the
 window does not count) to `Replays`, inside the videos folder. The name of the file has the app and the length, and it is how the app knows its own;
 none is deleted by itself. Each shortcut is registered alone: never `unregister_all`.
+
+**Record** (`record.rs`, `Record.tsx`): films the window of the chosen app from **Start recording** to **Stop and save**, with no limit of time, and writes it all to `Recordings`, inside the videos folder.
+The filming (`Filming`), the takes, the file and the rows of the settings are the ones of Replay; it has its own app, options and pieces (`recording\`), so both can run at once.
+With the window closed or minimized it waits, and that time is not in the video. The options are the ones of the start. The shortcut starts and stops; there is none at first (`shortcut`), as it is held all the time.
+What could not be saved is kept (`failed`), to save again or discard. Quitting saves first and, if that fails, the app stays open; an update waits for the recording. A crash of the app or of the PC loses it.
 
 **Match report** (`MatchReport.tsx`): `match_report` takes the path of the demo when it is ready, otherwise the date of the match.
 The overview shows the score, duels, weapons and hits. A tip can open the round 3 s before the play.
@@ -307,7 +313,7 @@ Steam does not give an account's own status to another program (`GetFriendRichPr
 **Update** (`update.rs`): when the app opens, it looks for a higher version in the project's GitHub Releases and a notice comes down from the top. It never downloads or installs before the person clicks **Update**
 (the button in Settings > Application brings the same notice). Then it downloads `CS2Highlights-Setup.exe`, checks the SHA-256 and
 installs over the folder it runs from, after video creation, downloads and uploads finish.
-The installer, run with `/SILENT`, covers its wizard with a small window (`[Code]` of `installer.iss`): name, version and progress, in the color, theme and language of `settings.json`. It is in the installer, not in the app, so the version that arrives is the one that draws it. The colors are written again there, and a test keeps them equal to `styles.css`. CS2 can stay open. The project is the `origin` of Git
+The installer, run with `/SILENT`, covers its wizard with a small window (`[Code]` of `installer.iss`): name, version and progress, in the color, theme and language of `settings.json`. It is in the installer, not in the app, so the version that arrives is the one that draws it. The colors are written again there, and a test keeps them equal to `styles.css`. Its bar has round ends, drawn pixel by pixel once and only copied after: drawn at each step, it made the update 10 s longer. To photograph it, read its DC: `PrintWindow` makes it repaint. CS2 can stay open. The project is the `origin` of Git
 at the time of the build (`build.rs`); without `origin`, the app does not look.
 To publish: raise `version` in `src-tauri\Cargo.toml` (the only one that counts), run the build and create a release with the tag `v<version>`, the installer
 from `releases\v<version>` and the text of `notes.txt`. Do not change the name of the installer.
@@ -316,8 +322,8 @@ from `releases\v<version>` and the text of `notes.txt`. Do not change the name o
 The exception is yt-dlp, which only takes a session from a file: **YouTube for yt-dlp** signs in to another account in a private window, so the first one stays as it is, and keeps its cookies in `youtube_cookies.txt`.
 Without it, the session of the YouTube account is lent for each download (`youtube_cookies_conta.txt`). Signing out deletes the file. Never read cookies on the main thread (a command without `async`): the app freezes.
 
-**Changing a folder** (`folders.rs`, `useFolders`), of the videos, songs, clips or replays: after a warning with how many files, all that the app keeps in the old one goes along, and the list of videos and the chosen song follow.
-Only what is of the app: the folders of the matches by their name, clips and replays by theirs, and the MP3, MP4 and credits of the folder of songs. To another disk, each original leaves only after its copy is whole; nothing is written over.
+**Changing a folder** (`folders.rs`, `useFolders`), of the videos, songs, clips, replays or recordings: after a warning with how many files, all that the app keeps in the old one goes along, and the list of videos and the chosen song follow.
+Only what is of the app: the folders of the matches by their name, clips, replays and recordings by theirs, and the MP3, MP4 and credits of the folder of songs. To another disk, each original leaves only after its copy is whole; nothing is written over.
 The main window learns the new folder before the first file moves (event `folders`), as it is the one that writes the settings. Quitting stops the copy, and what did not move stays in the old folder.
 Not while something is recorded or downloaded. Canceling the warning leaves the folder as it was.
 

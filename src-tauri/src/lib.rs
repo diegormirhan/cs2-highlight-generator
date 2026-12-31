@@ -34,6 +34,7 @@ mod plan;
 mod post;
 mod presence;
 mod rating;
+mod record;
 mod replay;
 mod report;
 mod skins;
@@ -99,6 +100,7 @@ fn settings() -> Settings {
 fn save_settings(handle: AppHandle, settings: Settings) -> Res<()> {
     settings.save()?;
     optimize::changed();
+    record::shortcut(&handle, settings.record.key.clone(), log);
     let before = lang::pt();
     lang::set(&settings.language);
     if lang::pt() != before {
@@ -411,6 +413,10 @@ fn play_chime(name: String) {
 fn quit(handle: AppHandle, app: State<App>) {
     app.cancel.store(true, Relaxed);
     handle.state::<youtube::Youtube>().stop();
+    if record::finish(&handle, log).is_err() {
+        let _ = handle.emit("record-kept", ()); // closing would lose it: the page says why it was not saved
+        return show(&handle);
+    }
     for _ in 0..100 {
         if !app.busy.load(Relaxed) {
             break;
@@ -473,7 +479,7 @@ fn files_to_move(settings: Settings) -> usize {
 /// Validate before switching folders. Report any files left behind after the switch.
 #[tauri::command(async)]
 fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings, progress: tauri::ipc::Channel<folders::Progress>) -> Res<Value> {
-    if handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || app.busy.swap(true, Relaxed) {
+    if handle.state::<downloads::Downloads>().working() || handle.state::<youtube::Youtube>().working() || handle.state::<record::Record>().working() || app.busy.swap(true, Relaxed) {
         return Err(tr!("Wait for the recording, the downloads and the upload to finish before changing the folder.", "Espere a gravação, os downloads e o envio terminarem antes de trocar a pasta.").into());
     }
     app.cancel.store(false, Relaxed);
@@ -501,7 +507,7 @@ fn change_folders(handle: AppHandle, app: State<App>, mut settings: Settings, pr
         let _ = w.set_progress_bar(ProgressBarState { status: Some(ProgressBarStatus::None), progress: None });
     }
     app.busy.store(false, Relaxed);
-    for list in ["clips", "replay"] { let _ = handle.emit(list, ()); }
+    for list in ["clips", "replay", "record"] { let _ = handle.emit(list, ()); }
     out
 }
 
@@ -522,7 +528,7 @@ fn replay_state(app: AppHandle, state: State<replay::Replay>, status_only: Optio
     let folder = replay::folder(&Settings::load());
     let _ = app.asset_protocol_scope().allow_directory(&folder, false);
     let status = state.status.lock().unwrap().clone();
-    json!({ "list": replay::list(&folder), "status": status, "folder": folder })
+    json!({ "list": replay::list(&folder, replay::REPLAY), "status": status, "folder": folder })
 }
 
 #[tauri::command(async)]
@@ -560,8 +566,40 @@ fn replay_save(handle: AppHandle) -> Res<PathBuf> {
 
 #[tauri::command(async)]
 fn replay_delete(path: PathBuf) -> Res<()> {
-    if !replay::ours(&replay::folder(&Settings::load()), &path) {
+    if !replay::ours(&replay::folder(&Settings::load()), &path, replay::REPLAY) {
         return Err(tr!("That file is not a replay.", "Esse arquivo não é um replay.").into());
+    }
+    win::recycle(&path)
+}
+
+/// The recordings folder and what is being recorded.
+#[tauri::command(async)]
+fn record_state(app: AppHandle, state: State<record::Record>) -> Value {
+    let folder = replay::recordings(&Settings::load());
+    let _ = app.asset_protocol_scope().allow_directory(&folder, false);
+    json!({ "list": replay::list(&folder, replay::RECORDING), "status": state.status(), "folder": folder })
+}
+
+#[tauri::command(async)]
+fn record_start(handle: AppHandle) -> Res<()> {
+    record::start(&handle, log)
+}
+
+/// Stops and writes the file; also tries again what could not be saved.
+#[tauri::command(async)]
+fn record_stop(handle: AppHandle) -> Res<PathBuf> {
+    record::stop(&handle, log)
+}
+
+#[tauri::command(async)]
+fn record_discard(handle: AppHandle) -> Res<()> {
+    record::discard(&handle)
+}
+
+#[tauri::command(async)]
+fn record_delete(path: PathBuf) -> Res<()> {
+    if !replay::ours(&replay::recordings(&Settings::load()), &path, replay::RECORDING) {
+        return Err(tr!("That file is not a recording.", "Esse arquivo não é uma gravação.").into());
     }
     win::recycle(&path)
 }
@@ -933,6 +971,7 @@ pub fn main() {
         .manage(clips::Clips::default())
         .manage(replay::Replay::default())
         .manage(replay::Preview::default())
+        .manage(record::Record::default())
         .manage(downloads::Downloads::default())
         .manage(youtube::Youtube::default())
         .on_window_event(|window, event| if window.label() == "main" {
@@ -947,6 +986,7 @@ pub fn main() {
             let handle = app.handle().clone();
             overlay::init(&handle);
             replay::run(handle.clone(), log);
+            record::init(&handle, log);
             optimize::run(handle.clone(), log);
             clips::run(handle.clone(), move || handle.state::<App>().busy.load(Relaxed), log);
             Ok(())
@@ -963,7 +1003,7 @@ pub fn main() {
             overlay::overlay_options, overlay::overlay_toggle, overlay::strategy_page,
             nades::nade_maps, nades::nade_list, nades::nade_radars, nades::nade_source, nades::nade_details, nades::nade_cancel,
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
-            cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_restore, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
+            cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_restore, replay_preview, replay_preview_stop, replay_save, replay_delete, record_state, record_start, record_stop, record_discard, record_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,
             zoom, watch_load, fps_facts, clean_ram, clean_temp, bin_size, empty_bin, windows_status, open_windows_page,
             open, accounts, sign_in, sign_out, open_upload, youtube, youtube_keys, youtube_sign_in, youtube_sign_out, publish, stop_publishing, open_published, youtube_studio, youtube_dashboard, youtube_reach, youtube_visit, sync_youtube_uploads, open_music, place_music, close_music, playing_song, tools, install_tools, media_info, downloads, download, drop_download
         ])

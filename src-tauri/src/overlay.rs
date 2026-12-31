@@ -51,7 +51,7 @@ fn register(app: &AppHandle, key: &str) -> Res<()> {
         .to_string()
     };
     let key = key.parse::<Shortcut>().map_err(|_| conflict())?;
-    if [s.clips.key, s.replay.key]
+    if [s.clips.key, s.replay.key, s.record.key]
         .iter()
         .any(|k| k.parse::<Shortcut>().ok() == Some(key))
     {

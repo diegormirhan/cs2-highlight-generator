@@ -1,4 +1,4 @@
-//! Changing a folder in the settings takes along what the app keeps in it: videos, clips, replays and songs. Other files stay.
+//! Changing a folder in the settings takes along what the app keeps in it: videos, clips, replays, recordings and songs. Other files stay.
 use crate::config::{err, Res, Settings};
 use crate::{clips, library, replay, songs};
 use std::fs;
@@ -10,18 +10,19 @@ use std::path::{Path, PathBuf};
 type List = fn(&Path) -> Vec<PathBuf>;
 
 /// The folders of `s`, and what the app keeps in each.
-fn homes(s: &Settings) -> [(PathBuf, List); 4] {
+fn homes(s: &Settings) -> [(PathBuf, List); 5] {
     [
         (PathBuf::from(&s.output_dir), library::matches),
         (clips::folder(s), |d| clips::saved(d).into_iter().map(|c| c.path).collect()),
-        (replay::folder(s), |d| replay::list(d).into_iter().map(|r| r.path).collect()),
+        (replay::folder(s), |d| replay::list(d, replay::REPLAY).into_iter().map(|r| r.path).collect()),
         (PathBuf::from(&s.download_dir), songs::all),
+        (replay::recordings(s), |d| replay::list(d, replay::RECORDING).into_iter().map(|r| r.path).collect()),
     ]
 }
 
 /// The part of the settings that says where things are, for the interface.
 pub fn chosen(s: &Settings) -> serde_json::Value {
-    serde_json::json!({ "output_dir": s.output_dir, "download_dir": s.download_dir, "clips": s.clips, "replay": s.replay })
+    serde_json::json!({ "output_dir": s.output_dir, "download_dir": s.download_dir, "clips": s.clips, "replay": s.replay, "record": s.record })
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -265,13 +266,13 @@ mod tests {
         let (old, mut new) = (of(a.path()), of(b.path()));
         let game = "Videos/2026-12-21_1713_de_mirage";
         for f in [&format!("{game}/meus_highlights.mp4"), &format!("{game}/meu_pov/R01.mp4"), "Videos/mine/holiday.mp4", "Videos/Clips/2026-12-16_19-24-40_Dust2_3K.mp4", "Videos/Clips/notes.txt",
-            "Videos/Replays/Replay_2026-01-02_10-20-30_Discord_5m00s.mp4", "Songs/a.mp3", "Songs/a.txt", "Songs/list.pdf"] {
+            "Videos/Replays/Replay_2026-01-02_10-20-30_Discord_5m00s.mp4", "Videos/Recordings/Recording_2026-01-02_10-20-30_Discord_90m00s.mp4", "Songs/a.mp3", "Songs/a.txt", "Songs/list.pdf"] {
             let f = a.path().join(f);
             fs::create_dir_all(f.parent().unwrap()).unwrap();
             fs::write(&f, if f.ends_with("a.txt") { "NoCopyrightSounds" } else { "x" }).unwrap();
         }
         new.music = a.path().join("Songs").join("a.mp3").to_string_lossy().into();
-        assert_eq!((count(&old, &new), count(&old, &old)), (6, 0));
+        assert_eq!((count(&old, &new), count(&old, &old)), (7, 0));
         assert!(prepare(&old, &Settings { output_dir: a.path().join(game).join("in").to_string_lossy().into(), ..old.clone() }).is_err());
         prepare(&old, &new).unwrap();
         // the videos by themselves: their list is of the test of library.rs
@@ -280,7 +281,8 @@ mod tests {
         assert_eq!(songs::relocate(Path::new(&old.download_dir), Path::new(&new.download_dir), &mut new.music, &mut bad), 2);
         assert_eq!(clips::relocate(homes(&old)[1].1(&clips::folder(&old)), &clips::folder(&new), &mut bad), 1);
         assert_eq!(clips::relocate(homes(&old)[2].1(&replay::folder(&old)), &replay::folder(&new), &mut bad), 1);
-        assert_eq!(bad.done.files, 6);
+        assert_eq!(clips::relocate(homes(&old)[4].1(&replay::recordings(&old)), &replay::recordings(&new), &mut bad), 1);
+        assert_eq!(bad.done.files, 7);
         assert!(bad.problems.is_empty() && b.path().join(game).join("meu_pov/R01.mp4").is_file() && Path::new(&new.music) == b.path().join("Songs").join("a.mp3"), "{:?}", bad.problems);
         assert!(count(&old, &new) == 0 && ["Videos/mine/holiday.mp4", "Videos/Clips/notes.txt", "Songs/list.pdf"].iter().all(|f| a.path().join(f).is_file()));
         // back, where one of the files is there again: it stays as it is, and the other one too

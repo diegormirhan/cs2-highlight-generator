@@ -12,7 +12,7 @@ export const tools = [
   ["notes", tr("Notes", "Notas"), StickyNote],
   ["stats", "Stats", ChartNoAxesColumn],
   ["clips", "Clips", Scissors],
-  ["replay", "Replay Buffer", History],
+  ["replay", "Replay", History],
   ["optimize", tr("Optimization", "Otimização"), Gauge],
 ] as const;
 export type Tool = typeof tools[number][0];

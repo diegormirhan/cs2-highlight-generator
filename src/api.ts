@@ -37,6 +37,8 @@ export type Settings = {
   encoder: string; recorder: "hlae" | "script"; clean_hud: boolean; skins: Record<string, string> | null; crossfade: number;
   normalize_audio: boolean; thumb_palette: string; output_dir: string; download_dir: string; favorites: string[]; hlae_dir: string; ffmpeg: string; cs2_dir: string;
   replay: ReplayOptions;
+  /** `on` and `minutes` are not used: it goes from Start to Stop. */
+  record: ReplayOptions;
   optimize: OptimizeOptions;
   clips: ClipOptions; language: "auto" | "en" | "pt"; theme: "auto" | "light" | "dark"; accent: string; glass: boolean; glass_background: boolean; zoom: number; youtube_privacy: "private" | "unlisted" | "public"; less_motion: boolean; tray: boolean; netcon_port: number; load_timeout: number;
 };
@@ -48,6 +50,7 @@ export type ReplayOptions = { on: boolean; app: string; voice: boolean; minutes:
 export type AppWindow = { exe: string; title: string; minimized: boolean };
 export type Replay = { path: string; app: string; date: number; size: number; seconds: number };
 export type ReplayData = { list: Replay[]; folder: string; status: { state: "" | "off" | "waiting" | "recording" | "paused"; problem: string; saving: boolean; ready: boolean } };
+export type RecordData = { list: Replay[]; folder: string; status: { state: "" | "recording" | "waiting" | "paused" | "saving" | "failed"; app: string; problem: string; seconds: number } };
 /** What happens by itself when CS2 opens. */
 export type OptimizeOptions = { calm_others: boolean; overclock: boolean };
 /** The PC in this second. Null: this PC does not tell it. `peak`: the highest numbers of the last match. */
@@ -177,6 +180,11 @@ export const api = {
   replayPreviewStop: () => invoke<void>("replay_preview_stop"),
   replaySave: () => invoke<string>("replay_save"),
   replayDelete: (path: string) => invoke<void>("replay_delete", { path }),
+  recordState: () => invoke<RecordData>("record_state"),
+  recordStart: () => invoke<void>("record_start"),
+  recordStop: () => invoke<string>("record_stop"),
+  recordDiscard: () => invoke<void>("record_discard"),
+  recordDelete: (path: string) => invoke<void>("record_delete", { path }),
   videos: () => invoke<Entry[]>("videos"),
   saveVideo: (entry: Entry) => invoke<Entry>("save_video", { entry }),
   setPublished: (video: string, on: boolean) => invoke<void>("set_published", { video, on }),

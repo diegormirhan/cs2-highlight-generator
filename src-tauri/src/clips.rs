@@ -818,7 +818,7 @@ fn work(handle: &AppHandle, busy: &dyn Fn() -> bool, log: fn(&str)) {
         let key_now = if wanted.is_some() { o.key.as_str() } else { "" };
         if key != key_now {
             if !key.is_empty() && key_problem.is_empty() {
-                let _ = handle.global_shortcut().unregister(key.as_str()); // only its own: Replay Buffer has another
+                let _ = handle.global_shortcut().unregister(key.as_str()); // only its own: Replay has another
             }
             key = key_now.into();
             key_problem = String::new();

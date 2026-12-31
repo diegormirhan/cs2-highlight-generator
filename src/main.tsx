@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Waypoints, PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Palette, Settings as Gear, Scissors, X } from "lucide-react";
+import { Waypoints, PanelsTopLeft, Bomb, ChartNoAxesColumn, ChartLine, Clapperboard, Download as Get, Film, Gauge, History, Palette, Settings as Gear, Scissors, X, Video } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -20,6 +20,7 @@ import { locale, tr } from "./i18n";
 const Analytics = lazy(() => import("./Analytics").then(m => ({ default: m.Analytics })));
 const Downloads = lazy(() => import("./Downloads").then(m => ({ default: m.Downloads })));
 const Optimize = lazy(() => import("./Optimize").then(m => ({ default: m.Optimize })));
+const Record = lazy(() => import("./Record").then(m => ({ default: m.Record })));
 const Replay = lazy(() => import("./Replay").then(m => ({ default: m.Replay })));
 const Skins = lazy(() => import("./Skins").then(m => ({ default: m.Skins })));
 const OverlaySettings = lazy(() => import('./OverlaySettings'));
@@ -33,13 +34,13 @@ const Match = lazy(() => import("./Match").then(m => ({ default: m.Match })));
 type Offer = { version: string; state?: "downloading" | "waiting" | "installing" | "failed"; percent?: number };
 const OFFER = {
   downloading: tr("Downloading. You can go on using the app.", "Baixando. Você pode continuar usando o app."),
-  waiting: tr("Downloaded. Waiting for video creation, downloads and uploads to finish. CS2 can stay open.", "Baixada. Aguardando a geração de vídeos, downloads e envios terminarem. O CS2 pode ficar aberto."),
+  waiting: tr("Downloaded. Waiting for recordings, video creation, downloads and uploads to finish. CS2 can stay open.", "Baixada. Aguardando gravações, geração de vídeos, downloads e envios terminarem. O CS2 pode ficar aberto."),
   installing: tr("Installing. The app closes and opens again by itself.", "Instalando. O app fecha e abre de novo sozinho."),
   failed: tr("The update did not work. Try again, or download the installer from the project's GitHub page.", "Não deu para atualizar. Tente de novo ou baixe o instalador no GitHub do projeto."),
 };
 
-type View = "strategies" | "overlay" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
-const DEPTH: Record<View, number> = { overlay: 0, strategies: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
+type View = "strategies" | "overlay" | "nades" | "matches" | "match" | "run" | "videos" | "video" | "clips" | "replay" | "record" | "analytics" | "stats" | "skins" | "optimize" | "download" | "settings";
+const DEPTH: Record<View, number> = { overlay: 0, strategies: 0, nades: 0, matches: 0, videos: 0, clips: 0, replay: 0, record: 0, analytics: 0, stats: 0, skins: 0, optimize: 0, download: 0, settings: 0, match: 1, video: 1, run: 2 };
 const win = getCurrentWindow();
 
 /** The colors follow `color-scheme`; the window follows its own theme (the material behind it, the system's dialogs). */
@@ -162,6 +163,7 @@ function App({ first }: { first: Settings }) {
       listen<[number, number]>("progress", ({ payload: [done, total] }) => setRun((r) => r && { ...r, done, total, first: r.first ?? { at: Date.now(), done } })),
       listen<Parameters<typeof finished>[0]>("finished", ({ payload }) => void finished(payload)),
       listen<Upload>("publish", ({ payload }) => { setUpload(payload.state ? payload : null); if (payload.id) refresh().catch(fail); }),
+      listen("record-kept", () => { go("record"); fail(tr("The app stayed open: the recording is not saved yet.", "O app continuou aberto: a gravação ainda não foi salva.")); }),
       listen<Partial<Settings>>("folders", ({ payload }) => change(payload)),
       listen<Omit<Offer, "version">>("update", ({ payload }) => setOffer((o) => o && { ...o, ...payload })),
       win.onCloseRequested((e) => {
@@ -222,7 +224,8 @@ function App({ first }: { first: Settings }) {
           {tab("matches", ["matches", "match"], tr("Matches", "Partidas"), Clapperboard)}
           {tab("videos", ["videos", "video"], tr("Videos", "Vídeos"), Film, entries?.length)}
           {tab("clips", ["clips"], "Clips", Scissors)}
-          {tab("replay", ["replay"], "Replay Buffer", History)}
+          {tab("replay", ["replay"], "Replay", History)}
+          {tab("record", ["record"], tr("Record", "Gravar"), Video)}
           {tab("analytics", ["analytics"], "YouTube", ChartLine)}
           {tab("stats", ["stats"], "Stats", ChartNoAxesColumn)}
           {tab("nades", ["nades"], "Nades", Bomb)}
@@ -276,6 +279,7 @@ function App({ first }: { first: Settings }) {
               {view === "settings" && <SettingsPage settings={settings} change={change} recording={!!run?.active} lookForUpdate={lookForUpdate} />}
               {view === "clips" && <Clips settings={settings} change={change} play={play} />}
               {view === "replay" && <Replay settings={settings} change={change} play={play} />}
+              {view === "record" && <Record settings={settings} change={change} play={play} />}
               {view === "analytics" && <Analytics settings={() => go("settings")} />}
               {view === "overlay" && <OverlaySettings />}
               {view === "strategies" && <Strategies />}

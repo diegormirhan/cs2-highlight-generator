@@ -81,7 +81,7 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     }
     let app = handle.state::<App>();
     let mut told = false;
-    while !reserve_install(&app.busy, handle.state::<downloads::Downloads>().working(), handle.state::<youtube::Youtube>().working()) {
+    while !reserve_install(&app.busy, handle.state::<downloads::Downloads>().working() || handle.state::<crate::record::Record>().working(), handle.state::<youtube::Youtube>().working()) {
         if !std::mem::replace(&mut told, true) {
             say("waiting", 0);
         }
@@ -89,6 +89,10 @@ fn update(handle: &AppHandle, say: &(dyn Fn(&str, u64) + Sync)) -> Res<()> {
     }
     say("installing", 0); // `busy` stays on: nothing new starts
     std::thread::sleep(Duration::from_secs(4)); // to be read, and for what was just typed to be saved
+    if let Err(e) = crate::record::finish(handle, crate::log) {
+        app.busy.store(false, Relaxed);
+        return Err(e);
+    }
     handle.state::<clips::Clips>().finish();
     handle.state::<crate::replay::Preview>().stop();
     handle.state::<crate::replay::Replay>().finish();

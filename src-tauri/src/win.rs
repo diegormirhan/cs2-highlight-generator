@@ -122,7 +122,7 @@ pub fn windows() -> Vec<Window> {
     out
 }
 
-/// A Replay Buffer source may still submit frames while minimized.
+/// A Replay source may still submit frames while minimized.
 pub fn minimized(window: isize) -> bool {
     let w = HWND(window as _);
     unsafe { IsIconic(w).as_bool() && IsWindowVisible(w).as_bool() }
