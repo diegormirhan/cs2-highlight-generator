@@ -9,10 +9,16 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 pub struct Options {
     on: bool,
     key: String,
-    page: String,
     dim: u8,
+    /// Of the panel, in percent of the monitor.
+    #[serde(default = "size")]
+    size: u8,
     #[serde(default)]
     hidden: Vec<String>,
+}
+
+fn size() -> u8 {
+    80
 }
 
 impl Default for Options {
@@ -20,8 +26,8 @@ impl Default for Options {
         Self {
             on: false,
             key: "Alt+KeyG".into(),
-            page: "nades".into(),
             dim: 45,
+            size: size(),
             hidden: Vec::new(),
         }
     }
@@ -31,6 +37,8 @@ impl Default for Options {
 pub struct Overlay {
     options: Mutex<Options>,
     toggle: Mutex<()>,
+    /// What was open when the overlay closed (`kept.ts`). Only in memory: a new run starts with the toolbar alone.
+    place: Mutex<String>,
 }
 
 fn register(app: &AppHandle, key: &str) -> Res<()> {
@@ -107,6 +115,16 @@ pub fn overlay_options(app: AppHandle, next: Option<Options>) -> Res<Options> {
         }
     }
     Ok(current.clone())
+}
+
+#[tauri::command]
+pub fn overlay_place(app: AppHandle, next: Option<String>) -> String {
+    let overlay = app.state::<Overlay>();
+    let mut place = overlay.place.lock().unwrap();
+    if let Some(next) = next {
+        *place = next;
+    }
+    place.clone()
 }
 
 #[tauri::command(async)]
@@ -192,4 +210,15 @@ pub fn strategy_page(app: AppHandle) -> Res<String> {
         *started = true;
     }
     Ok(format!("http://{HOST}/steam.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The file of 6.7.0 has a first page, which is gone, and no size.
+    #[test]
+    fn older_options_stay() {
+        let old = r#"{"on":true,"key":"Ctrl+Tab","page":"nades","dim":30,"hidden":["exec"]}"#;
+        let o: super::Options = serde_json::from_str(old).unwrap();
+        assert_eq!((o.on, o.key.as_str(), o.dim, o.size, o.hidden.len()), (true, "Ctrl+Tab", 30, 80, 1));
+    }
 }

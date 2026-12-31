@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { PanelsTopLeft } from "lucide-react";
 import { Dock, tools, options, toggle, type Options } from "./Dock";
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import { tr } from "./i18n";
-import { Button, Group, Row, Select, Stepper, SwitchRow } from "./ui";
+import { Button, Group, Row, Stepper, SwitchRow } from "./ui";
 import { ShortcutButton } from "./SettingsPage";
 
 export default function OverlaySettings() {
@@ -33,9 +33,15 @@ export default function OverlaySettings() {
       <Group note={tr("The shortcut also works outside CS2. Press it again or use Esc to close.", "O atalho também funciona fora do jogo. Para fechar, repita o atalho ou aperte Esc.")}>
         <SwitchRow label={tr("Enable overlay", "Ativar overlay")} on={s.on} disabled={busy} set={on => update({on})} />
         <Row label={tr("Shortcut", "Atalho")}><ShortcutButton value={s.key} set={key => update({key})} /></Row>
-        <Row label={tr("Open with", "Abrir em")}><Select label={tr("Open with", "Abrir em")} value={s.page} options={[["bar", tr("Toolbar only", "Só a barra")], ...tools.filter(([id]) => !s.hidden.includes(id)).map(([id,name]):[string,string] => [id,name])]} set={page => update({page:page as Options["page"]})} /></Row>
         <Row label={tr("Dim background", "Escurecer fundo")}><Stepper label={tr("Dim background", "Escurecer fundo")} value={s.dim} min={0} max={85} step={5} unit="%" set={dim => update({dim})} /></Row>
+        <Row label={tr("Window size", "Tamanho da janela")} hint={tr("100% takes the whole monitor, down to the toolbar.", "100% ocupa o monitor inteiro, até a barra de ícones.")}><Stepper label={tr("Window size", "Tamanho da janela")} value={s.size} min={50} max={100} step={5} unit="%" set={size => update({size})} /></Row>
       </Group>
+      <div className="ov-example" inert style={{ "--size": s.size, "--w": screen.width, "--h": screen.height } as CSSProperties}>
+        <div className="ov" style={{ backgroundColor: `rgb(4 7 12 / ${s.dim}%)` }}>
+          <div className="ov-panel">{s.size}%</div>
+          <Dock hidden={s.hidden} page="nades" choose={() => {}} close={() => {}} />
+        </div>
+      </div>
       <Group title={tr("Steam overlay","Overlay da Steam")} note={tr("With the app running, open Shift+Tab and paste the local link in the Steam browser. Notes stay in that browser.", "Com o app aberto, aperte Shift+Tab e cole o link local no navegador da Steam. As anotações ficam nesse navegador.")}>
         <Row label={tr("Strategies in fullscreen","Estratégias em tela cheia")} hint={link}>
           <Button onClick={async () => {
@@ -47,14 +53,9 @@ export default function OverlaySettings() {
           }}>{link ? tr("Copy again","Copiar novamente") : tr("Copy local link","Copiar link local")}</Button>
         </Row>
       </Group>
-      <div className="ov-example" style={{boxShadow: `inset 0 0 0 500px rgb(8 10 16 / ${s.dim}%)`}}>
-        <Dock hidden={s.hidden} page={s.page} choose={page => update({page})} close={() => update({page:"bar"})} />
-      </div>
-      <p className="note">{tr("Choose an icon to set the first panel.", "Clique em um ícone para escolher o painel inicial.")}</p>
       <Group title={tr("Toolbar icons", "Ícones da barra")}>
         {tools.map(([id, name]) => <SwitchRow key={id} label={name} on={!s.hidden.includes(id)} disabled={busy}
-          set={show => update({ hidden: show ? s.hidden.filter(t => t !== id) : [...s.hidden, id],
-            page: !show && s.page === id ? "bar" : s.page })} />)}
+          set={show => update({ hidden: show ? s.hidden.filter(t => t !== id) : [...s.hidden, id] })} />)}
       </Group>
     </>}
   </div>;

@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { type CSSProperties, lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { X } from "lucide-react";
 import { keyName, type Settings } from "./api";
 import { tr } from "./i18n";
+import { leave, restore, useKept } from "./kept";
 import { Notify } from "./ui";
 import "./styles.css";
 import { Dock, options, toggle, tools, type Options, type Tool } from "./Dock";
@@ -33,13 +34,18 @@ function SettingsPanel({ page }: { page: "clips" | "replay" | "optimize" }) {
 }
 
 function Overlay({ initial }: { initial: Options }) {
-  const [page, set] = useState(initial.page !== "bar" && initial.hidden.includes(initial.page) ? "bar" : initial.page);
+  const [last, set] = useKept<Tool | "bar">("page", "bar");
+  const page = last !== "bar" && initial.hidden.includes(last) ? "bar" : last;
+  const go = (next: Tool | "bar") => { leave(); set(next); };
   const [message, say] = useState("");
   const close = () => toggle().catch(e => say(String(e)));
-  const choose = (id: Tool) => { say(""); set(page === id ? "bar" : id); };
+  const choose = (id: Tool) => { say(""); go(page === id ? "bar" : id); };
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !e.repeat) void close();
+      if (e.key === "Escape" && !e.defaultPrevented && !e.repeat) {
+        e.preventDefault(); // or the search box empties itself on the way out
+        void close();
+      }
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
@@ -47,10 +53,10 @@ function Overlay({ initial }: { initial: Options }) {
   const nades = ["maps","nades","favorites","exec"].includes(page);
   const panel = page === "notes" ? "" : page === "clips" || page === "replay" ? " ov-wide ov-recorder" : " ov-wide";
   return <Notify.Provider value={n => say(typeof n === "string" ? n : n.text)}>
-    <main className="ov" style={{backgroundColor:`rgb(4 7 12 / ${initial.dim}%)`}} onClick={e => { if (e.target === e.currentTarget) void close(); }}>
+    <main className="ov" style={{backgroundColor:`rgb(4 7 12 / ${initial.dim}%)`, "--size":initial.size} as CSSProperties} onClick={e => { if (e.target === e.currentTarget) void close(); }}>
       {page !== "bar" && <section className={"ov-panel" + panel}>
         <header><h2>{tools.find(([id]) => id === page)?.[1]}</h2><small>{keyName(initial.key)}</small>
-          <button aria-label={tr("Close panel","Fechar painel")} onClick={() => set("bar")}><X size={17} /></button>
+          <button aria-label={tr("Close panel","Fechar painel")} onClick={() => go("bar")}><X size={17} /></button>
         </header>
         {page === "notes" && <textarea autoFocus spellCheck={false} aria-label={tr("Notes","Notas")} placeholder={tr("Write a note…", "Escreva uma nota…")} defaultValue={localStorage.getItem("ov-notes") ?? ""} maxLength={8000} onChange={e => localStorage.setItem("ov-notes", e.target.value)} />}
         <Suspense fallback={loading}>
@@ -68,5 +74,5 @@ function Overlay({ initial }: { initial: Options }) {
 
 document.documentElement.style.colorScheme = "dark";
 const root = createRoot(document.getElementById("root")!);
-options().then(initial => root.render(<Overlay initial={initial} />),
+Promise.all([options(), restore()]).then(([initial]) => root.render(<Overlay initial={initial} />),
   e => root.render(<button className="ov-note" onClick={() => void toggle()}>{String(e)} ×</button>));

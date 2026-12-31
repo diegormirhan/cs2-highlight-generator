@@ -40,7 +40,7 @@
 .tac-filters > .btn { margin-left:auto; }
 .tac-filters .segmented { min-width:106px; }
 .tac-grid aside { max-height:65vh; overflow:auto; padding-right:3px; scrollbar-width:thin; scrollbar-color:var(--text-2) transparent; }
-.ov-wide .tac-grid aside { max-height:max(152px,calc(100vh - 246px)); }
+.ov-wide .tac-grid aside { max-height:max(152px,calc(100cqh - 150px)); }
 @container (max-width:800px) {
   .tac-filters { font-size:12px; gap:4px; margin-bottom:8px; }
   .tac-filters > button[aria-pressed] { padding:6px 8px; }
@@ -61,8 +61,8 @@
 .tac-execution li + li { margin-top:.48em; }
 .tac-execution li::marker { color:var(--accent-text); }
 .ov-wide .tac-execution { font-size:clamp(18px,1.7cqw,30px); }
-.ov-wide .tac-maps button { height:clamp(42px,10vh,108px); }
-.ov-wide .tac-choice { font-size:clamp(13px,1.1cqw,20px); padding:clamp(7px,1.1vh,16px); }
+.ov-wide .tac-maps button { height:clamp(42px,10cqh,108px); }
+.ov-wide .tac-choice { font-size:clamp(13px,1.1cqw,20px); padding:clamp(7px,1.1cqh,16px); }
 .ov-wide .tac-choice small { font-size:.83em; }
 @container (max-width:565px) {
   .ov-wide .tac-grid { grid-template-columns:minmax(0,1fr); }

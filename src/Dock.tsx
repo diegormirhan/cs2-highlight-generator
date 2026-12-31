@@ -16,7 +16,7 @@ export const tools = [
   ["optimize", tr("Optimization", "Otimização"), Gauge],
 ] as const;
 export type Tool = typeof tools[number][0];
-export type Options = { on: boolean; key: string; page: Tool | "bar"; hidden: Tool[]; dim: number };
+export type Options = { on: boolean; key: string; hidden: Tool[]; dim: number; size: number };
 export const options = (next?: Options) => invoke<Options>("overlay_options", { next: next ?? null });
 export const toggle = () => invoke<void>("overlay_toggle");
 

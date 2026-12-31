@@ -397,7 +397,7 @@ Use simulated requests and dates crossing midnight for tests. Never publish a te
 
 ### Overlay
 
-The opt-in Alt+G shortcut creates a separate Tauri window on the cursor monitor. Closing the panel with Esc destroys the window. The overlay loads controls on demand and shares the main settings writer via BroadcastChannel. Keep the clip library and saved replays out of this window. The replay preview captures only the selected app and offers to restore it if minimized.
+The opt-in Alt+G shortcut creates a separate Tauri window on the cursor monitor. Closing the panel with Esc destroys the window. It opens again where it was (`kept.ts`: the page and, in Nades, the map, filters and lineup), which the engine keeps in memory only: the first time after the app starts, just the toolbar shows. The size of the panel (`size`, 50 to 100) is a percent of the monitor; what is inside follows the panel by container queries, never by the size of the window (`vw`, `@media`), and the preview in the settings uses the same CSS. The overlay loads controls on demand and shares the main settings writer via BroadcastChannel. Keep the clip library and saved replays out of this window. The replay preview captures only the selected app and offers to restore it if minimized.
 The title renderer in `clutch/violet.rs` uses the weapon mask and vector outlines. Keep the corresponding animated previews in `src/titles` in sync when changing a style.
 
 ### Nades

@@ -1,8 +1,12 @@
-.ov-example { display:grid; grid-template-columns:minmax(0,1fr); place-items:end center; padding:0 10px 22px; height:222px; margin-block:22px 30px; background:center/cover url("./maps/mirage.webp"); border-radius:20px; }
+/* The monitor of the person, small: --w and --h are its size, and `zoom` draws the overlay at that size. */
+.ov-example { --k:calc(340/var(--h)); width:min(100%,calc(var(--w)*var(--k)*1px)); aspect-ratio:var(--w)/var(--h); margin:22px auto 30px; overflow:hidden; background:center/cover url("./maps/mirage.webp"); border-radius:14px; }
+.ov-example .ov { zoom:var(--k); }
+.ov-example .ov-panel { align-items:center; justify-content:center; color:white; font-size:110px; font-weight:600; }
 .ov-error { color:var(--red); padding-bottom:16px; }
-.ov { height:100%; display:grid; place-items:center; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; padding:clamp(8px,2.5vh,30px) clamp(8px,3vw,60px); gap:clamp(6px,1.8vh,24px); }
-.ov-dock { color-scheme:dark; display:flex; align-items:center; justify-content:center; gap:clamp(1px,.5vw,7px); padding:6px; background:#171b22; box-shadow:inset 0 0 0 1px #ffffff27,0 8px 22px #0004; border-radius:20px; max-width:100%; grid-row:2; }
-.ov-dock button { position:relative; display:grid; place-items:center; border-radius:14px; color:#cbd3dc; cursor:pointer; width:clamp(32px,7vw,53px); aspect-ratio:1; }
+/* The sizes come from the containers, not from the window: the panel is as large as the person chose, and the preview in the settings is small. */
+.ov { height:100%; container:screen/size; display:grid; place-items:center; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; padding:calc((100 - var(--size))*.4px) 0 14px; gap:14px; }
+.ov-dock { color-scheme:dark; display:flex; align-items:center; justify-content:center; gap:clamp(1px,.5cqw,7px); padding:6px; background:#171b22; box-shadow:inset 0 0 0 1px #ffffff27,0 8px 22px #0004; border-radius:20px; max-width:100%; grid-row:2; }
+.ov-dock button { position:relative; display:grid; place-items:center; border-radius:14px; color:#cbd3dc; cursor:pointer; width:clamp(32px,7cqw,53px); aspect-ratio:1; }
 .ov-dock button:last-child { margin-left:8px; background:#ffffff0d; }
 .ov-dock svg { width:45%; height:45%; stroke-width:1.8; }
 .ov-dock button:is(:hover,:focus-visible) { background:#ffffff1f; color:white; }
@@ -10,7 +14,7 @@
 .ov-dock button:last-child:hover { background:#943737; }
 .ov-dock button span { display:none; position:absolute; bottom:calc(100% + 12px); white-space:nowrap; color:white; font-weight:600; font-size:13px; background:#161b20; padding:5px 11px; border:1px solid #ffffff24; border-radius:10px; }
 .ov-dock button:is(:hover,:focus-visible) span { display:block; }
-.ov-panel { grid-row:1; width:80%; height:100%; min-height:0; display:flex; flex-direction:column; overflow:auto; padding:16px; background:#171c23; box-shadow:inset 0 0 0 1px #ffffff21,0 12px 38px #0004; border-radius:20px; }
+.ov-panel { grid-row:1; container-type:size; width:calc(var(--size)*1cqw); height:calc(var(--size)*1cqh); max-height:100%; display:flex; flex-direction:column; overflow:auto; padding:16px; background:#171c23; box-shadow:inset 0 0 0 1px #ffffff21,0 12px 38px #0004; border-radius:20px; }
 .ov-panel > header { display:flex; align-items:center; gap:14px; padding-bottom:12px; }
 .ov-panel > header h2 { margin-right:auto; font-size:17px; }
 .ov-panel > header button { display:grid; place-items:center; width:30px; height:30px; background:var(--fill); border-radius:50%; }
@@ -26,7 +30,7 @@
 .ov-recorder .row { align-content:center; }
 .ov-recorder .row .toggles { flex-wrap:wrap; }
 .ov-recorder .note { padding-bottom:6px; }
-@media (max-width:1150px) {
+@container (max-width:890px) {
   .ov-recorder .rows { grid-template-columns:minmax(0,1fr); }
   .ov-recorder .row:nth-child(2)::before { display:block; }
 }
@@ -47,25 +51,37 @@
 .ov-wide .nade-maps { grid-template-columns:repeat(auto-fill,minmax(min(160px,100%),1fr)); }
 .ov-wide .back { margin-bottom:6px; }
 .ov-note { position:fixed; max-width:85vw; bottom:100px; background:#242931; padding:12px; border-radius:14px; }
-@media (max-width:850px), (max-height:660px) {
-  .ov { padding:8px; gap:8px; }
+@container screen (max-width:850px) or (max-height:660px) {
   .ov-panel { padding:10px; border-radius:14px; }
+  .ov-dock button { width:clamp(28px,8cqw,40px); }
+}
+@container (max-width:650px) or (max-height:560px) {
   .ov-panel > header { padding-bottom:5px; }
   .ov-wide .nade-layout:not(.playing) { grid-template-columns:minmax(0,1fr) minmax(200px,35%); }
   .ov-wide .nade-layout.playing { display:block; overflow:auto; }
   .ov-wide .playing .nade-map { display:none; }
-  .ov-wide .nade-screen { margin:auto; max-width:calc((100vh - 250px)*16/9); }
+  .ov-wide .nade-screen { margin:auto; max-width:calc((100cqh - 155px)*16/9); }
   .ov-wide .nade-kinds button { font-size:12px; padding-inline:7px; gap:4px; }
   .ov-wide .nade-filters { flex:none; }
-  .ov-dock button { width:clamp(28px,8vw,40px); }
 }
-@media (max-width:760px), (orientation:portrait) {
+@container (max-width:580px) or (orientation:portrait) {
   .ov-wide .nade-layout:not(.playing) { flex:none; grid-template:auto auto / minmax(0,1fr); }
-  .ov-wide .nade-map { height:min(60vw,42vh); }
+  .ov-wide .nade-map { height:min(75cqw,48cqh); }
   .ov-wide .nade-panel { overflow:visible; }
   .ov-wide .nade-layout.playing { padding-bottom:0; }
 }
-@media (max-height:510px) {
+@container (max-height:415px) {
   .ov-wide .nades:has(.playing) > :is(.page-head,.nade-filters,.back) { display:none; }
-  .ov-wide .nade-screen { max-width:calc((100vh - 165px)*16/9); }
+  .ov-wide .nade-screen { max-width:calc((100cqh - 70px)*16/9); }
+}
+@container (max-width:1000px) {
+  .ov-panel .stats { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .ov-panel .pair { grid-template-columns:minmax(0,1fr); gap:0; }
+}
+@container (max-width:620px) {
+  .ov-panel .trio { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ov-panel .trio > :nth-child(2) { grid-column:1/-1; order:-1; }
+  .ov-panel .stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ov-panel .stat-block > header { flex-wrap:wrap; }
+  .ov-panel :is(.panel,.stat-block:has(> table)) { overflow-x:auto; }
 }
