@@ -306,7 +306,8 @@ Steam does not give an account's own status to another program (`GetFriendRichPr
 
 **Update** (`update.rs`): when the app opens, it looks for a higher version in the project's GitHub Releases and a notice comes down from the top. It never downloads or installs before the person clicks **Update**
 (the button in Settings > Application brings the same notice). Then it downloads `CS2Highlights-Setup.exe`, checks the SHA-256 and
-installs over the folder it runs from, after video creation, downloads and uploads finish. CS2 can stay open. The project is the `origin` of Git
+installs over the folder it runs from, after video creation, downloads and uploads finish.
+The installer, run with `/SILENT`, covers its wizard with a small window (`[Code]` of `installer.iss`): name, version and progress, in the color, theme and language of `settings.json`. It is in the installer, not in the app, so the version that arrives is the one that draws it. The colors are written again there, and a test keeps them equal to `styles.css`. CS2 can stay open. The project is the `origin` of Git
 at the time of the build (`build.rs`); without `origin`, the app does not look.
 To publish: raise `version` in `src-tauri\Cargo.toml` (the only one that counts), run the build and create a release with the tag `v<version>`, the installer
 from `releases\v<version>` and the text of `notes.txt`. Do not change the name of the installer.

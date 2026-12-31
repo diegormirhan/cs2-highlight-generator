@@ -133,6 +133,21 @@ mod tests {
         assert!(!reserve_install(&busy, false, false));
     }
 
+    /// The window of the installer has the colors of the app written again: they have to be the same.
+    #[test]
+    fn the_installer_has_the_colors_of_the_app() {
+        let (css, iss) = (include_str!("../../src/styles.css"), include_str!("../../scripts/installer.iss"));
+        let color = |line: &str, name: &str| line.split_once(&format!("{name}: #")).unwrap().1[..6].to_string();
+        let accents: Vec<_> = css.lines().filter_map(|l| Some((l.strip_prefix("html[data-accent=")?.split_once(']')?.0, l))).collect();
+        assert_eq!(accents.len(), 7); // and orange, which is not one of these
+        for (name, line) in accents {
+            let same = format!("'{name}': begin OnLight := '{}'; OnDark := '{}'; end;", color(line, "--on-light"), color(line, "--on-dark"));
+            assert!(iss.contains(&same), "{same}");
+        }
+        assert!(css.contains("--accent: light-dark(#ff9500, #ff9f0a)") && iss.contains("OnLight := 'ff9500'; OnDark := 'ff9f0a'; Tint := 0;"));
+        assert!(css.contains("--solid: light-dark(#f2f2f5, #1c1c1f)") && iss.contains("Rgb('f2f2f5')") && iss.contains("Rgb('1c1c1f')"));
+    }
+
     #[test]
     fn only_a_higher_version_is_newer() {
         assert!(newer("v2.10.0", "2.9.1") && newer("3.0.0", "2.9.9") && newer("v2.1.1", "2.1.0"));
