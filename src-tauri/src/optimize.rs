@@ -88,6 +88,7 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             if now != was && now != 0 {
                 peak = None;
                 cams::forget();
+                crate::overlay::warm(&handle);
             }
             if CHANGED.swap(false, Relaxed) | (now != was) {
                 let o = if now == 0 { OptimizeOptions::default() } else { Settings::load().optimize };
@@ -111,7 +112,7 @@ pub fn run(handle: AppHandle, log: fn(&str)) {
             let shown = handle.get_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
             if std::mem::replace(&mut seen, shown) != shown { rest(&handle, !shown) }
             let main = MAIN_WATCHED.load(Relaxed) && (shown || now != 0);
-            let overlay = OVERLAY_WATCHED.load(Relaxed);
+            let overlay = OVERLAY_WATCHED.load(Relaxed) && crate::overlay::showing(&handle);
             if now == 0 && !main && !overlay {
                 // Drop PDH counters and timing history. Reuse the driver session on the next visit.
                 if let Some(old) = sensors.take() { idle_card = old.card; }

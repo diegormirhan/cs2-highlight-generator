@@ -1,8 +1,10 @@
-//! Independent, short-lived WebView. No game hooks, screen capture or polling.
+//! Independent WebView. No game hooks, screen capture or polling.
+//! Closing only hides its window: the page stays as it was, already drawn in the memory of the graphics card, and opening
+//! again shows it at once. Hidden, the page stops what moves (`watchShown`) and costs the processor nothing.
 use crate::config::{app_dir, err, write_atomic, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -37,8 +39,6 @@ impl Default for Options {
 pub struct Overlay {
     options: Mutex<Options>,
     toggle: Mutex<()>,
-    /// What was open when the overlay closed (`kept.ts`). Only in memory: a new run starts with the toolbar alone.
-    place: Mutex<String>,
 }
 
 fn register(app: &AppHandle, key: &str) -> Res<()> {
@@ -109,41 +109,38 @@ pub fn overlay_options(app: AppHandle, next: Option<Options>) -> Res<Options> {
         }
         *current = next;
         if !current.on {
-            if let Some(win) = app.get_webview_window("overlay") {
-                let _ = win.destroy();
-            }
+            forget(&app);
         }
+        let _ = app.emit_to("overlay", "overlay-options", &*current); // the page is not loaded again when it opens
     }
     Ok(current.clone())
 }
 
-#[tauri::command]
-pub fn overlay_place(app: AppHandle, next: Option<String>) -> String {
-    let overlay = app.state::<Overlay>();
-    let mut place = overlay.place.lock().unwrap();
-    if let Some(next) = next {
-        *place = next;
+/// The next time it opens is from the start, as after the language changed.
+pub fn forget(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.destroy();
     }
-    place.clone()
 }
 
-#[tauri::command(async)]
-pub fn overlay_toggle(app: AppHandle) -> Res<()> {
+pub fn showing(app: &AppHandle) -> bool {
+    app.get_webview_window("overlay").is_some_and(|w| w.is_visible().unwrap_or(false))
+}
+
+/// CS2 opened: leaves the window ready, hidden, for the first time to be as fast as the others.
+pub fn warm(app: &AppHandle) {
     let state = app.state::<Overlay>();
     let _guard = state.toggle.lock().unwrap();
-    if let Some(win) = app.get_webview_window("overlay") {
-        return win.destroy().map_err(err);
+    if state.options.lock().unwrap().on && app.get_webview_window("overlay").is_none() {
+        if let Err(e) = build(app) {
+            crate::log(&format!("Overlay: {e}"));
+        }
     }
-    if !state.options.lock().unwrap().on {
-        return Ok(());
-    }
-    let monitor = app.cursor_position().ok()
-        .and_then(|pos| app.monitor_from_point(pos.x, pos.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .ok_or("No monitor")?;
-    let win = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
+}
+
+fn build(app: &AppHandle) -> Res<WebviewWindow> {
+    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("CS2 Highlights • Overlay")
-        .inner_size(monitor.size().width as f64 / monitor.scale_factor(), monitor.size().height as f64 / monitor.scale_factor())
         .decorations(false)
         .shadow(false)
         .skip_taskbar(true)
@@ -153,12 +150,59 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
         .visible(false)
         .build()
         .map_err(err)?;
-    win.on_window_event(|event| {
+    let handle = app.clone();
+    win.on_window_event(move |event| match event {
         // Destroying the WebView may skip React cleanup.
-        if matches!(event, tauri::WindowEvent::Destroyed) {
-            crate::optimize::watch("overlay", false);
+        tauri::WindowEvent::Destroyed => crate::optimize::watch("overlay", false),
+        tauri::WindowEvent::CloseRequested { api, .. } => { // Alt+F4
+            api.prevent_close();
+            let _ = hide(&handle);
+        }
+        _ => (),
+    });
+    // The page lives for hours: if it crashes, the next time opens a new one.
+    let handle = app.clone();
+    let _ = win.with_webview(move |w| {
+        use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
+        let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(args) = args { unsafe { args.ProcessFailedKind(&mut kind)? } }
+            if [COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED].contains(&kind) {
+                crate::log("Overlay: its page stopped and will be loaded again.");
+                forget(&handle);
+            }
+            Ok(())
+        }));
+        if let Ok(page) = unsafe { w.controller().CoreWebView2() } {
+            let _ = unsafe { page.add_ProcessFailed(&failed, &mut 0) };
         }
     });
+    Ok(win)
+}
+
+fn hide(app: &AppHandle) -> Res<()> {
+    let _ = app.emit_to("overlay", "window-shown", false);
+    app.get_webview_window("overlay").map_or(Ok(()), |w| w.hide()).map_err(err)
+}
+
+#[tauri::command(async)]
+pub fn overlay_toggle(app: AppHandle) -> Res<()> {
+    let state = app.state::<Overlay>();
+    let _guard = state.toggle.lock().unwrap();
+    if showing(&app) {
+        return hide(&app);
+    }
+    if !state.options.lock().unwrap().on {
+        return Ok(());
+    }
+    let monitor = app.cursor_position().ok()
+        .and_then(|pos| app.monitor_from_point(pos.x, pos.y).ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .ok_or("No monitor")?;
+    let win = match app.get_webview_window("overlay") {
+        Some(win) => win,
+        None => build(&app)?,
+    };
     let place = || -> tauri::Result<()> {
         win.set_position(*monitor.position())?;
         win.set_size(*monitor.size())?;
@@ -169,6 +213,7 @@ pub fn overlay_toggle(app: AppHandle) -> Res<()> {
         let _ = win.destroy();
         return Err(err(e));
     }
+    let _ = app.emit_to("overlay", "window-shown", true);
     Ok(())
 }
 

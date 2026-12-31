@@ -2,7 +2,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { Eye, EyeOff, FolderOpen, Play, Power, Save, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, keyName, type AppWindow, type Entry, mmss, type Replay as File, type ReplayData, type ReplayOptions, type Settings, when } from "./api";
+import { api, keyName, type AppWindow, type Entry, mmss, type Replay as File, type ReplayData, type ReplayOptions, type Settings, watchShown, when } from "./api";
 import { Cover, type PlayFn } from "./Player";
 import { ShortcutButton, useFolders } from "./SettingsPage";
 import { Button, Group, Options, PathRow, Row, Segmented, Select, Slider, Stepper, useNotify, useTry } from "./ui";
@@ -61,6 +61,8 @@ function Preview({ exe, minimized }: { exe: string; minimized: boolean }) {
 export function Replay({ settings, change, play }: { settings: Settings; change: (s: Partial<Settings>) => void; play?: PlayFn }) {
   const [data, setData] = useState<ReplayData | null>(null);
   const [preview, setPreview] = useState(false);
+  const [shown, see] = useState(true);
+  useEffect(() => watchShown(see), []);
   const [windows, setWindows] = useState<AppWindow[]>([]);
   const attempt = useTry(), notify = useNotify();
   const o = settings.replay;
@@ -152,7 +154,7 @@ export function Replay({ settings, change, play }: { settings: Settings; change:
 
       {preview && (
         <section id="replay-preview" className="group replay-preview" aria-label={tr(`Preview of ${app}`, `Prévia de ${app}`)}>
-          <Preview key={chosen} exe={chosen} minimized={!!apps.get(chosen.toLowerCase())?.minimized} />
+          {shown && <Preview key={chosen} exe={chosen} minimized={!!apps.get(chosen.toLowerCase())?.minimized} />}
         </section>
       )}
 

@@ -103,6 +103,7 @@ fn save_settings(handle: AppHandle, settings: Settings) -> Res<()> {
     lang::set(&settings.language);
     if lang::pt() != before {
         handle.state::<App>().skins.forget();
+        overlay::forget(&handle);
         if let Some(tray) = handle.tray_by_id("main") {
             tray.set_menu(Some(tray_menu(&handle).map_err(err)?)).map_err(err)?;
         }
@@ -959,7 +960,7 @@ pub fn main() {
             });
         })
         .invoke_handler(tauri::generate_handler![
-            overlay::overlay_options, overlay::overlay_place, overlay::overlay_toggle, overlay::strategy_page,
+            overlay::overlay_options, overlay::overlay_toggle, overlay::strategy_page,
             nades::nade_maps, nades::nade_list, nades::nade_radars, nades::nade_source, nades::nade_details, nades::nade_cancel,
             settings, save_settings, language, demos, refresh_matches, download_demo, open_demo, find_by_code, summary, players, analyze, preview, start, skins,
             cancel, quit, check_update, install_update, stats, add_stats, match_report, coach, refresh_history, play_chime, clips, files_to_move, change_folders, delete_clip, replay_state, replay_windows, replay_restore, replay_preview, replay_preview_stop, replay_save, replay_delete, videos, save_video, set_published, set_hidden, delete_video, make_shorts, short_rounds, texts, thumb_source, save_thumbs, cover, image, glass, reveal,

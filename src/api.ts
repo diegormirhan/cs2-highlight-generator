@@ -3,13 +3,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { locale, tr } from "./i18n";
 
 // WebView2 can keep reporting document.hidden = false after Windows minimizes
-// the host. Use the native visibility changes already sampled by optimize.rs.
+// the host. Use the native visibility changes already sampled by optimize.rs, and the ones of overlay.rs.
 export function watchShown(change: (shown: boolean) => void) {
   const win = getCurrentWindow();
-  if (win.label !== "main") {
-    change(true);
-    return () => {};
-  }
   let closed = false, received = false;
   const on = win.listen<boolean>("window-shown", ({ payload }) => {
     received = true;

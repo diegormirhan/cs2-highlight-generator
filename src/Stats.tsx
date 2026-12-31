@@ -2,7 +2,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowDownToLine, ClockArrowRight, RefreshCw, X } from "lucide-react";
-import { api, type Career, type MatchStats, type Past, type WeaponStats } from "./api";
+import { api, type Career, type MatchStats, type Past, watchShown, type WeaponStats } from "./api";
 import { Bubbles, Columns, Evolution, Meter, Num, Ring, Spark } from "./charts";
 import { Coach } from "./Coach";
 import { MapTile } from "./Matches";
@@ -333,7 +333,13 @@ export function Stats({ matches }: { matches?: () => void }) {
   useEffect(() => {
     here.current = true;
     load().catch((e) => { setProblem(String(e)); setKnown((k) => k ?? { career: null, premier: null, history: [], recent: [], matches: [], missing: [] }); setWork(""); });
-    return () => { here.current = false; };
+    // What came while nobody was looking: the numbers on the page stay until the new ones are here.
+    let first = true;
+    const stop = watchShown((shown) => {
+      if (shown && !first) void load().catch(() => {});
+      first = false;
+    });
+    return () => { here.current = false; stop(); };
   }, []);
 
   const download = () => attempt(async () => {

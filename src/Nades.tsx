@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { Bomb, Check, ChevronLeft, Cloud, Copy, ExternalLink, Flame, Layers, Minus, Plus, type LucideIcon, RefreshCw, Search, Star, Zap } from "lucide-react";
 import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { locale, tr } from "./i18n";
-import { useKept } from "./kept";
 import { MapTile } from "./Matches";
 import { Button, Segmented, Select, useTry } from "./ui";
 import "./Nades.css";
@@ -84,7 +83,7 @@ function Player({ nade, compact }: { nade: Nade; compact: boolean }) {
     {external(nade) ? <div className="nade-screen">
       {video ? <iframe key={source} title={nade.name} allowFullScreen allow="autoplay; encrypted-media; picture-in-picture"
         referrerPolicy="strict-origin-when-cross-origin"
-        src={`https://www.youtube.com/embed/${video.id}?autoplay=1&mute=1&playsinline=1&start=${video.start}${video.end ? "&end=" + video.end : ""}`} />
+        src={`https://www.youtube.com/embed/${video.id}?enablejsapi=1&autoplay=1&mute=1&playsinline=1&start=${video.start}${video.end ? "&end=" + video.end : ""}`} />
         : <span role="status">{clip === undefined ? tr("Loading video…", "Carregando vídeo…") : tr("Video unavailable", "Vídeo indisponível")}</span>}
     </div> : <div className="nade-screen">
       {error ? <div role="alert"><p>{error}</p><Button onClick={() => { setError(""); setSource(0); }}>{tr("Try again", "Tentar de novo")}</Button></div>
@@ -229,14 +228,13 @@ function MapPage({ map, back, mode }: { map: string; back: () => void; mode?: st
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
   const [count, again] = useState(0);
-  const [query, setQuery] = useKept("query", "");
-  const [side, setSide] = useKept("side", "all");
-  const [kind, setKind] = useKept("kind", mode === "exec" ? "combination" : "all");
-  const [onlyStars, setOnlyStars] = useKept("stars", mode === "favorites");
+  const [query, setQuery] = useState("");
+  const [side, setSide] = useState("all");
+  const [kind, setKind] = useState(mode === "exec" ? "combination" : "all");
+  const [onlyStars, setOnlyStars] = useState(mode === "favorites");
   const [stars, setStars] = useState(() => new Set<string>(JSON.parse(localStorage.getItem(favoriteKey) ?? "[]")));
   const [open, setOpen] = useState<Spot>();
   const [picked, pick] = useState<Nade>();
-  const [last, keep] = useKept("nade", "");
   const [over, see] = useState("");
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -274,13 +272,7 @@ function MapPage({ map, back, mode }: { map: string; back: () => void; mode?: st
   const rows = useMemo(() => some.filter((n) => kind === "all" || n.kind === kind), [some, kind]);
   const all = useMemo(() => spots(rows), [rows]);
   // A filter may take away what was open; a refresh brings the same ones as new objects.
-  // The first list brings back the lineup the overlay was closed on.
-  useEffect(() => {
-    const n = rows.find((x) => x.id === (picked?.id ?? last));
-    setOpen((o) => all.find((s) => o ? s.nades.some((n) => o.nades.some((x) => x.id === n.id)) : n && s.nades.includes(n)));
-    pick(n);
-  }, [all]);
-  useEffect(() => { if (list) keep(picked?.id ?? ""); }, [picked?.id]);
+  useEffect(() => { setOpen((o) => o && all.find((s) => s.nades.some((n) => o.nades.some((x) => x.id === n.id)))); pick((n) => n && rows.find((x) => x.id === n.id)); }, [all]);
   const clear = () => { setOpen(undefined); pick(undefined); };
   const choose = (n: Nade) => { setOpen(all.find((s) => s.nades.includes(n))); pick(n); };
   const shown = open && (!picked || open.nades.length > 1) ? open.nades : rows;
@@ -339,7 +331,7 @@ function MapPage({ map, back, mode }: { map: string; back: () => void; mode?: st
 
 export function Nades({ mode }: { mode?: string }) {
   const [maps, setMaps] = useState<{ name: string; count: number }[]>();
-  const [map, setMap] = useKept("map", mode && mode !== "maps" ? localStorage.getItem("last-nade-map") ?? "" : "");
+  const [map, setMap] = useState(() => mode && mode !== "maps" ? localStorage.getItem("last-nade-map") ?? "" : "");
   const [error, setError] = useState("");
   const [count, again] = useState(0);
   useEffect(() => {
